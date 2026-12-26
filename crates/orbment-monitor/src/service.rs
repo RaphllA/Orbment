@@ -1,6 +1,6 @@
 use crate::{
     history::{AlertState, DailyTraffic, MonitorAlert, TrafficHistory, local_day},
-    sampler::{self, MetricFormatter, NetworkState},
+    sampler::{self, DisplayFormat, MetricFormatter, NetworkState},
     sensors::{SensorDemand, SensorSnapshot, Sensors},
     skin::{METRICS, Skin},
 };
@@ -129,7 +129,43 @@ impl Drop for MonitorService {
     }
 }
 
-fn sensor_demand(config: &MonitorConfig, data_dir: &std::path::Path) -> SensorDemand {
+fn display_formats(config: &MonitorConfig, skin_mask: u32) -> (DisplayFormat, DisplayFormat) {
+    let taskbar = &config.taskbar;
+    (
+        DisplayFormat {
+            mask: if config.floating.enabled {
+                skin_mask
+            } else {
+                0
+            },
+            unit_byte: config.unit_byte,
+            speed_unit: config.speed_unit,
+            hide_unit: config.hide_unit,
+            hide_percent: config.hide_percent,
+            speed_short_mode: config.speed_short_mode,
+            separate_value_unit_with_space: config.separate_value_unit_with_space,
+            memory_display_mode: config.memory_display_mode,
+            digits: None,
+        },
+        DisplayFormat {
+            mask: if taskbar.enabled {
+                taskbar.display_mask
+            } else {
+                0
+            },
+            unit_byte: taskbar.unit_byte,
+            speed_unit: taskbar.speed_unit,
+            hide_unit: taskbar.hide_unit,
+            hide_percent: taskbar.hide_percent,
+            speed_short_mode: taskbar.speed_short_mode,
+            separate_value_unit_with_space: taskbar.separate_value_unit_with_space,
+            memory_display_mode: taskbar.memory_display_mode,
+            digits: Some(taskbar.digits_number.clamp(1, 20)),
+        },
+    )
+}
+
+fn sensor_demand(config: &MonitorConfig, data_dir: &std::path::Path) -> (SensorDemand, u32) {
     let skin_mask = if config.floating.enabled {
         let skin = if config.floating.skin_selected.is_empty() {
             Skin::default()
@@ -150,7 +186,7 @@ fn sensor_demand(config: &MonitorConfig, data_dir: &std::path::Path) -> SensorDe
     // Snapshot API always has the lightweight baseline CPU/memory measurements.
     demand.memory = true;
     demand.cpu_pdh = !config.cpu_usage_by_times;
-    demand
+    (demand, skin_mask)
 }
 
 fn create_sensors(
@@ -184,7 +220,8 @@ fn run(
     receiver: Receiver<Command>,
     notify: impl Fn(MonitorUpdate),
 ) {
-    let mut demand = sensor_demand(&config, &data_dir);
+    let (mut demand, skin_mask) = sensor_demand(&config, &data_dir);
+    let (mut floating, mut taskbar) = display_formats(&config, skin_mask);
     let mut sensors = create_sensors(&config, demand, &data_dir);
     set_adapter_mode(&mut history, &config);
     let mut network = NetworkState::default();
@@ -245,24 +282,15 @@ fn run(
         );
         *shared.write().unwrap_or_else(|poison| poison.into_inner()) = snapshot.clone();
         if config.taskbar.enabled || config.floating.enabled || !notifications.is_empty() {
-            let values = values(&config, &snapshot, &formatter, false);
-            let mut taskbar_format = config.clone();
-            taskbar_format.unit_byte = config.taskbar.unit_byte;
-            taskbar_format.speed_unit = config.taskbar.speed_unit;
-            taskbar_format.hide_unit = config.taskbar.hide_unit;
-            taskbar_format.hide_percent = config.taskbar.hide_percent;
-            taskbar_format.speed_short_mode = config.taskbar.speed_short_mode;
-            taskbar_format.separate_value_unit_with_space =
-                config.taskbar.separate_value_unit_with_space;
-            taskbar_format.memory_display_mode = config.taskbar.memory_display_mode;
-            let taskbar_values = values_for_taskbar(&taskbar_format, &snapshot, &formatter);
+            let floating_values = values(&floating, &snapshot, &formatter);
+            let mut taskbar_values = values_for_taskbar(&taskbar, &snapshot, &formatter);
             let mut taskbar_items: Vec<_> = METRICS
                 .iter()
-                .filter(|(_, bit)| config.taskbar.display_mask & bit != 0)
+                .filter(|(_, bit)| taskbar.mask & bit != 0)
                 .map(|(key, bit)| MonitorItem {
                     display_bit: *bit,
                     label: label(&config.taskbar.labels, key).into(),
-                    value: taskbar_values.get(*key).cloned().unwrap_or_default(),
+                    value: taskbar_values.remove(*key).unwrap_or_default(),
                     usage_fraction: match *key {
                         "cpu" => snapshot.sensors.cpu_percent,
                         "memory" => snapshot.sensors.memory_percent,
@@ -284,7 +312,7 @@ fn run(
             notify(MonitorUpdate {
                 snapshot,
                 taskbar_items,
-                floating_values: values,
+                floating_values,
                 alerts: notifications,
             });
         }
@@ -296,7 +324,8 @@ fn run(
                     reply(history.query(start.as_deref(), end.as_deref()));
                 }
                 Ok(Command::Configure(updated)) => {
-                    let next_demand = sensor_demand(&updated, &data_dir);
+                    let (next_demand, skin_mask) = sensor_demand(&updated, &data_dir);
+                    (floating, taskbar) = display_formats(&updated, skin_mask);
                     if demand != next_demand
                         || config.cpu_core_name != updated.cpu_core_name
                         || config.hard_disk_name != updated.hard_disk_name
@@ -340,11 +369,11 @@ pub(crate) fn label<'a>(labels: &'a MetricLabels, key: &str) -> &'a str {
 }
 
 fn values_for_taskbar(
-    config: &MonitorConfig,
+    config: &DisplayFormat,
     snapshot: &MonitorSnapshot,
     formatter: &MetricFormatter,
 ) -> BTreeMap<String, String> {
-    let mut result = values(config, snapshot, formatter, true);
+    let mut result = values(config, snapshot, formatter);
     // Reserve the requested numeric width independently of the localized speed unit.
     for key in ["up", "down", "total_speed", "disk_read", "disk_write"] {
         if let Some(value) = result.get_mut(key) {
@@ -353,7 +382,7 @@ fn values_for_taskbar(
                 .unwrap_or(value.len());
             if end != 0 {
                 let (number, unit) = value.split_at(end);
-                let width = usize::from(config.taskbar.digits_number.clamp(1, 20));
+                let width = usize::from(config.digits.unwrap_or(1));
                 *value = format!("{number:>width$}{unit}");
             }
         }
@@ -362,11 +391,18 @@ fn values_for_taskbar(
 }
 
 fn values(
-    config: &MonitorConfig,
+    config: &DisplayFormat,
     snapshot: &MonitorSnapshot,
     formatter: &MetricFormatter,
-    separate_scalar_units: bool,
 ) -> BTreeMap<String, String> {
+    if config.mask == 0 {
+        return BTreeMap::new();
+    }
+    let visible = |name: &str| {
+        METRICS
+            .iter()
+            .any(|(key, bit)| *key == name && config.mask & bit != 0)
+    };
     let sensor = &snapshot.sensors;
     let unavailable = tr("monitor-unavailable");
     let percent = if config.hide_percent { "" } else { "%" };
@@ -394,6 +430,9 @@ fn values(
         ("disk_read", sensor.disk_read_bytes_per_second),
         ("disk_write", sensor.disk_write_bytes_per_second),
     ] {
+        if !visible(key) || (key == "memory" && config.memory_display_mode != 0) {
+            continue;
+        }
         result.insert(
             key.into(),
             value.map_or_else(
@@ -412,12 +451,15 @@ fn values(
         ("disk_temperature", sensor.disk_temperature_c, &temperature),
         ("cpu_frequency", sensor.cpu_frequency_mhz, &frequency),
     ] {
+        if !visible(key) || (key == "memory" && config.memory_display_mode != 0) {
+            continue;
+        }
         result.insert(
             key.into(),
             value.map_or_else(
                 || unavailable.clone(),
                 |value| {
-                    let space = if separate_scalar_units
+                    let space = if config.digits.is_some()
                         && config.separate_value_unit_with_space
                         && !unit.is_empty()
                     {
@@ -430,21 +472,23 @@ fn values(
             ),
         );
     }
-    let mut byte_config = config.clone();
+    let mut byte_config = *config;
     byte_config.unit_byte = true;
     byte_config.speed_short_mode = true;
     byte_config.speed_unit = 0;
-    result.insert(
-        "today_traffic".into(),
-        formatter.speed(
-            &byte_config,
-            snapshot
-                .today
-                .upload_bytes
-                .saturating_add(snapshot.today.download_bytes) as f64,
-        ),
-    );
-    if config.memory_display_mode != 0 {
+    if visible("today_traffic") {
+        result.insert(
+            "today_traffic".into(),
+            formatter.speed(
+                &byte_config,
+                snapshot
+                    .today
+                    .upload_bytes
+                    .saturating_add(snapshot.today.download_bytes) as f64,
+            ),
+        );
+    }
+    if visible("memory") && config.memory_display_mode != 0 {
         let bytes = if config.memory_display_mode == 1 {
             sensor
                 .memory_total_bytes
@@ -462,8 +506,39 @@ fn values(
         );
     }
     // CPU temperature carries the actionable driver/module status directly into the display.
-    if let Some(key) = sensor.unavailable.get("cpu_temperature") {
+    if visible("cpu_temperature")
+        && let Some(key) = sensor.unavailable.get("cpu_temperature")
+    {
         result.insert("cpu_temperature".into(), tr(key));
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_only_visible_metrics_and_skip_alert_only_updates() {
+        let mut config = MonitorConfig::default();
+        config.taskbar.display_mask = 4;
+        config.taskbar.hide_percent = false;
+        config.taskbar.separate_value_unit_with_space = true;
+        let mut snapshot = MonitorSnapshot::default();
+        snapshot.sensors.cpu_percent = Some(25.0);
+        let formatter = MetricFormatter::new();
+        for (bar, window) in [(false, false), (true, false), (false, true), (true, true)] {
+            config.taskbar.enabled = bar;
+            config.floating.enabled = window;
+            let (floating, taskbar) = display_formats(&config, 1);
+            let a = values(&floating, &snapshot, &formatter);
+            let b = values_for_taskbar(&taskbar, &snapshot, &formatter);
+            assert_eq!(a.len(), usize::from(window));
+            assert_eq!(a.contains_key("up"), window);
+            assert_eq!(b.len(), usize::from(bar));
+            if bar {
+                assert_eq!(b["cpu"], "25 %");
+            }
+        }
+    }
 }

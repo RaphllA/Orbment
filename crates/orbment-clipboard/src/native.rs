@@ -5,7 +5,7 @@ use image::{DynamicImage, ImageFormat, RgbaImage};
 use orbment_core::{config::ClipboardConfig, i18n::tr};
 use std::{
     ffi::c_void,
-    io::Cursor,
+    io::{Cursor, Read},
     mem::{size_of, zeroed},
     path::Path,
     ptr::{null, null_mut},
@@ -415,6 +415,96 @@ enum Snapshot {
     Image(Vec<u8>, bool),
 }
 
+fn dropped_files(max: usize) -> Result<Vec<String>> {
+    let handle = unsafe { GetClipboardData(CF_HDROP) };
+    ensure!(handle != 0, "{}", tr("clipboard.error.native"));
+    let count = unsafe { DragQueryFileW(handle, u32::MAX, null_mut(), 0) };
+    let mut files = Vec::new();
+    let mut size = 0usize;
+    for index in 0..count {
+        let length = unsafe { DragQueryFileW(handle, index, null_mut(), 0) };
+        size = size.saturating_add((length as usize).saturating_mul(2));
+        ensure!(size <= max, "{}", tr("clipboard.error.too_large"));
+        let mut path = vec![0u16; length as usize + 1];
+        let written =
+            unsafe { DragQueryFileW(handle, index, path.as_mut_ptr(), path.len() as u32) };
+        if written != 0 {
+            files.push(String::from_utf16_lossy(&path[..written as usize]));
+        }
+    }
+    Ok(files)
+}
+
+fn clipboard_image(max: usize) -> Result<Option<Snapshot>> {
+    let png = format("PNG")?;
+    Ok(if available(png) {
+        Some(Snapshot::Image(bytes(png, max)?, false))
+    } else if available(CF_DIBV5) {
+        Some(Snapshot::Image(bytes(CF_DIBV5, max)?, true))
+    } else if available(CF_DIB) {
+        Some(Snapshot::Image(bytes(CF_DIB, max)?, true))
+    } else {
+        None
+    })
+}
+
+// QQ's “Copy image” can publish just one file in its NT chat picture cache.
+fn qq_picture(files: &[String]) -> Option<&Path> {
+    let [file] = files else { return None };
+    let path = Path::new(file);
+    if !path.is_absolute()
+        || !matches!(path.components().next()?, std::path::Component::Prefix(p) if matches!(p.kind(), std::path::Prefix::Disk(_)))
+    {
+        return None;
+    }
+    let mut dirs = path
+        .parent()?
+        .ancestors()
+        .map_while(|dir| dir.file_name()?.to_str());
+    let folder = dirs.next()?;
+    if !["Ori", "Thumb"]
+        .iter()
+        .any(|name| folder.eq_ignore_ascii_case(name))
+    {
+        return None;
+    }
+    dirs.next()?; // monthly cache directory
+    for expected in ["Pic", "nt_data", "nt_qq"] {
+        if !dirs.next()?.eq_ignore_ascii_case(expected) {
+            return None;
+        }
+    }
+    let ext = path.extension()?.to_str()?;
+    ["jpg", "jpeg", "png", "bmp"]
+        .iter()
+        .any(|name| ext.eq_ignore_ascii_case(name))
+        .then_some(path)
+}
+
+fn read_picture(path: &Path, max: usize) -> Result<(Vec<u8>, (u32, u32))> {
+    let file = std::fs::File::open(path)?;
+    ensure!(
+        file.metadata()?.len() <= max as u64,
+        "{}",
+        tr("clipboard.error.too_large")
+    );
+    let mut data = Vec::new();
+    file.take((max as u64).saturating_add(1))
+        .read_to_end(&mut data)?;
+    ensure!(data.len() <= max, "{}", tr("clipboard.error.too_large"));
+    picture_png(&data, max)
+}
+
+fn picture_png(data: &[u8], max: usize) -> Result<(Vec<u8>, (u32, u32))> {
+    let image = decode_image(data, max)?;
+    let dimensions = (image.width(), image.height());
+    let mut png = Cursor::new(Vec::new());
+    image.write_to(&mut png, ImageFormat::Png)?;
+    let png = png.into_inner();
+    ensure!(png.len() <= max, "{}", tr("clipboard.error.too_large"));
+    Ok((png, dimensions))
+}
+
 pub(crate) fn capture(
     hwnd: Hwnd,
     config: &ClipboardConfig,
@@ -434,6 +524,11 @@ pub(crate) fn capture(
     {
         return Ok(None);
     }
+    let qq_images = config.capture.image
+        && source
+            .as_ref()
+            .is_some_and(|app| app.name.eq_ignore_ascii_case("QQ.exe"));
+    let max_image = limit(config.capture.max_image_mb);
     let snapshot = {
         let _clipboard = Clipboard::open(hwnd)?;
         if private_clipboard()? {
@@ -443,54 +538,25 @@ pub(crate) fn capture(
         for kind in &config.capture.order {
             snapshot = match kind.as_str() {
                 "files" if config.capture.files && available(CF_HDROP) => {
-                    let handle = unsafe { GetClipboardData(CF_HDROP) };
-                    ensure!(handle != 0, "{}", tr("clipboard.error.native"));
-                    let count = unsafe { DragQueryFileW(handle, u32::MAX, null_mut(), 0) };
-                    let mut files = Vec::new();
-                    let mut size = 0usize;
-                    for index in 0..count {
-                        let length = unsafe { DragQueryFileW(handle, index, null_mut(), 0) };
-                        size = size.saturating_add((length as usize).saturating_mul(2));
-                        ensure!(
-                            size <= limit(config.capture.max_text_mb),
-                            "{}",
-                            tr("clipboard.error.too_large")
-                        );
-                        let mut path = vec![0u16; length as usize + 1];
-                        let written = unsafe {
-                            DragQueryFileW(handle, index, path.as_mut_ptr(), path.len() as u32)
-                        };
-                        if written != 0 {
-                            files.push(String::from_utf16_lossy(&path[..written as usize]));
-                        }
-                    }
+                    let files = dropped_files(limit(config.capture.max_text_mb))?;
                     if files.is_empty() {
                         None
+                    } else if qq_images && qq_picture(&files).is_some() {
+                        clipboard_image(max_image)?.or(Some(Snapshot::Files(files)))
                     } else {
                         Some(Snapshot::Files(files))
                     }
                 }
-                "image" if config.capture.image => {
-                    let png = format("PNG")?;
-                    if available(png) {
-                        Some(Snapshot::Image(
-                            bytes(png, limit(config.capture.max_image_mb))?,
-                            false,
-                        ))
-                    } else if available(CF_DIBV5) {
-                        Some(Snapshot::Image(
-                            bytes(CF_DIBV5, limit(config.capture.max_image_mb))?,
-                            true,
-                        ))
-                    } else if available(CF_DIB) {
-                        Some(Snapshot::Image(
-                            bytes(CF_DIB, limit(config.capture.max_image_mb))?,
-                            true,
-                        ))
-                    } else {
-                        None
+                "image" if config.capture.image => match clipboard_image(max_image)? {
+                    Some(image) => Some(image),
+                    None if qq_images && available(CF_HDROP) => {
+                        let files = dropped_files(limit(config.capture.max_text_mb))?;
+                        qq_picture(&files)
+                            .is_some()
+                            .then_some(Snapshot::Files(files))
                     }
-                }
+                    None => None,
+                },
                 "html" if config.capture.html && available(format("HTML Format")?) => {
                     let raw = bytes(format("HTML Format")?, limit(config.capture.max_text_mb))?;
                     let text = match plain_text(limit(config.capture.max_text_mb))? {
@@ -554,9 +620,9 @@ pub(crate) fn capture(
                 return Ok(None);
             }
             let search_text = if sub_kind == "html" {
-                content::html_plain(raw.as_deref().unwrap_or_default())?
+                Some(content::html_plain(raw.as_deref().unwrap_or_default())?)
             } else {
-                content.clone()
+                None
             };
             Capture::Item(Captured {
                 size: content.encode_utf16().count() as u64,
@@ -570,6 +636,21 @@ pub(crate) fn capture(
             })
         }
         Snapshot::Files(files) => {
+            if qq_images && let Some(path) = qq_picture(&files) {
+                match read_picture(path, max_image) {
+                    Ok((png, dimensions)) => {
+                        return Ok(Some(Capture::Image {
+                            png,
+                            dimensions,
+                            source,
+                        }));
+                    }
+                    Err(error) => tracing::debug!(%error, "QQ clipboard picture unavailable"),
+                }
+                if !config.capture.files {
+                    return Ok(None);
+                }
+            }
             let size = files
                 .iter()
                 .filter_map(|p| std::fs::metadata(p).ok())
@@ -580,7 +661,7 @@ pub(crate) fn capture(
                 sub_kind: None,
                 content: serde_json::to_string(&files)?,
                 raw_payload: None,
-                search_text: files.join("\n"),
+                search_text: Some(files.join("\n")),
                 size,
                 dimensions: None,
                 source,
@@ -588,16 +669,7 @@ pub(crate) fn capture(
         }
         Snapshot::Image(data, dib) => {
             let data = if dib { dib_to_bmp(&data)? } else { data };
-            let image = decode_image(&data, limit(config.capture.max_image_mb))?;
-            let dimensions = (image.width(), image.height());
-            let mut png = Cursor::new(Vec::new());
-            image.write_to(&mut png, ImageFormat::Png)?;
-            let png = png.into_inner();
-            ensure!(
-                png.len() <= limit(config.capture.max_image_mb),
-                "{}",
-                tr("clipboard.error.too_large")
-            );
+            let (png, dimensions) = picture_png(&data, max_image)?;
             Capture::Image {
                 png,
                 dimensions,
@@ -820,4 +892,54 @@ fn icon_png(icon: isize) -> Result<Option<Vec<u8>>> {
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qq_cache_picture_survives_source_removal_as_a_pasteable_image() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("orbment-qq-test-{}", uuid::Uuid::new_v4()));
+        let cache = root.join(r"nt_qq\nt_data\Pic\2026-12");
+        let store = ClipboardStore::open(&root, &ClipboardConfig::default())?;
+        for (folder, filename) in [("Ori", "sample.png"), ("Thumb", "sample_720.jpg")] {
+            let path = cache.join(folder).join(filename);
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            DynamicImage::new_rgb8(8, 6).save(&path)?;
+            let files = [path.to_str().unwrap().to_owned()];
+            let picture = qq_picture(&files).unwrap();
+            assert!(read_picture(picture, 16).is_err());
+            let (png, dimensions) = read_picture(picture, limit(1))?;
+            assert_eq!(dimensions, (8, 6));
+            let seq = store.save_png_capture(&png, dimensions, None)?.unwrap();
+            std::fs::remove_file(path)?;
+            let item = store.get(seq)?.unwrap();
+            assert_eq!(
+                (item.kind.as_str(), item.width, item.height),
+                ("image", Some(8), Some(6))
+            );
+            let WriteContent::Image(saved) = store.write_content(seq, WriteOptions::default())?
+            else {
+                panic!("expected image paste");
+            };
+            assert_eq!(std::fs::read(saved)?, png);
+        }
+        drop(store);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_and_multi_file_drops_are_not_qq_pictures() {
+        let picture = String::from(r"D:\nt_qq\nt_data\Pic\2026-12\Ori\sample.jpg");
+        assert!(qq_picture(&[picture.clone(), picture]).is_none());
+        for other in [
+            r"D:\Downloads\sample.jpg",
+            r"D:\nt_qq\nt_data\Pic\2026-12\Ori\sample.txt",
+            r"\\server\share\nt_qq\nt_data\Pic\2026-12\Ori\sample.jpg",
+        ] {
+            assert!(qq_picture(&[other.to_owned()]).is_none());
+        }
+    }
 }

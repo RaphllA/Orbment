@@ -1,3 +1,5 @@
+mod history;
+
 use crate::content::{display_text, is_sensitive, truncate_search_text};
 use crate::types::*;
 use anyhow::{Context, Result, ensure};
@@ -12,7 +14,7 @@ use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Row, params, params_from_iter, types::Value,
 };
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
 };
@@ -36,17 +38,32 @@ impl ClipboardStore {
     pub fn open(data_dir: &Path, config: &ClipboardConfig) -> Result<Self> {
         config.validate()?;
         let write_connection = db::open(data_dir)?;
-        let read_connection = Connection::open_with_flags(
-            data_dir.join(db::FILE_NAME),
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .with_context(|| tr("db.open_failed"))?;
+        let read_connection = Self::open_reader(data_dir)?;
         Ok(Self {
             write_connection: Arc::new(Mutex::new(write_connection)),
             read_connection: Arc::new(Mutex::new(read_connection)),
             data_dir: data_dir.to_owned(),
             config: Arc::new(config.clone()),
             on_change: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    fn open_reader(data_dir: &Path) -> Result<Connection> {
+        Connection::open_with_flags(
+            data_dir.join(db::FILE_NAME),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| tr("db.open_failed"))
+    }
+
+    /// Long searches must never hold the listener's read lock. Only this
+    /// independent connection can be interrupted by a superseding search.
+    pub fn popup_reader(&self, cancelled: impl Fn() -> bool + Send + 'static) -> Result<Self> {
+        let connection = Self::open_reader(&self.data_dir)?;
+        connection.progress_handler(2000, Some(cancelled));
+        Ok(Self {
+            read_connection: Arc::new(Mutex::new(connection)),
+            ..self.clone()
         })
     }
 
@@ -76,19 +93,23 @@ impl ClipboardStore {
     }
 
     pub fn get(&self, seq: i64) -> Result<Option<ClipboardItem>> {
-        Ok(self
-            .read_connection()?
+        let connection = self.read_connection()?;
+        let mut item = connection
             .query_row(
                 &format!("SELECT {COLUMNS} FROM {ITEMS} WHERE i.seq=?1"),
                 [seq],
                 item_from_row,
             )
-            .optional()?)
+            .optional()?;
+        if let Some(item) = item.as_mut() {
+            attach_group_ids(&connection, std::slice::from_mut(item))?;
+        }
+        Ok(item)
     }
 
     pub fn latest(&self) -> Result<Option<ClipboardItem>> {
-        Ok(self
-            .read_connection()?
+        let connection = self.read_connection()?;
+        let mut item = connection
             .query_row(
                 &format!(
                     "SELECT {COLUMNS} FROM {ITEMS} ORDER BY i.created_at DESC,i.seq DESC LIMIT 1"
@@ -96,7 +117,11 @@ impl ClipboardStore {
                 [],
                 item_from_row,
             )
-            .optional()?)
+            .optional()?;
+        if let Some(item) = item.as_mut() {
+            attach_group_ids(&connection, std::slice::from_mut(item))?;
+        }
+        Ok(item)
     }
 
     pub fn checkpoint(&self) -> Result<()> {
@@ -120,9 +145,12 @@ impl ClipboardStore {
         values.push(Value::Integer(query.offset as i64));
         let connection = self.read_connection()?;
         let mut statement = connection.prepare(&sql)?;
-        Ok(statement
+        let mut items = statement
             .query_map(params_from_iter(values), item_from_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?)
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(statement);
+        attach_group_ids(&connection, &mut items)?;
+        Ok(items)
     }
 
     pub fn count(&self, query: &ClipboardQuery) -> Result<u64> {
@@ -241,7 +269,7 @@ impl ClipboardStore {
             sub_kind: Some(crate::content::sub_kind(text).into()),
             content: text.to_owned(),
             raw_payload: None,
-            search_text: text.to_owned(),
+            search_text: None,
             size: text.encode_utf16().count() as u64,
             dimensions: None,
             source: None,
@@ -290,7 +318,84 @@ impl ClipboardStore {
     }
 
     pub fn set_favorite(&self, seq: i64, value: bool) -> Result<()> {
-        self.set_flag(seq, "is_favorite", value)
+        if value {
+            return self.set_flag(seq, "is_favorite", true);
+        }
+        let mut connection = self.write_connection()?;
+        let transaction = connection.transaction()?;
+        let affected = transaction.execute(
+            "UPDATE clipboard_items SET is_favorite=0 WHERE seq=?1",
+            [seq],
+        )?;
+        ensure!(affected != 0, "{}", tr("clipboard.error.item_missing"));
+        transaction.execute(
+            "DELETE FROM clipboard_favorite_groups WHERE item_seq=?1",
+            [seq],
+        )?;
+        transaction.commit()?;
+        drop(connection);
+        self.changed();
+        Ok(())
+    }
+
+    pub fn add_favorite_group(&self, seq: i64, group_id: &str) -> Result<()> {
+        ensure!(
+            !group_id.trim().is_empty(),
+            "{}",
+            tr("clipboard.error.invalid_group")
+        );
+        let mut connection = self.write_connection()?;
+        let transaction = connection.transaction()?;
+        let group_exists: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM clipboard_groups WHERE id=?1)",
+            [group_id],
+            |row| row.get(0),
+        )?;
+        ensure!(group_exists, "{}", tr("clipboard.error.invalid_group"));
+        let affected = transaction.execute(
+            "UPDATE clipboard_items SET is_favorite=1 WHERE seq=?1",
+            [seq],
+        )?;
+        ensure!(affected != 0, "{}", tr("clipboard.error.item_missing"));
+        transaction.execute(
+            "INSERT OR IGNORE INTO clipboard_favorite_groups(item_seq,group_id) VALUES(?1,?2)",
+            params![seq, group_id],
+        )?;
+        transaction.commit()?;
+        drop(connection);
+        self.changed();
+        Ok(())
+    }
+
+    pub fn remove_favorite_group(&self, seq: i64, group_id: &str) -> Result<()> {
+        ensure!(
+            !group_id.trim().is_empty(),
+            "{}",
+            tr("clipboard.error.invalid_group")
+        );
+        let mut connection = self.write_connection()?;
+        let transaction = connection.transaction()?;
+        let exists: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM clipboard_items WHERE seq=?1)",
+            [seq],
+            |row| row.get(0),
+        )?;
+        ensure!(exists, "{}", tr("clipboard.error.item_missing"));
+        // An explicit uncheck removes only the selected group, including a legacy match.
+        let legacy = transaction.execute(
+            "UPDATE clipboard_items SET group_id=NULL WHERE seq=?1 AND group_id=?2",
+            params![seq, group_id],
+        )?;
+        let affected = transaction.execute(
+            "DELETE FROM clipboard_favorite_groups WHERE item_seq=?1 AND group_id=?2",
+            params![seq, group_id],
+        )?;
+        transaction.commit()?;
+        drop(connection);
+        if legacy + affected > 0 {
+            self.changed();
+        }
+        Ok(())
     }
     pub fn set_pinned(&self, seq: i64, value: bool) -> Result<()> {
         self.set_flag(seq, "is_pinned", value)
@@ -443,9 +548,20 @@ impl ClipboardStore {
     }
 
     pub fn cleanup(&self) -> Result<CleanupReport> {
+        self.cleanup_with_orphan_scan(true)
+    }
+
+    pub(crate) fn cleanup_after_capture(&self) -> Result<CleanupReport> {
+        self.cleanup_with_orphan_scan(false)
+    }
+
+    fn cleanup_with_orphan_scan(&self, scan_orphans_when_empty: bool) -> Result<CleanupReport> {
+        let history = &self.config.history;
+        if !scan_orphans_when_empty && history.retention_value == 0 && history.max_count == 0 {
+            return Ok(CleanupReport::default());
+        }
         let mut connection = self.write_connection()?;
         let transaction = connection.transaction()?;
-        let history = &self.config.history;
         let current = Utc::now();
         let cutoff = match history.unit.as_str() {
             "hour" | "hours" => {
@@ -477,11 +593,15 @@ impl ClipboardStore {
                 transaction
                     .query_row("SELECT count(*) FROM clipboard_items", [], |row| row.get(0))?;
             let excess = (total - history.max_count as i64).max(0);
-            report.deleted_items += transaction.execute("DELETE FROM clipboard_items WHERE seq IN(SELECT seq FROM clipboard_items WHERE (is_favorite=0 OR ?2) AND (is_pinned=0 OR ?3) ORDER BY updated_at ASC,seq ASC LIMIT ?1)", params![excess,allow_favorite,allow_pinned])?;
+            if excess > 0 {
+                report.deleted_items += transaction.execute("DELETE FROM clipboard_items WHERE seq IN(SELECT seq FROM clipboard_items WHERE (is_favorite=0 OR ?2) AND (is_pinned=0 OR ?3) ORDER BY updated_at ASC,seq ASC LIMIT ?1)", params![excess,allow_favorite,allow_pinned])?;
+            }
         }
         transaction.commit()?;
-        report.deleted_media = self.clean_media_locked(&connection)?;
-        db::checkpoint(&connection)?;
+        if scan_orphans_when_empty || report.deleted_items > 0 {
+            report.deleted_media = self.clean_media_locked(&connection)?;
+            db::checkpoint(&connection)?;
+        }
         drop(connection);
         if report.deleted_items > 0 {
             self.changed();
@@ -527,13 +647,18 @@ impl ClipboardStore {
         connection: &mut Connection,
         captured: Captured,
     ) -> Result<Option<i64>> {
+        let search_text = captured.search_text.as_deref().unwrap_or(&captured.content);
         let sensitive = is_sensitive(&captured.content)
-            || is_sensitive(&captured.search_text)
+            || (captured.search_text.is_some()
+                && search_text != captured.content
+                && is_sensitive(search_text))
             || captured
                 .raw_payload
                 .as_deref()
                 .and_then(|raw| std::str::from_utf8(raw).ok())
-                .is_some_and(is_sensitive);
+                .is_some_and(|raw| {
+                    raw != captured.content && raw != search_text && is_sensitive(raw)
+                });
         if sensitive && !self.config.sensitive.collect_secrets {
             return Ok(None);
         }
@@ -578,7 +703,7 @@ impl ClipboardStore {
             } else {
                 None
             };
-            transaction.execute("INSERT INTO clipboard_items(id,kind,sub_kind,source_app_id,content,raw_payload,content_hash,search_text,summary,file_types,size,width,height,is_sensitive,is_favorite,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?16)", params![Uuid::new_v4().to_string(),captured.kind,captured.sub_kind,source_id,captured.content,captured.raw_payload,hash,truncate_search_text(&captured.search_text),captured.search_text.chars().take(240).collect::<String>(),file_types,captured.size.min(i64::MAX as u64) as i64,captured.dimensions.map(|v|v.0),captured.dimensions.map(|v|v.1),sensitive,self.config.content.auto_favorite,timestamp])?;
+            transaction.execute("INSERT INTO clipboard_items(id,kind,sub_kind,source_app_id,content,raw_payload,content_hash,search_text,summary,file_types,size,width,height,is_sensitive,is_favorite,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?16)", params![Uuid::new_v4().to_string(),captured.kind,captured.sub_kind,source_id,captured.content,captured.raw_payload,hash,truncate_search_text(search_text),search_text.chars().take(240).collect::<String>(),file_types,captured.size.min(i64::MAX as u64) as i64,captured.dimensions.map(|v|v.0),captured.dimensions.map(|v|v.1),sensitive,self.config.content.auto_favorite,timestamp])?;
             transaction.last_insert_rowid()
         };
         transaction.commit()?;
@@ -624,7 +749,7 @@ impl ClipboardStore {
                 sub_kind: None,
                 content: relative,
                 raw_payload: None,
-                search_text: String::new(),
+                search_text: Some(String::new()),
                 size: bytes.len() as u64,
                 dimensions: Some(dimensions),
                 source,
@@ -734,6 +859,7 @@ fn item_from_row(row: &Row<'_>) -> rusqlite::Result<ClipboardItem> {
         kind: row.get(2)?,
         sub_kind: row.get(3)?,
         group_id: row.get(4)?,
+        group_ids: Vec::new(),
         source_app_id: row.get(5)?,
         content: row.get(6)?,
         raw_payload: row.get(7)?,
@@ -753,6 +879,48 @@ fn item_from_row(row: &Row<'_>) -> rusqlite::Result<ClipboardItem> {
     })
 }
 
+fn attach_group_ids(connection: &Connection, items: &mut [ClipboardItem]) -> Result<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let mut seqs = Vec::with_capacity(items.len());
+    for item in items.iter_mut() {
+        item.group_ids.clear();
+        if let Some(group_id) = &item.group_id {
+            item.group_ids.push(group_id.clone());
+        }
+        seqs.push(item.seq);
+    }
+    let mut by_seq: HashMap<i64, Vec<String>> = HashMap::new();
+    for chunk in seqs.chunks(128) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT fg.item_seq, fg.group_id
+             FROM clipboard_favorite_groups fg
+             LEFT JOIN clipboard_groups g ON g.id=fg.group_id
+             WHERE fg.item_seq IN ({placeholders})
+             ORDER BY fg.item_seq, coalesce(g.sort_order, 0), coalesce(g.created_at, ''), fg.group_id"
+        );
+        let mut statement = connection.prepare(&sql)?;
+        let mut rows = statement.query(params_from_iter(chunk.iter().copied()))?;
+        while let Some(row) = rows.next()? {
+            let seq: i64 = row.get(0)?;
+            let group_id: String = row.get(1)?;
+            by_seq.entry(seq).or_default().push(group_id);
+        }
+    }
+    for item in items.iter_mut() {
+        if let Some(favorite_groups) = by_seq.remove(&item.seq) {
+            for group_id in favorite_groups {
+                if !item.group_ids.contains(&group_id) {
+                    item.group_ids.push(group_id);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn query_filter(query: &ClipboardQuery) -> (String, Vec<Value>) {
     let mut filters = vec!["1=1".to_owned()];
     let mut values = Vec::new();
@@ -764,7 +932,11 @@ fn query_filter(query: &ClipboardQuery) -> (String, Vec<Value>) {
         filters.push("i.is_favorite=1".into());
     }
     if let Some(group) = &query.group_id {
-        filters.push("i.group_id=?".into());
+        filters.push(
+            "(i.group_id=? OR EXISTS(SELECT 1 FROM clipboard_favorite_groups fg WHERE fg.item_seq=i.seq AND fg.group_id=?))"
+                .into(),
+        );
+        values.push(Value::Text(group.clone()));
         values.push(Value::Text(group.clone()));
     }
     if !query.text.is_empty() {
@@ -811,6 +983,63 @@ mod tests {
         assert_eq!(item.content, sample);
         drop(store);
         std::fs::remove_dir_all(data_dir).unwrap();
+    }
+
+    #[test]
+    fn cancelling_popup_sql_leaves_normal_reads_and_next_search_intact() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = std::env::temp_dir().join(format!("orbment-search-{}", Uuid::new_v4()));
+        let store = ClipboardStore::open(&dir, &ClipboardConfig::default()).unwrap();
+        let seq = store.insert_text("synthetic").unwrap().unwrap();
+        let cancel = Arc::new(AtomicBool::new(true));
+        let flag = cancel.clone();
+        let reader = store
+            .popup_reader(move || flag.load(Ordering::Acquire))
+            .unwrap();
+        let sql = "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<5000)
+                   SELECT max(x) FROM n";
+        let scan = || {
+            reader
+                .read_connection()
+                .unwrap()
+                .query_row(sql, [], |row| row.get::<_, i64>(0))
+        };
+        assert_eq!(
+            scan().unwrap_err().sqlite_error_code(),
+            Some(rusqlite::ErrorCode::OperationInterrupted)
+        );
+        assert_eq!(store.get(seq).unwrap().unwrap().content, "synthetic");
+        cancel.store(false, Ordering::Release);
+        assert_eq!(scan().unwrap(), 5000);
+        drop(reader);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rich_capture_checks_distinct_search_and_raw_text() {
+        let store = media_store();
+        for (search, raw) in [
+            ("plain", "api_key=synthetic-test-value"),
+            ("api_key=synthetic-test-value", "plain"),
+        ] {
+            let item = Captured {
+                kind: "text".into(),
+                sub_kind: Some("html".into()),
+                content: "plain".into(),
+                raw_payload: Some(raw.as_bytes().to_vec()),
+                search_text: Some(search.into()),
+                size: 5,
+                dimensions: None,
+                source: None,
+            };
+            assert!(store.save_capture(item).unwrap().is_none());
+        }
+        let text = "normal content ".repeat(8192);
+        let seq = store.insert_text(&text).unwrap().unwrap();
+        let item = store.get(seq).unwrap().unwrap();
+        assert_eq!(item.search_text.unwrap(), truncate_search_text(&text));
+        assert_eq!(item.content, text);
     }
 
     #[test]
@@ -909,7 +1138,7 @@ mod tests {
                 sub_kind: None,
                 content: relative.into(),
                 raw_payload: None,
-                search_text: String::new(),
+                search_text: Some(String::new()),
                 size: 5,
                 dimensions: None,
                 source: None,
@@ -1043,6 +1272,36 @@ mod tests {
         for path in orphans {
             assert!(!path.exists(), "{}", path.display());
         }
+        std::fs::remove_dir_all(&store.data_dir).unwrap();
+    }
+
+    #[test]
+    fn cleanup_after_capture_skips_orphan_scan_when_empty_but_reclaims_deleted_media() {
+        let mut store = media_store();
+        let mut config = (*store.config).clone();
+        config.history.max_count = 1;
+        store.config = Arc::new(config);
+        let active = write_test_media(&store, "clipboard_images", "active.png");
+        let orphan = write_test_media(&store, "clipboard_images", "orphan.png");
+        insert_test_image(&store, "media/clipboard_images/active.png");
+
+        let idle = store.cleanup_after_capture().unwrap();
+        assert_eq!(idle.deleted_items, 0);
+        assert_eq!(idle.deleted_media, 0);
+        assert!(active.is_file());
+        assert!(orphan.is_file());
+
+        let full = store.cleanup().unwrap();
+        assert_eq!(full.deleted_items, 0);
+        assert_eq!(full.deleted_media, 1);
+        assert!(active.is_file());
+        assert!(!orphan.exists());
+
+        store.insert_text("newer item").unwrap();
+        let pruned = store.cleanup_after_capture().unwrap();
+        assert_eq!(pruned.deleted_items, 1);
+        assert_eq!(pruned.deleted_media, 1);
+        assert!(!active.exists());
         std::fs::remove_dir_all(&store.data_dir).unwrap();
     }
 
@@ -1260,5 +1519,141 @@ mod tests {
         }
         assert!(!image.exists());
         std::fs::remove_dir_all(&store.data_dir).unwrap();
+    }
+
+    #[test]
+    fn favorite_groups_multi_select_unstar_move_and_delete() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        db::initialize(&mut connection).unwrap();
+        let connection = Arc::new(Mutex::new(connection));
+        let mut config = ClipboardConfig::default();
+        config.content.delete_confirm = false;
+        config.content.delete_favorite_items = false;
+        let store = ClipboardStore {
+            write_connection: connection.clone(),
+            read_connection: connection,
+            data_dir: PathBuf::new(),
+            config: Arc::new(config),
+            on_change: Arc::new(Mutex::new(None)),
+        };
+        let g1 = store.create_group("Work", "").unwrap();
+        let g2 = store.create_group("Docs", "").unwrap();
+        let g3 = store.create_group("Archive", "").unwrap();
+
+        let seq_a = store.insert_text("multi-group item").unwrap().unwrap();
+        assert!(!store.get(seq_a).unwrap().unwrap().is_favorite);
+
+        store.add_favorite_group(seq_a, &g1.id).unwrap();
+        store.add_favorite_group(seq_a, &g2.id).unwrap();
+        store.add_favorite_group(seq_a, &g1.id).unwrap();
+        let item_a = store.get(seq_a).unwrap().unwrap();
+        assert!(item_a.is_favorite);
+        assert!(item_a.group_id.is_none());
+        assert_eq!(item_a.group_ids.len(), 2);
+        assert!(item_a.group_ids.contains(&g1.id));
+        assert!(item_a.group_ids.contains(&g2.id));
+
+        assert!(store.delete(&[seq_a], DeleteOptions::default()).is_err());
+
+        for gid in [&g1.id, &g2.id] {
+            let query = ClipboardQuery {
+                group_id: Some(gid.clone()),
+                ..Default::default()
+            };
+            let rows = store.query(&query).unwrap();
+            assert_eq!(rows.iter().map(|i| i.seq).collect::<Vec<_>>(), vec![seq_a]);
+            assert_eq!(store.count(&query).unwrap(), 1);
+        }
+
+        store.remove_favorite_group(seq_a, &g1.id).unwrap();
+        let item_a = store.get(seq_a).unwrap().unwrap();
+        assert!(item_a.is_favorite);
+        assert_eq!(item_a.group_ids, vec![g2.id.clone()]);
+        assert_eq!(
+            store
+                .count(&ClipboardQuery {
+                    group_id: Some(g1.id.clone()),
+                    ..Default::default()
+                })
+                .unwrap(),
+            0
+        );
+
+        store.remove_favorite_group(seq_a, &g2.id).unwrap();
+        let item_a = store.get(seq_a).unwrap().unwrap();
+        assert!(item_a.is_favorite);
+        assert!(item_a.group_ids.is_empty());
+
+        let seq_b = store
+            .insert_text("legacy grouped favorite")
+            .unwrap()
+            .unwrap();
+        store.set_group(seq_b, Some(&g1.id)).unwrap();
+        store.set_favorite(seq_b, true).unwrap();
+        let item_b = store.get(seq_b).unwrap().unwrap();
+        assert_eq!(item_b.group_id.as_deref(), Some(g1.id.as_str()));
+        assert_eq!(item_b.group_ids, vec![g1.id.clone()]);
+
+        store.add_favorite_group(seq_b, &g1.id).unwrap();
+        store.add_favorite_group(seq_b, &g2.id).unwrap();
+        let g1_query = ClipboardQuery {
+            group_id: Some(g1.id.clone()),
+            ..Default::default()
+        };
+        let g1_rows = store.query(&g1_query).unwrap();
+        assert_eq!(g1_rows.len(), 1);
+        assert_eq!(g1_rows[0].seq, seq_b);
+        assert_eq!(g1_rows[0].group_ids.len(), 2);
+        assert_eq!(store.count(&g1_query).unwrap(), 1);
+
+        store.set_group(seq_b, Some(&g3.id)).unwrap();
+        let item_b = store.get(seq_b).unwrap().unwrap();
+        assert_eq!(item_b.group_id.as_deref(), Some(g3.id.as_str()));
+        assert!(item_b.is_favorite);
+        assert_eq!(item_b.group_ids.len(), 3);
+        assert!(item_b.group_ids.contains(&g1.id));
+        assert!(item_b.group_ids.contains(&g2.id));
+        assert!(item_b.group_ids.contains(&g3.id));
+
+        store.set_favorite(seq_b, false).unwrap();
+        let item_b = store.get(seq_b).unwrap().unwrap();
+        assert!(!item_b.is_favorite);
+        assert_eq!(item_b.group_id.as_deref(), Some(g3.id.as_str()));
+        assert_eq!(item_b.group_ids, vec![g3.id.clone()]);
+        assert_eq!(store.count(&g1_query).unwrap(), 0);
+        assert_eq!(
+            store
+                .count(&ClipboardQuery {
+                    group_id: Some(g3.id.clone()),
+                    ..Default::default()
+                })
+                .unwrap(),
+            1
+        );
+
+        store.add_favorite_group(seq_b, &g2.id).unwrap();
+        store.remove_favorite_group(seq_b, &g3.id).unwrap();
+        let removed = store.get(seq_b).unwrap().unwrap();
+        assert_eq!(removed.group_ids, vec![g2.id.clone()]);
+        assert!(removed.group_id.is_none() && removed.is_favorite);
+
+        let seq_c = store.insert_text("survives group delete").unwrap().unwrap();
+        store.set_group(seq_c, Some(&g1.id)).unwrap();
+        store.add_favorite_group(seq_c, &g1.id).unwrap();
+        store.add_favorite_group(seq_c, &g2.id).unwrap();
+        store.delete_group(&g1.id).unwrap();
+        let item_c = store.get(seq_c).unwrap().unwrap();
+        assert!(item_c.is_favorite);
+        assert!(item_c.group_id.is_none());
+        assert_eq!(item_c.group_ids, vec![g2.id.clone()]);
+        store.delete_group(&g2.id).unwrap();
+        let item_c = store.get(seq_c).unwrap().unwrap();
+        assert!(item_c.is_favorite);
+        assert!(item_c.group_ids.is_empty());
+
+        assert!(store.add_favorite_group(seq_c, "missing").is_err());
+        assert!(store.add_favorite_group(i64::MAX, &g3.id).is_err());
+        assert!(store.remove_favorite_group(i64::MAX, &g3.id).is_err());
+        assert!(store.remove_favorite_group(seq_c, " ").is_err());
     }
 }

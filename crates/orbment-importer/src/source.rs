@@ -86,6 +86,17 @@ pub fn json(path: &Path) -> Result<Value> {
 
 /// Source databases are opened read-only; the Online Backup API includes committed WAL data.
 pub fn snapshot(path: &Path, temporary: &Path, index: usize) -> Result<Connection> {
+    let target = temporary.join(format!("snapshot-{index}.db"));
+    let mut destination = Connection::open(&target)?;
+    snapshot_into(path, &mut destination)?;
+    drop(destination);
+    Ok(Connection::open_with_flags(
+        target,
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?)
+}
+
+pub fn snapshot_into(path: &Path, destination: &mut Connection) -> Result<()> {
     let original = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| format!("{}: {}", tr("importer.snapshot_failed"), path.display()))?;
     original.busy_timeout(Duration::from_secs(5))?;
@@ -94,16 +105,27 @@ pub fn snapshot(path: &Path, temporary: &Path, index: usize) -> Result<Connectio
     original
         .execute_batch("BEGIN; SELECT count(*) FROM sqlite_schema;")
         .with_context(|| format!("{}: {}", tr("importer.snapshot_failed"), path.display()))?;
-    let target = temporary.join(format!("snapshot-{index}.db"));
-    let mut destination = Connection::open(&target)?;
-    Backup::new(&original, &mut destination)?
+    Backup::new(&original, destination)?
         .run_to_completion(256, Duration::from_millis(20), None)
         .with_context(|| format!("{}: {}", tr("importer.snapshot_failed"), path.display()))?;
-    drop(destination);
-    Ok(Connection::open_with_flags(
-        target,
-        OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?)
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn working_snapshot_includes_committed_wal_and_isolates_edits() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("original.db");
+    let db = Connection::open(&path)?;
+    db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t (v); INSERT INTO t VALUES (7); BEGIN; INSERT INTO t VALUES (9);")?;
+    let mut copy = Connection::open(tmp.path().join("working.db"))?;
+    snapshot_into(&path, &mut copy)?;
+    let value = |c: &Connection| c.query_row("SELECT sum(v) FROM t", [], |r| r.get::<_, i64>(0));
+    assert_eq!(value(&copy)?, 7);
+    copy.execute("DELETE FROM t", [])?;
+    db.execute_batch("ROLLBACK;")?;
+    assert_eq!(value(&db)?, 7);
+    Ok(())
 }
 
 pub fn table_exists(conn: &Connection, name: &str) -> Result<bool> {

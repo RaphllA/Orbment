@@ -6,7 +6,7 @@ use orbment_core::{
 use orbment_quickask::{ContextImage, QuickContext};
 use orbment_ui::D2dContext;
 use orbment_vision::{
-    CaptureTextKind, CapturedImage, Point, Rect, VisionEvent, VisionService,
+    CaptureTextKind, CapturedImage, PinInfo, Point, Rect, VisionEvent, VisionService,
     capture_overlay::{self, CaptureAction, CaptureSource},
     long_shot::{AutoScrollOptions, Axis, LongShotAction, LongShotOutcome, ScrollChannel},
     ocr_onnx::{OnnxOcr, PostprocessOptions},
@@ -120,6 +120,47 @@ struct LongShotParams {
     region: Option<Rect>,
     horizontal: bool,
     window_messages: bool,
+    automatic: Option<bool>,
+}
+#[derive(Debug)]
+enum LongShotStart {
+    Select {
+        horizontal: bool,
+        window_messages: bool,
+        automatic: Option<bool>,
+    },
+    Capture {
+        region: Rect,
+        horizontal: bool,
+        window_messages: bool,
+        automatic: bool,
+    },
+}
+fn resolve_longshot_start(request: LongShotParams) -> Result<LongShotStart> {
+    match request.region {
+        Some(region) => Ok(LongShotStart::Capture {
+            region: region.validate()?,
+            horizontal: request.horizontal,
+            window_messages: request.window_messages,
+            automatic: request.automatic.unwrap_or(true),
+        }),
+        None => Ok(LongShotStart::Select {
+            horizontal: request.horizontal,
+            window_messages: request.window_messages,
+            automatic: request.automatic,
+        }),
+    }
+}
+fn longshot_pending_params(
+    horizontal: bool,
+    window_messages: bool,
+    automatic: Option<bool>,
+) -> Value {
+    json!({
+        "horizontal": horizontal,
+        "window_messages": window_messages,
+        "automatic": automatic,
+    })
 }
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -148,10 +189,10 @@ struct ImageActionParams {
 #[derive(Default)]
 struct PendingImageActions {
     next: u64,
-    images: std::collections::HashMap<u64, CapturedImage>,
+    images: std::collections::HashMap<u64, Arc<CapturedImage>>,
 }
 impl PendingImageActions {
-    fn bind(&mut self, command: (String, Value), image: &CapturedImage) -> (String, Value) {
+    fn bind(&mut self, command: (String, Value), image: &Arc<CapturedImage>) -> (String, Value) {
         if !matches!(
             command.0.as_str(),
             "vision.copy_image"
@@ -163,10 +204,10 @@ impl PendingImageActions {
             return command;
         }
         self.next += 1;
-        self.images.insert(self.next, image.clone());
+        self.images.insert(self.next, Arc::clone(image));
         (command.0, json!({"capture_id":self.next}))
     }
-    fn take(&mut self, id: u64) -> Result<CapturedImage> {
+    fn take(&mut self, id: u64) -> Result<Arc<CapturedImage>> {
         self.images.remove(&id).context("Capture action expired")
     }
 }
@@ -174,7 +215,7 @@ impl PendingImageActions {
 pub struct OcrJob {
     engine: Arc<dyn OcrEngine>,
     path: PathBuf,
-    image: Option<CapturedImage>,
+    image: Option<Arc<CapturedImage>>,
 }
 struct OcrInputFile(PathBuf);
 impl Drop for OcrInputFile {
@@ -207,7 +248,7 @@ impl OcrJob {
 }
 
 pub struct CaptureJob {
-    image: CapturedImage,
+    image: Arc<CapturedImage>,
     path: PathBuf,
     result: Value,
 }
@@ -241,7 +282,7 @@ pub struct VisionModule {
     hwnd: usize,
     service: Option<VisionService>,
     state: ServiceState,
-    last: Option<(CapturedImage, Rect)>,
+    last: Option<(Arc<CapturedImage>, Rect)>,
     hidden_at_ms: Option<u64>,
     last_pin: Option<String>,
     counter: u64,
@@ -313,6 +354,50 @@ impl VisionModule {
             .as_ref()
             .is_some_and(VisionService::has_active_capture)
     }
+    pub fn hidden_pins(&self) -> Vec<PinInfo> {
+        if self.state != ServiceState::Running {
+            return Vec::new();
+        }
+        self.service
+            .as_ref()
+            .map(VisionService::hidden_pins)
+            .unwrap_or_default()
+    }
+    pub fn has_hidden_pins(&self) -> bool {
+        self.state == ServiceState::Running
+            && self
+                .service
+                .as_ref()
+                .is_some_and(VisionService::has_hidden_pins)
+    }
+    pub fn restore_hidden_pin(&mut self, id: &str) -> Result<()> {
+        if self.state != ServiceState::Running {
+            return Ok(());
+        }
+        let Some(service) = self.service.as_mut() else {
+            return Ok(());
+        };
+        if !service.hidden_pins().iter().any(|pin| pin.id == id) {
+            return Ok(());
+        }
+        service.set_pin_visible(id, true)?;
+        self.last_pin = Some(id.into());
+        self.hidden_at_ms = None;
+        Ok(())
+    }
+    pub fn restore_all_hidden_pins(&mut self) -> Result<usize> {
+        if self.state != ServiceState::Running {
+            return Ok(0);
+        }
+        let Some(service) = self.service.as_mut() else {
+            return Ok(0);
+        };
+        let restored = service.show_hidden_pins()?;
+        if restored > 0 {
+            self.hidden_at_ms = None;
+        }
+        Ok(restored)
+    }
     pub fn close_active_capture(&mut self) {
         if let Some(service) = &mut self.service {
             service.close_capture();
@@ -336,7 +421,7 @@ impl VisionModule {
                 .context("Pin history entry was not found")?
                 .bounds
         };
-        self.last = Some((self.service()?.pin_image_data(id)?, bounds));
+        self.last = Some((Arc::new(self.service()?.pin_image_data(id)?), bounds));
         self.hidden_at_ms = None;
         self.last_pin = active.then(|| id.into());
         Ok(())
@@ -511,8 +596,7 @@ impl VisionModule {
                 request
                     .region
                     .unwrap_or_else(capture_overlay::virtual_desktop)
-            }
-            .validate()?;
+            };
             (self.service()?.capture(rect)?, rect)
         };
         let path = match request.output_path {
@@ -534,7 +618,8 @@ impl VisionModule {
         } else {
             None
         };
-        self.last = Some((image.clone(), rect));
+        let image = Arc::new(image);
+        self.last = Some((Arc::clone(&image), rect));
         self.hidden_at_ms = None;
         self.last_pin = pin_id.clone();
         Ok(CaptureJob {
@@ -565,15 +650,11 @@ impl VisionModule {
             (path, None)
         } else {
             let image = if let Some(region) = request.region {
-                self.service()?.capture(region.validate()?)?
+                Arc::new(self.service()?.capture(region)?)
             } else if let Some(id) = request.capture_id {
                 self.image_actions.take(id)?
             } else {
-                self.last
-                    .as_ref()
-                    .context("Capture an image first")?
-                    .0
-                    .clone()
+                Arc::clone(&self.last.as_ref().context("Capture an image first")?.0)
             };
             let path = Self::ocr_input_path();
             (path, Some(image))
@@ -634,11 +715,7 @@ impl VisionModule {
         let image = if let Some(id) = request.capture_id {
             self.image_actions.take(id)?
         } else {
-            self.last
-                .as_ref()
-                .context("Capture an image first")?
-                .0
-                .clone()
+            Arc::clone(&self.last.as_ref().context("Capture an image first")?.0)
         };
         self.spawn(move || {
             Completion::QuickContext(image.png_bytes().map(|bytes| QuickContext {
@@ -681,6 +758,7 @@ impl VisionModule {
                     .as_ref()
                     .context("剪贴板没有图片或文本，请先截图或复制内容")?
                     .0
+                    .as_ref()
                     .clone();
                 self.service()?.pin_image(image, point)?
             }
@@ -688,20 +766,16 @@ impl VisionModule {
         self.last_pin = Some(id);
         Ok(())
     }
-    fn selected_image(&mut self, params: Value) -> Result<(CapturedImage, Option<String>)> {
+    fn selected_image(&mut self, params: Value) -> Result<(Arc<CapturedImage>, Option<String>)> {
         let request: ImageActionParams = crate::parameters(params)?;
         if let Some(id) = request.capture_id {
             return Ok((self.image_actions.take(id)?, None));
         }
         if let Some(id) = self.last_pin.clone() {
-            return Ok((self.service()?.pin_image_data(&id)?, Some(id)));
+            return Ok((Arc::new(self.service()?.pin_image_data(&id)?), Some(id)));
         }
         Ok((
-            self.last
-                .as_ref()
-                .context("Capture an image first")?
-                .0
-                .clone(),
+            Arc::clone(&self.last.as_ref().context("Capture an image first")?.0),
             None,
         ))
     }
@@ -819,7 +893,7 @@ impl VisionModule {
                 };
                 // Teardown and restoration stay outside the overlay's message handler.
                 self.close_active_capture();
-                let result = orbment_vision::save_image_dialog(owner, &image);
+                let result = orbment_vision::save_image_dialog(owner, image.as_ref());
                 drop(visibility);
                 let path = result?;
                 if path.is_some() {
@@ -854,13 +928,13 @@ impl VisionModule {
                 };
                 self.service()?.replace_pin_image(&id, image.clone())?;
                 let bounds = self.service()?.pin_bounds(&id)?;
-                self.last = Some((image, bounds));
+                self.last = Some((Arc::new(image), bounds));
                 self.last_pin = Some(id);
                 self.hidden_at_ms = None;
             }
             "vision.copy_image" => {
                 let (image, _) = self.selected_image(params)?;
-                crate::clipboard::copy_image(HWND(self.hwnd as *mut _), &image)?;
+                crate::clipboard::copy_image(HWND(self.hwnd as *mut _), image.as_ref())?;
                 self.feedback = Some(orbment_ui::OverlayFloatingWindow::new(
                     self.graphics.clone(),
                     "图片已复制到剪贴板",
@@ -1108,17 +1182,27 @@ impl VisionModule {
             self.export_cancel.is_none(),
             "Wait for the recording export to finish"
         );
-        if request.region.is_none() && self.last.is_none() {
-            self.service()?.begin_capture()?;
-            self.pending_capture = Some((
-                "vision.longshot".into(),
-                json!({
-                    "horizontal":request.horizontal, "window_messages":request.window_messages,
-                }),
-            ));
-            return Ok(());
-        }
-        let region = self.selected_rect(request.region)?;
+        let (region, horizontal, window_messages, automatic) =
+            match resolve_longshot_start(request)? {
+                LongShotStart::Select {
+                    horizontal,
+                    window_messages,
+                    automatic,
+                } => {
+                    self.service()?.begin_longshot_selection()?;
+                    self.pending_capture = Some((
+                        "vision.longshot".into(),
+                        longshot_pending_params(horizontal, window_messages, automatic),
+                    ));
+                    return Ok(());
+                }
+                LongShotStart::Capture {
+                    region,
+                    horizontal,
+                    window_messages,
+                    automatic,
+                } => (region, horizontal, window_messages, automatic),
+            };
         self.service()?.set_capture_excluded(true)?;
         let options = AutoScrollOptions {
             region,
@@ -1126,17 +1210,17 @@ impl VisionModule {
                 x: region.x + region.width / 2.0,
                 y: region.y + region.height / 2.0,
             },
-            axis: if request.horizontal {
+            axis: if horizontal {
                 Axis::Horizontal
             } else {
                 Axis::Vertical
             },
-            channel: if request.window_messages {
+            channel: if window_messages {
                 ScrollChannel::WindowMessage
             } else {
                 ScrollChannel::Input
             },
-            steps: if request.horizontal { 1 } else { -1 },
+            steps: if horizontal { 1 } else { -1 },
             settle: Duration::from_millis(350),
             max_frames: 200,
             auto_crop_on_scroll_back: ctx.config.vision.long_shot.auto_crop_on_scroll_back,
@@ -1144,10 +1228,12 @@ impl VisionModule {
         let cancel = Arc::new(AtomicBool::new(false));
         self.longshot_cancel = Some(cancel.clone());
         self.spawn(move || {
-            Completion::LongShot(
-                region,
-                orbment_vision::long_shot::capture_automatically(&options, &cancel, |_, _| {}),
-            )
+            let outcome = if automatic {
+                orbment_vision::long_shot::capture_automatically(&options, &cancel, |_, _| {})
+            } else {
+                orbment_vision::long_shot::capture_interactively(&options, &cancel, |_, _| {})
+            };
+            Completion::LongShot(region, outcome)
         });
         Ok(())
     }
@@ -1161,7 +1247,7 @@ impl VisionModule {
         if self.ocr_pins.get(&id) == Some(&revision) {
             return Ok(());
         }
-        let image = self.service()?.pin_ocr_image_data(&id)?;
+        let image = Arc::new(self.service()?.pin_ocr_image_data(&id)?);
         let path = Self::ocr_input_path();
         let job = OcrJob {
             engine: ctx.ocr.resolve(&ctx.config.app.ocr_engine_tier)?,
@@ -1187,13 +1273,13 @@ impl VisionModule {
         }
         let request: Annotation = crate::parameters(params)?;
         let scene = request.scene;
-        let (image, _) = self.last.as_mut().context("Capture an image first")?;
-        let rendered = scene.render(image)?;
+        let (image, _) = self.last.as_ref().context("Capture an image first")?;
+        let rendered = scene.render(image.as_ref())?;
         let id = request.id.or_else(|| self.last_pin.clone());
         if let Some(id) = id {
             self.service()?.set_pin_scene(&id, scene)?;
         }
-        self.last.as_mut().expect("capture exists").0 = rendered;
+        self.last.as_mut().expect("capture exists").0 = Arc::new(rendered);
         Ok(())
     }
     pub fn poll(&mut self) -> (Vec<(String, Value)>, Vec<anyhow::Error>) {
@@ -1257,33 +1343,23 @@ impl VisionModule {
                         rect,
                         action,
                     } => {
-                        pins_changed |= action == CaptureAction::Pin;
-                        let pin = if action == CaptureAction::Pin {
-                            Some(service.pin_image(
-                                image.clone(),
-                                Point {
-                                    x: rect.x,
-                                    y: rect.y,
-                                },
-                            ))
-                        } else {
-                            None
-                        };
-                        self.last = Some((image, rect));
-                        self.last_pin = None;
-                        self.hidden_at_ms = None;
-                        if let Some(pin) = pin {
-                            match pin {
-                                Ok(id) => self.last_pin = Some(id),
-                                Err(error) => errors.push(error),
-                            }
+                        let (command, error, pinned) = handle_capture_ready(
+                            &mut self.last,
+                            &mut self.last_pin,
+                            &mut self.hidden_at_ms,
+                            &mut self.pending_capture,
+                            &mut self.image_actions,
+                            image,
+                            rect,
+                            action,
+                            |image, point| service.pin_image(image, point),
+                        );
+                        pins_changed |= pinned;
+                        if let Some(error) = error {
+                            errors.push(error);
                         }
-                        let pending = self.pending_capture.take();
-                        if let Some(command) = capture_completion_action(action, pending) {
-                            actions.push(
-                                self.image_actions
-                                    .bind(command, &self.last.as_ref().unwrap().0),
-                            );
+                        if let Some(command) = command {
+                            actions.push(command);
                         }
                     }
                     VisionEvent::CaptureCancelled => {
@@ -1359,148 +1435,150 @@ impl VisionModule {
             {
                 errors.push(anyhow::anyhow!("Vision worker panicked"));
             }
-            let result = (|| -> Result<()> {
-                match completion {
-                    Completion::LongShot(rect, outcome) => {
-                        let cancelled = self
-                            .longshot_cancel
-                            .take()
-                            .is_some_and(|cancel| cancel.load(Ordering::Acquire));
-                        if let Err(error) = self
-                            .service()
-                            .and_then(|service| service.set_capture_excluded(false))
-                        {
-                            errors.push(error);
+            let result =
+                (|| -> Result<()> {
+                    match completion {
+                        Completion::LongShot(rect, outcome) => {
+                            let cancelled = self
+                                .longshot_cancel
+                                .take()
+                                .is_some_and(|cancel| cancel.load(Ordering::Acquire));
+                            if let Err(error) = self
+                                .service()
+                                .and_then(|service| service.set_capture_excluded(false))
+                            {
+                                errors.push(error);
+                            }
+                            let outcome = outcome?;
+                            if !cancelled && outcome.action != LongShotAction::Cancel {
+                                self.last_pin = if outcome.action == LongShotAction::Pin {
+                                    let id = self.service()?.pin_image(
+                                        outcome.image.clone(),
+                                        Point {
+                                            x: rect.x,
+                                            y: rect.y,
+                                        },
+                                    )?;
+                                    pins_changed = true;
+                                    Some(id)
+                                } else {
+                                    None
+                                };
+                                let image = Arc::new(outcome.image);
+                                self.last = Some((Arc::clone(&image), rect));
+                                self.hidden_at_ms = None;
+                                match outcome.action {
+                                    LongShotAction::Copy => {
+                                        actions.push(self.image_actions.bind(
+                                            ("vision.copy_image".into(), Value::Null),
+                                            &image,
+                                        ));
+                                    }
+                                    LongShotAction::Save => {
+                                        actions.push(self.image_actions.bind(
+                                            ("vision.save_image".into(), Value::Null),
+                                            &image,
+                                        ));
+                                    }
+                                    LongShotAction::Pin | LongShotAction::Cancel => {}
+                                }
+                            }
                         }
-                        let outcome = outcome?;
-                        if !cancelled && outcome.action != LongShotAction::Cancel {
-                            self.last_pin = if outcome.action == LongShotAction::Pin {
-                                let id = self.service()?.pin_image(
-                                    outcome.image.clone(),
-                                    Point {
-                                        x: rect.x,
-                                        y: rect.y,
-                                    },
-                                )?;
-                                pins_changed = true;
-                                Some(id)
+                        Completion::PinOcr(id, revision, path, result) => {
+                            self.pending_png_paths.remove(&path);
+                            if self.ocr_pins.get(&id) != Some(&revision) {
+                                return Ok(());
+                            }
+                            self.ocr_pins.remove(&id);
+                            let service = self.service()?;
+                            if service.list_pins().iter().any(|pin| pin.id == id)
+                                && service.pin_image_revision(&id)? == revision
+                            {
+                                service.set_pin_ocr(&id, result?)?;
+                            }
+                        }
+                        Completion::Ocr(path, result) => {
+                            if let Some(path) = path {
+                                self.pending_png_paths.remove(&path);
+                            }
+                            let result = result?;
+                            self.last_pin = Some(self.service()?.pin_text(
+                                result.text,
+                                false,
+                                Point { x: 80.0, y: 80.0 },
+                            )?);
+                            pins_changed = true;
+                        }
+                        Completion::Export(path) => {
+                            self.export_cancel = None;
+                            if let Err(error) = self
+                                .service()
+                                .and_then(|service| service.set_capture_excluded(false))
+                            {
+                                errors.push(error);
+                            }
+                            self.exported.push(path?);
+                            self.feedback = Some(orbment_ui::OverlayFloatingWindow::new(
+                                self.graphics.clone(),
+                                "录屏已保存",
+                                2000,
+                            )?);
+                        }
+                        Completion::Recorded {
+                            recording,
+                            path,
+                            format,
+                            effects,
+                            close_after_export,
+                        } => {
+                            let cancelled = self
+                                .export_cancel
+                                .take()
+                                .is_some_and(|cancel| cancel.load(Ordering::Acquire));
+                            if let Err(error) = self
+                                .service()
+                                .and_then(|service| service.set_capture_excluded(false))
+                            {
+                                errors.push(error);
+                            }
+                            let mut recording = (*recording)?;
+                            if cancelled {
+                                recording.cancel()?;
                             } else {
-                                None
-                            };
-                            self.last = Some((outcome.image, rect));
-                            self.hidden_at_ms = None;
-                            match outcome.action {
-                                LongShotAction::Copy => {
-                                    actions.push(self.image_actions.bind(
-                                        ("vision.copy_image".into(), Value::Null),
-                                        &self.last.as_ref().unwrap().0,
-                                    ));
-                                }
-                                LongShotAction::Save => {
-                                    actions.push(self.image_actions.bind(
-                                        ("vision.save_image".into(), Value::Null),
-                                        &self.last.as_ref().unwrap().0,
-                                    ));
-                                }
-                                LongShotAction::Pin | LongShotAction::Cancel => {}
+                                self.editor = Some(crate::recording_editor::RecordingEditor::new(
+                                    self.graphics.clone(),
+                                    HWND(self.hwnd as *mut _),
+                                    recording,
+                                    path,
+                                    format,
+                                    effects,
+                                    close_after_export,
+                                )?);
+                            }
+                        }
+                        Completion::Capture(path, result) => {
+                            self.pending_png_paths.remove(&path);
+                            result?;
+                        }
+                        Completion::QuickSaved(path, result) => {
+                            self.pending_png_paths.remove(&path);
+                            let path = result?;
+                            tracing::info!(path=%path.display(), "Capture saved");
+                            self.feedback = Some(orbment_ui::OverlayFloatingWindow::new(
+                                self.graphics.clone(),
+                                &orbment_core::i18n::tr("vision.quick_saved"),
+                                1600,
+                            )?);
+                        }
+                        Completion::QuickContext(result) => self.quick_contexts.push(result?),
+                        Completion::RequestFinished(path) => {
+                            if let Some(path) = path {
+                                self.pending_png_paths.remove(&path);
                             }
                         }
                     }
-                    Completion::PinOcr(id, revision, path, result) => {
-                        self.pending_png_paths.remove(&path);
-                        if self.ocr_pins.get(&id) != Some(&revision) {
-                            return Ok(());
-                        }
-                        self.ocr_pins.remove(&id);
-                        let service = self.service()?;
-                        if service.list_pins().iter().any(|pin| pin.id == id)
-                            && service.pin_image_revision(&id)? == revision
-                        {
-                            service.set_pin_ocr(&id, result?)?;
-                        }
-                    }
-                    Completion::Ocr(path, result) => {
-                        if let Some(path) = path {
-                            self.pending_png_paths.remove(&path);
-                        }
-                        let result = result?;
-                        self.last_pin = Some(self.service()?.pin_text(
-                            result.text,
-                            false,
-                            Point { x: 80.0, y: 80.0 },
-                        )?);
-                        pins_changed = true;
-                    }
-                    Completion::Export(path) => {
-                        self.export_cancel = None;
-                        if let Err(error) = self
-                            .service()
-                            .and_then(|service| service.set_capture_excluded(false))
-                        {
-                            errors.push(error);
-                        }
-                        self.exported.push(path?);
-                        self.feedback = Some(orbment_ui::OverlayFloatingWindow::new(
-                            self.graphics.clone(),
-                            "录屏已保存",
-                            2000,
-                        )?);
-                    }
-                    Completion::Recorded {
-                        recording,
-                        path,
-                        format,
-                        effects,
-                        close_after_export,
-                    } => {
-                        let cancelled = self
-                            .export_cancel
-                            .take()
-                            .is_some_and(|cancel| cancel.load(Ordering::Acquire));
-                        if let Err(error) = self
-                            .service()
-                            .and_then(|service| service.set_capture_excluded(false))
-                        {
-                            errors.push(error);
-                        }
-                        let mut recording = (*recording)?;
-                        if cancelled {
-                            recording.cancel()?;
-                        } else {
-                            self.editor = Some(crate::recording_editor::RecordingEditor::new(
-                                self.graphics.clone(),
-                                HWND(self.hwnd as *mut _),
-                                recording,
-                                path,
-                                format,
-                                effects,
-                                close_after_export,
-                            )?);
-                        }
-                    }
-                    Completion::Capture(path, result) => {
-                        self.pending_png_paths.remove(&path);
-                        result?;
-                    }
-                    Completion::QuickSaved(path, result) => {
-                        self.pending_png_paths.remove(&path);
-                        let path = result?;
-                        tracing::info!(path=%path.display(), "Capture saved");
-                        self.feedback = Some(orbment_ui::OverlayFloatingWindow::new(
-                            self.graphics.clone(),
-                            &orbment_core::i18n::tr("vision.quick_saved"),
-                            1600,
-                        )?);
-                    }
-                    Completion::QuickContext(result) => self.quick_contexts.push(result?),
-                    Completion::RequestFinished(path) => {
-                        if let Some(path) = path {
-                            self.pending_png_paths.remove(&path);
-                        }
-                    }
-                }
-                Ok(())
-            })();
+                    Ok(())
+                })();
             if let Err(error) = result {
                 errors.push(error);
             }
@@ -1530,16 +1608,17 @@ impl VisionModule {
                 .is_some_and(crate::recording_editor::RecordingEditor::is_visible)
     }
     pub fn sync_idle(&mut self, now_ms: u64) {
-        if self.last.is_none()
-            || self.image_ui_visible()
+        let keep_resident = self.image_ui_visible()
+            || self.has_hidden_pins()
             || self.recording.is_some()
             || self.longshot_cancel.is_some()
-            || self.pending_capture.is_some()
-        {
-            self.hidden_at_ms = None;
-        } else {
-            self.hidden_at_ms.get_or_insert(now_ms);
-        }
+            || self.pending_capture.is_some();
+        self.hidden_at_ms = next_hidden_at_ms(
+            self.hidden_at_ms,
+            now_ms,
+            self.last.is_some(),
+            keep_resident,
+        );
     }
     pub fn clear_traces(&mut self, ctx: &CoreContext) -> Result<()> {
         orbment_vision::shell_menu::cleanup()?;
@@ -1577,15 +1656,12 @@ impl OrbmentModule for VisionModule {
         self.state
     }
     fn ui_state(&self) -> UiSurfaceState {
-        if self.image_ui_visible() {
-            UiSurfaceState::Visible
-        } else if let Some(hidden_at_ms) = self.hidden_at_ms {
-            UiSurfaceState::HiddenIdlePending { hidden_at_ms }
-        } else if self.last.is_some() {
-            UiSurfaceState::HiddenResident
-        } else {
-            UiSurfaceState::Unloaded
-        }
+        resolve_ui_state(
+            self.image_ui_visible(),
+            self.has_hidden_pins(),
+            self.hidden_at_ms,
+            self.last.is_some(),
+        )
     }
     fn start_service(&mut self, ctx: &CoreContext) -> Result<()> {
         self.apply_config(ctx)
@@ -1604,7 +1680,9 @@ impl OrbmentModule for VisionModule {
         Ok(())
     }
     fn reclaim_idle_ui_and_cache(&mut self, _: &CoreContext) -> Result<()> {
-        if matches!(self.ui_state(), UiSurfaceState::HiddenIdlePending { .. }) {
+        if !self.has_hidden_pins()
+            && matches!(self.ui_state(), UiSurfaceState::HiddenIdlePending { .. })
+        {
             self.last.take();
             self.hidden_at_ms = None;
         }
@@ -1658,10 +1736,119 @@ impl OrbmentModule for VisionModule {
     }
 }
 
+fn next_hidden_at_ms(
+    current: Option<u64>,
+    now_ms: u64,
+    has_last: bool,
+    keep_resident: bool,
+) -> Option<u64> {
+    if !has_last || keep_resident {
+        None
+    } else {
+        current.or(Some(now_ms))
+    }
+}
+
+fn resolve_ui_state(
+    image_ui_visible: bool,
+    has_hidden_pins: bool,
+    hidden_at_ms: Option<u64>,
+    has_last: bool,
+) -> UiSurfaceState {
+    if image_ui_visible {
+        UiSurfaceState::Visible
+    } else if has_hidden_pins {
+        UiSurfaceState::HiddenResident
+    } else if let Some(hidden_at_ms) = hidden_at_ms {
+        UiSurfaceState::HiddenIdlePending { hidden_at_ms }
+    } else if has_last {
+        UiSurfaceState::HiddenResident
+    } else {
+        UiSurfaceState::Unloaded
+    }
+}
+
+fn is_longshot_capture(action: CaptureAction, pending: Option<&(String, Value)>) -> bool {
+    action == CaptureAction::Longshot
+        || (action == CaptureAction::Confirm
+            && pending.is_some_and(|(command, _)| command == "vision.longshot"))
+}
+
+fn longshot_command_for_selection(
+    rect: Rect,
+    pending: Option<&(String, Value)>,
+) -> (String, Value) {
+    let preserved = pending
+        .filter(|(command, _)| command == "vision.longshot")
+        .and_then(|(_, params)| crate::parameters::<LongShotParams>(params.clone()).ok())
+        .unwrap_or_default();
+    (
+        "vision.longshot".into(),
+        json!({
+            "region": rect,
+            "horizontal": preserved.horizontal,
+            "window_messages": preserved.window_messages,
+            "automatic": preserved.automatic.unwrap_or(false),
+        }),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_capture_ready(
+    last: &mut Option<(Arc<CapturedImage>, Rect)>,
+    last_pin: &mut Option<String>,
+    hidden_at_ms: &mut Option<u64>,
+    pending_capture: &mut Option<(String, Value)>,
+    image_actions: &mut PendingImageActions,
+    image: CapturedImage,
+    rect: Rect,
+    action: CaptureAction,
+    pin_image: impl FnOnce(CapturedImage, Point) -> Result<String>,
+) -> (Option<(String, Value)>, Option<anyhow::Error>, bool) {
+    let pending = pending_capture.take();
+    if is_longshot_capture(action, pending.as_ref()) {
+        return (
+            capture_completion_action(action, rect, pending),
+            None,
+            false,
+        );
+    }
+    let pins_changed = action == CaptureAction::Pin;
+    let mut pin_error = None;
+    let pin = if action == CaptureAction::Pin {
+        Some(pin_image(
+            image.clone(),
+            Point {
+                x: rect.x,
+                y: rect.y,
+            },
+        ))
+    } else {
+        None
+    };
+    let image = Arc::new(image);
+    *last = Some((Arc::clone(&image), rect));
+    *last_pin = None;
+    *hidden_at_ms = None;
+    if let Some(pin) = pin {
+        match pin {
+            Ok(id) => *last_pin = Some(id),
+            Err(error) => pin_error = Some(error),
+        }
+    }
+    let command = capture_completion_action(action, rect, pending)
+        .map(|command| image_actions.bind(command, &image));
+    (command, pin_error, pins_changed)
+}
+
 fn capture_completion_action(
     action: CaptureAction,
+    rect: Rect,
     pending: Option<(String, Value)>,
 ) -> Option<(String, Value)> {
+    if is_longshot_capture(action, pending.as_ref()) {
+        return Some(longshot_command_for_selection(rect, pending.as_ref()));
+    }
     let command = match action {
         CaptureAction::Confirm => {
             return Some(pending.unwrap_or_else(|| ("vision.copy_image".into(), Value::Null)));
@@ -1670,7 +1857,7 @@ fn capture_completion_action(
         CaptureAction::Pin => return None,
         CaptureAction::Save => "vision.save_image",
         CaptureAction::QuickSave => "vision.quick_save",
-        CaptureAction::Longshot => "vision.longshot",
+        CaptureAction::Longshot => unreachable!("handled by is_longshot_capture"),
         CaptureAction::Record => "vision.record_start",
         CaptureAction::Ocr => "vision.ocr_show",
         CaptureAction::QuickAsk => "quick_ask.capture",
@@ -1900,29 +2087,34 @@ mod tests {
 
     #[test]
     fn capture_completion_defaults_to_copy_and_never_implicitly_pins() {
+        let rect = Rect::default();
         assert_eq!(
-            capture_completion_action(CaptureAction::Confirm, None),
+            capture_completion_action(CaptureAction::Confirm, rect, None),
             Some(("vision.copy_image".into(), Value::Null))
         );
         let pending = Some(("vision.ocr_show".into(), Value::Null));
         assert_eq!(
-            capture_completion_action(CaptureAction::Copy, pending.clone()),
+            capture_completion_action(CaptureAction::Copy, rect, pending.clone()),
             Some(("vision.copy_image".into(), Value::Null))
         );
         assert_eq!(
-            capture_completion_action(CaptureAction::Confirm, pending.clone()),
+            capture_completion_action(CaptureAction::Confirm, rect, pending.clone()),
             pending
         );
-        assert_eq!(capture_completion_action(CaptureAction::Pin, None), None);
+        assert_eq!(
+            capture_completion_action(CaptureAction::Pin, rect, None),
+            None
+        );
         assert_eq!(
             capture_completion_action(
                 CaptureAction::Save,
+                rect,
                 Some(("vision.ocr_show".into(), Value::Null))
             ),
             Some(("vision.save_image".into(), Value::Null)),
         );
         assert_eq!(
-            capture_completion_action(CaptureAction::QuickSave, pending),
+            capture_completion_action(CaptureAction::QuickSave, rect, pending),
             Some(("vision.quick_save".into(), Value::Null)),
         );
     }
@@ -1953,7 +2145,8 @@ mod tests {
 
     #[test]
     fn record_selection_arms_the_hud_unless_direct_start_is_requested() {
-        let (action, params) = capture_completion_action(CaptureAction::Record, None).unwrap();
+        let (action, params) =
+            capture_completion_action(CaptureAction::Record, Rect::default(), None).unwrap();
         assert_eq!(action, "vision.record_start");
         let request: RecordParams = crate::parameters(params).unwrap();
         assert!(!request.quick);
@@ -1977,6 +2170,10 @@ mod tests {
         }
     }
 
+    fn shared_image() -> Arc<CapturedImage> {
+        Arc::new(image())
+    }
+
     fn module() -> VisionModule {
         VisionModule::new(Rc::new(D2dContext::new().unwrap()), HWND::default())
     }
@@ -1996,7 +2193,7 @@ mod tests {
         std::fs::write(&existing, b"preserved").unwrap();
         let mut module = module();
         module.state = ServiceState::Running;
-        module.last = Some((image(), Rect::default()));
+        module.last = Some((shared_image(), Rect::default()));
         let mut outputs = Vec::new();
         for _ in 0..2 {
             let result = module
@@ -2069,7 +2266,7 @@ mod tests {
                 width: 1.0,
                 height: 1.0,
             };
-            module.last = Some((image(), original_rect));
+            module.last = Some((shared_image(), original_rect));
             module.last_pin = Some("previous-pin".into());
             module.longshot_cancel = Some(Arc::new(AtomicBool::new(cancelled)));
             let mut discarded = image();
@@ -2129,7 +2326,7 @@ mod tests {
             assert_eq!(actions.len(), 1);
             assert_eq!(actions[0].0, command);
             assert!(module.longshot_cancel.is_none());
-            module.last = Some((image(), Rect::default()));
+            module.last = Some((shared_image(), Rect::default()));
             module.last_pin = Some("newer-text-pin".into());
             let (selected, pin) = module.selected_image(actions[0].1.clone()).unwrap();
             assert_eq!((selected.width, selected.height), (1, 2));
@@ -2142,8 +2339,9 @@ mod tests {
     #[test]
     fn deferred_quick_save_owns_the_capture_instead_of_the_next_selected_image() {
         let mut module = module();
-        let command = capture_completion_action(CaptureAction::QuickSave, None).unwrap();
-        let command = module.image_actions.bind(command, &image());
+        let command =
+            capture_completion_action(CaptureAction::QuickSave, Rect::default(), None).unwrap();
+        let command = module.image_actions.bind(command, &shared_image());
         module.last_pin = Some("unrelated-pin".into());
         let (selected, pin) = module.selected_image(command.1).unwrap();
         assert_eq!(selected.pixels, image().pixels);
@@ -2166,9 +2364,9 @@ mod tests {
         ] {
             let mut module = module();
             module.state = ServiceState::Running;
-            module.last = Some((image(), Rect::default()));
-            let command = capture_completion_action(action, pending).unwrap();
-            let (command, params) = module.image_actions.bind(command, &image());
+            module.last = Some((shared_image(), Rect::default()));
+            let command = capture_completion_action(action, Rect::default(), pending).unwrap();
+            let (command, params) = module.image_actions.bind(command, &shared_image());
             let stitched = CapturedImage {
                 width: 1,
                 height: 2,
@@ -2244,7 +2442,7 @@ mod tests {
     fn manual_ocr_uses_router_fallback_and_requires_choice_only_when_available() {
         let mut module = module();
         module.state = ServiceState::Running;
-        module.last = Some((image(), Rect::default()));
+        module.last = Some((shared_image(), Rect::default()));
         let mut ctx = CoreContext {
             config: Default::default(),
             data_dir: std::env::temp_dir(),
@@ -2294,7 +2492,7 @@ mod tests {
         let job = OcrJob {
             engine: engine.clone(),
             path: path.clone(),
-            image: Some(image()),
+            image: Some(shared_image()),
         };
         assert!(!path.exists());
         let result = thread::spawn(move || job.run()).join().unwrap();
@@ -2306,7 +2504,7 @@ mod tests {
         let failed = OcrJob {
             engine: engine.clone(),
             path: std::env::temp_dir(),
-            image: Some(image()),
+            image: Some(shared_image()),
         };
         assert!(thread::spawn(move || failed.run()).join().unwrap().is_err());
         assert!(!engine.0.load(Ordering::Acquire));
@@ -2325,7 +2523,7 @@ mod tests {
         let generated = OcrJob {
             engine: Arc::new(FailedOcr),
             path: path.clone(),
-            image: Some(image()),
+            image: Some(shared_image()),
         };
         assert!(generated.run().is_err());
         assert!(!path.exists());
@@ -2336,7 +2534,7 @@ mod tests {
             let job = OcrJob {
                 engine: Arc::new(FailedOcr),
                 path: path.clone(),
-                image: generated.then(image),
+                image: generated.then(shared_image),
             };
             assert!(job.run().is_err());
             assert_eq!(std::fs::read(&path).unwrap(), original);
@@ -2364,7 +2562,7 @@ mod tests {
         );
         module.request_capture(
             CaptureJob {
-                image: image(),
+                image: shared_image(),
                 path: std::env::temp_dir(),
                 result: json!({"ok":true}),
             },
@@ -2388,7 +2586,7 @@ mod tests {
     #[test]
     fn poll_preserves_actions_and_drains_completions_across_errors() {
         let mut module = module();
-        module.last = Some((image(), Rect::default()));
+        module.last = Some((shared_image(), Rect::default()));
         let region = Rect {
             x: 42.0,
             y: 73.0,
@@ -2441,7 +2639,7 @@ mod tests {
     #[test]
     fn last_image_idle_deadline_uses_shared_clock_and_resets_for_active_capture() {
         let mut module = module();
-        module.last = Some((image(), Rect::default()));
+        module.last = Some((shared_image(), Rect::default()));
         module.sync_idle(10_000);
         module.sync_idle(11_000);
         assert_eq!(
@@ -2461,5 +2659,316 @@ mod tests {
                 hidden_at_ms: 13_000
             }
         );
+    }
+
+    #[test]
+    fn hidden_pins_keep_module_resident_without_idle_deadline() {
+        assert_eq!(next_hidden_at_ms(Some(1_000), 2_000, true, true), None);
+        assert_eq!(next_hidden_at_ms(None, 2_000, false, true), None);
+        assert_eq!(
+            resolve_ui_state(false, true, None, false),
+            UiSurfaceState::HiddenResident
+        );
+        assert_eq!(
+            resolve_ui_state(false, true, Some(1_000), true),
+            UiSurfaceState::HiddenResident
+        );
+        assert_eq!(
+            resolve_ui_state(true, true, None, true),
+            UiSurfaceState::Visible
+        );
+        assert_eq!(next_hidden_at_ms(None, 5_000, true, false), Some(5_000));
+        assert_eq!(
+            resolve_ui_state(false, false, Some(5_000), true),
+            UiSurfaceState::HiddenIdlePending {
+                hidden_at_ms: 5_000
+            }
+        );
+        assert_eq!(
+            resolve_ui_state(false, false, None, false),
+            UiSurfaceState::Unloaded
+        );
+    }
+
+    #[test]
+    fn hidden_pin_queries_and_restore_are_safe_when_service_is_stopped() {
+        let mut module = module();
+        assert!(module.hidden_pins().is_empty());
+        assert!(!module.has_hidden_pins());
+        assert!(module.restore_hidden_pin("missing-id").is_ok());
+        assert_eq!(module.restore_all_hidden_pins().unwrap(), 0);
+    }
+
+    #[test]
+    fn longshot_start_selects_without_region_and_preserves_explicit_automatic_mode() {
+        let hotkey = resolve_longshot_start(crate::parameters(Value::Null).unwrap()).unwrap();
+        assert!(matches!(
+            hotkey,
+            LongShotStart::Select {
+                horizontal: false,
+                window_messages: false,
+                automatic: None,
+            }
+        ));
+
+        let select_opts = resolve_longshot_start(
+            crate::parameters(json!({"horizontal": true, "window_messages": true})).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            select_opts,
+            LongShotStart::Select {
+                horizontal: true,
+                window_messages: true,
+                automatic: None,
+            }
+        ));
+
+        let region = Rect {
+            x: 10.0,
+            y: 20.0,
+            width: 300.0,
+            height: 400.0,
+        };
+        let programmatic =
+            resolve_longshot_start(crate::parameters(json!({"region": region})).unwrap()).unwrap();
+        match programmatic {
+            LongShotStart::Capture {
+                region: actual,
+                horizontal,
+                window_messages,
+                automatic,
+            } => {
+                assert_eq!(
+                    (actual.x, actual.y, actual.width, actual.height),
+                    (region.x, region.y, region.width, region.height)
+                );
+                assert!(!horizontal);
+                assert!(!window_messages);
+                assert!(automatic);
+            }
+            LongShotStart::Select { .. } => panic!("explicit region must not re-enter selection"),
+        }
+
+        let interactive = resolve_longshot_start(
+            crate::parameters(json!({
+                "region": region,
+                "horizontal": true,
+                "window_messages": true,
+                "automatic": false,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        match interactive {
+            LongShotStart::Capture {
+                horizontal,
+                window_messages,
+                automatic,
+                ..
+            } => {
+                assert!(horizontal);
+                assert!(window_messages);
+                assert!(!automatic);
+            }
+            LongShotStart::Select { .. } => panic!("explicit interactive region must capture"),
+        }
+
+        let invalid = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 100.0,
+        };
+        assert!(
+            resolve_longshot_start(crate::parameters(json!({"region": invalid})).unwrap()).is_err()
+        );
+    }
+
+    #[test]
+    fn longshot_selection_preserves_history_and_emits_explicit_interactive_region() {
+        let previous_rect = Rect {
+            x: 5.0,
+            y: 6.0,
+            width: 50.0,
+            height: 60.0,
+        };
+        let selected_rect = Rect {
+            x: 100.0,
+            y: 200.0,
+            width: 320.0,
+            height: 480.0,
+        };
+        let cases = [
+            (CaptureAction::Longshot, None, false, false, false),
+            (
+                CaptureAction::Longshot,
+                Some((
+                    "vision.longshot".into(),
+                    longshot_pending_params(true, true, None),
+                )),
+                true,
+                true,
+                false,
+            ),
+            (
+                CaptureAction::Longshot,
+                Some(("vision.ocr_show".into(), Value::Null)),
+                false,
+                false,
+                false,
+            ),
+            (
+                CaptureAction::Confirm,
+                Some((
+                    "vision.longshot".into(),
+                    longshot_pending_params(true, false, None),
+                )),
+                true,
+                false,
+                false,
+            ),
+            (
+                CaptureAction::Longshot,
+                Some((
+                    "vision.longshot".into(),
+                    longshot_pending_params(false, true, Some(true)),
+                )),
+                false,
+                true,
+                true,
+            ),
+        ];
+
+        for (action, pending, expected_h, expected_wm, expected_auto) in cases {
+            let previous_image = shared_image();
+            let mut last = Some((Arc::clone(&previous_image), previous_rect));
+            let mut last_pin = Some("existing-pin".into());
+            let mut hidden_at_ms = Some(9_000);
+            let mut pending_capture = pending;
+            let mut image_actions = PendingImageActions::default();
+            let mut selection_frame = image();
+            selection_frame.pixels[0] = 222;
+
+            let (command, error, pinned) = handle_capture_ready(
+                &mut last,
+                &mut last_pin,
+                &mut hidden_at_ms,
+                &mut pending_capture,
+                &mut image_actions,
+                selection_frame,
+                selected_rect,
+                action,
+                |_, _| panic!("longshot selection must not create a pin"),
+            );
+
+            assert!(error.is_none());
+            assert!(!pinned);
+            assert!(pending_capture.is_none());
+            assert!(image_actions.images.is_empty());
+            assert!(Arc::ptr_eq(&last.as_ref().unwrap().0, &previous_image));
+            assert_eq!(last.as_ref().unwrap().1.x, previous_rect.x);
+            assert_eq!(last_pin.as_deref(), Some("existing-pin"));
+            assert_eq!(hidden_at_ms, Some(9_000));
+
+            let (name, params) = command.expect("expected vision.longshot command");
+            assert_eq!(name, "vision.longshot");
+            let parsed: LongShotParams = crate::parameters(params).unwrap();
+            match resolve_longshot_start(parsed).unwrap() {
+                LongShotStart::Capture {
+                    region,
+                    horizontal,
+                    window_messages,
+                    automatic,
+                } => {
+                    assert_eq!(
+                        (region.x, region.y, region.width, region.height),
+                        (
+                            selected_rect.x,
+                            selected_rect.y,
+                            selected_rect.width,
+                            selected_rect.height
+                        )
+                    );
+                    assert_eq!(horizontal, expected_h);
+                    assert_eq!(window_messages, expected_wm);
+                    assert_eq!(automatic, expected_auto);
+                }
+                LongShotStart::Select { .. } => {
+                    panic!("selection completion must not loop back into selection")
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn readonly_image_actions_and_jobs_share_arc_without_copying() {
+        let mut last = None;
+        let mut last_pin = Some("old-pin".into());
+        let mut hidden_at_ms = Some(123);
+        let mut pending_capture = None;
+        let mut image_actions = PendingImageActions::default();
+        let rect = Rect {
+            x: 1.0,
+            y: 2.0,
+            width: 10.0,
+            height: 20.0,
+        };
+
+        let (command, error, pinned) = handle_capture_ready(
+            &mut last,
+            &mut last_pin,
+            &mut hidden_at_ms,
+            &mut pending_capture,
+            &mut image_actions,
+            image(),
+            rect,
+            CaptureAction::Copy,
+            |_, _| panic!("copy must not pin"),
+        );
+        assert!(error.is_none());
+        assert!(!pinned);
+        assert!(last_pin.is_none());
+        assert!(hidden_at_ms.is_none());
+        let (name, params) = command.unwrap();
+        assert_eq!(name, "vision.copy_image");
+        let id = crate::parameters::<ImageActionParams>(params)
+            .unwrap()
+            .capture_id
+            .unwrap();
+        let bound = image_actions.take(id).unwrap();
+        assert!(Arc::ptr_eq(&bound, &last.as_ref().unwrap().0));
+
+        let mut module = module();
+        module.state = ServiceState::Running;
+        module.last = Some((Arc::clone(&bound), rect));
+        let mut ctx = CoreContext {
+            config: Default::default(),
+            data_dir: std::env::temp_dir(),
+            ocr: Arc::new(Default::default()),
+        };
+        ctx.config.app.ocr_engine_tier = "OfflineOnnx".into();
+        ctx.ocr
+            .register_offline(Arc::new(ImageOcr(AtomicBool::new(false))));
+        let job = module.prepare_ocr(Value::Null, &ctx).unwrap();
+        assert!(Arc::ptr_eq(&job.image.unwrap(), &bound));
+
+        module.longshot_cancel = Some(Arc::new(AtomicBool::new(false)));
+        module
+            .tx
+            .send((
+                thread::current().id(),
+                Completion::LongShot(
+                    rect,
+                    Ok(LongShotOutcome {
+                        image: image(),
+                        action: LongShotAction::Save,
+                    }),
+                ),
+            ))
+            .unwrap();
+        let (actions, _) = module.poll();
+        let (selected, _) = module.selected_image(actions[0].1.clone()).unwrap();
+        assert!(Arc::ptr_eq(&selected, &module.last.as_ref().unwrap().0));
     }
 }

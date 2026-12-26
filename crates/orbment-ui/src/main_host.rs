@@ -459,6 +459,29 @@ impl MainHostWindow {
                 (&backdrop as *const DWM_SYSTEMBACKDROP_TYPE).cast(),
                 std::mem::size_of_val(&backdrop) as u32,
             );
+            if !is_popup {
+                let caption = dwm_colorref(crate::theme::BG);
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_CAPTION_COLOR,
+                    (&caption as *const u32).cast(),
+                    std::mem::size_of_val(&caption) as u32,
+                );
+                let text = dwm_colorref(crate::theme::TEXT);
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_TEXT_COLOR,
+                    (&text as *const u32).cast(),
+                    std::mem::size_of_val(&text) as u32,
+                );
+                let border = dwm_colorref(crate::theme::CARD_BORDER);
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_BORDER_COLOR,
+                    (&border as *const u32).cast(),
+                    std::mem::size_of_val(&border) as u32,
+                );
+            }
             let context = egui::Context::default();
             SharedFonts::install(&context)?;
             crate::theme::apply_fluent_dark(&context);
@@ -530,6 +553,27 @@ impl MainHostWindow {
         {
             self.0.request_repaint();
         }
+    }
+    /// Overrides the baseline default config used by the "modified only" settings filter.
+    pub fn sync_module(&self, module: &str, config: Value) {
+        if let Some(settings) = self
+            .0
+            .view
+            .borrow_mut()
+            .as_mut()
+            .and_then(|view| view.body.settings_mut())
+            && settings.sync_module(module, config)
+        {
+            self.0.request_repaint();
+        }
+    }
+    pub fn settings_page_data(&self) -> &'static str {
+        self.0
+            .view
+            .borrow()
+            .as_ref()
+            .and_then(|view| view.body.settings())
+            .map_or("", |settings| settings.page_data())
     }
     pub fn set_diagnostics(&self, diagnostics: Vec<String>) {
         if let Some(settings) = self
@@ -1536,6 +1580,10 @@ fn clipboard_write(hwnd: HWND, text: &str) -> Result<()> {
     }
 }
 
+const fn dwm_colorref(color: egui::Color32) -> u32 {
+    (color.r() as u32) | ((color.g() as u32) << 8) | ((color.b() as u32) << 16)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1551,5 +1599,12 @@ mod tests {
         let debug = format!("{event:?}");
         assert!(debug.contains("QuickAskModels"));
         assert!(!debug.contains("private-api-key"));
+    }
+
+    #[test]
+    fn dwm_colorref_encodes_warm_white_tokens_in_bgr_order() {
+        assert_eq!(dwm_colorref(crate::theme::BG), 0x00F9_FCFD);
+        assert_eq!(dwm_colorref(crate::theme::TEXT), 0x0021_241D);
+        assert_eq!(dwm_colorref(crate::theme::CARD_BORDER), 0x00DD_E4E3);
     }
 }

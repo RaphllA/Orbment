@@ -59,6 +59,293 @@ use windows::{
 
 // shellapi.h defines this as NIN_SELECT | NINF_KEY; windows-rs omits the macro.
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
+const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(60);
+const IDLE_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(10);
+const TRAY_HIDDEN_PIN_INLINE_LIMIT: usize = 8;
+const TRAY_HIDDEN_PIN_PAGE_SIZE: usize = 12;
+const TRAY_HIDDEN_PIN_INTERNAL_PREFIX: &str = "__tray_internal.";
+const TRAY_HIDDEN_PIN_ALL_ACTION: &str = "__tray_internal.hidden_pin.all";
+const TRAY_HIDDEN_PIN_ITEM_PREFIX: &str = "__tray_internal.hidden_pin.item.";
+const TRAY_HIDDEN_PIN_PAGE_PREFIX: &str = "__tray_internal.hidden_pin.page.";
+
+#[derive(Clone, Copy, Debug, Default)]
+struct TrayMenuFlags {
+    clipboard: bool,
+    vision: bool,
+    file_search: bool,
+    quick_ask: bool,
+    audio: bool,
+    memory: bool,
+    utilities: bool,
+    is_awake: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TrayMenuAction {
+    Command(String),
+    RestoreHiddenPin(String),
+    RestoreAllHiddenPins,
+    ShowHiddenPinsPage(usize),
+}
+
+struct TrayMenu {
+    items: Vec<MenuItem>,
+    hidden_pin_ids: Vec<String>,
+}
+
+impl TrayMenu {
+    fn resolve(&self, action: String) -> Option<TrayMenuAction> {
+        if action == TRAY_HIDDEN_PIN_ALL_ACTION {
+            return Some(TrayMenuAction::RestoreAllHiddenPins);
+        }
+        if let Some(index) = action
+            .strip_prefix(TRAY_HIDDEN_PIN_ITEM_PREFIX)
+            .and_then(|value| value.parse::<usize>().ok())
+        {
+            return self
+                .hidden_pin_ids
+                .get(index)
+                .cloned()
+                .map(TrayMenuAction::RestoreHiddenPin);
+        }
+        if let Some(page) = action
+            .strip_prefix(TRAY_HIDDEN_PIN_PAGE_PREFIX)
+            .and_then(|value| value.parse::<usize>().ok())
+        {
+            return Some(TrayMenuAction::ShowHiddenPinsPage(page));
+        }
+        if action.is_empty() || action.starts_with(TRAY_HIDDEN_PIN_INTERNAL_PREFIX) {
+            return None;
+        }
+        Some(TrayMenuAction::Command(action))
+    }
+}
+
+fn hidden_pin_kind_label(kind: &str) -> &'static str {
+    match kind {
+        "image" => "图片",
+        "text" => "文本",
+        "color" => "色卡",
+        "window_roi" => "窗口",
+        "long_shot" => "长图",
+        _ => "贴图",
+    }
+}
+
+fn hidden_pin_size_label(bounds: orbment_vision::Rect) -> Option<String> {
+    if bounds.width.is_finite()
+        && bounds.height.is_finite()
+        && bounds.width > 0.0
+        && bounds.height > 0.0
+    {
+        let width = bounds.width.round().clamp(1.0, 99_999.0) as u32;
+        let height = bounds.height.round().clamp(1.0, 99_999.0) as u32;
+        Some(format!("{width}×{height}"))
+    } else {
+        None
+    }
+}
+
+fn hidden_pin_short_label(index: usize, pin: &orbment_vision::PinInfo) -> String {
+    let ordinal = index + 1;
+    let kind = hidden_pin_kind_label(&pin.kind);
+    match hidden_pin_size_label(pin.bounds) {
+        Some(size) => format!("#{ordinal} {kind} {size}"),
+        None => format!("#{ordinal} {kind}"),
+    }
+}
+
+fn sorted_hidden_pins(pins: &[orbment_vision::PinInfo]) -> Vec<&orbment_vision::PinInfo> {
+    let mut hidden: Vec<_> = pins.iter().filter(|pin| !pin.visible).collect();
+    hidden.sort_by(|a, b| a.id.cmp(&b.id));
+    hidden
+}
+
+fn build_tray_menu(flags: TrayMenuFlags, pins: &[orbment_vision::PinInfo]) -> TrayMenu {
+    let mut items = Vec::new();
+    let add_tr = |items: &mut Vec<MenuItem>, key: &str, action: &str, checked: bool| {
+        items.push(MenuItem {
+            label: if action.is_empty() {
+                "-".into()
+            } else {
+                tr(key)
+            },
+            action: action.into(),
+            checked,
+        });
+    };
+    add_tr(&mut items, "menu.config", "app.open_config", false);
+    if flags.clipboard || flags.vision || flags.file_search || flags.quick_ask {
+        add_tr(&mut items, "-", "", false);
+    }
+    if flags.clipboard {
+        add_tr(&mut items, "menu.clipboard", "clipboard.toggle", false);
+    }
+    if flags.vision {
+        add_tr(&mut items, "vision.capture", "vision.capture", false);
+        add_tr(
+            &mut items,
+            "vision.open_history",
+            "vision.open_history",
+            false,
+        );
+    }
+    if flags.file_search {
+        add_tr(&mut items, "file_tools.search", "file_search.toggle", false);
+    }
+    if flags.quick_ask {
+        add_tr(&mut items, "quickask.open", "quick_ask.open", false);
+    }
+    let hidden = if flags.vision {
+        sorted_hidden_pins(pins)
+    } else {
+        Vec::new()
+    };
+    let hidden_pin_ids: Vec<String> = hidden.iter().map(|pin| pin.id.clone()).collect();
+    if !hidden.is_empty() {
+        add_tr(&mut items, "-", "", false);
+        if hidden.len() == 1 {
+            items.push(MenuItem {
+                label: format!("已隐藏贴图：{}", hidden_pin_short_label(0, hidden[0])),
+                action: format!("{TRAY_HIDDEN_PIN_ITEM_PREFIX}0"),
+                checked: false,
+            });
+        } else {
+            items.push(MenuItem {
+                label: format!("已隐藏贴图（{}）· 恢复全部", hidden.len()),
+                action: TRAY_HIDDEN_PIN_ALL_ACTION.into(),
+                checked: false,
+            });
+            let inline_count = hidden.len().min(TRAY_HIDDEN_PIN_INLINE_LIMIT);
+            for (index, pin) in hidden.iter().take(inline_count).enumerate() {
+                items.push(MenuItem {
+                    label: format!("恢复 {}", hidden_pin_short_label(index, pin)),
+                    action: format!("{TRAY_HIDDEN_PIN_ITEM_PREFIX}{index}"),
+                    checked: false,
+                });
+            }
+            if hidden.len() > TRAY_HIDDEN_PIN_INLINE_LIMIT {
+                let remaining = hidden.len() - TRAY_HIDDEN_PIN_INLINE_LIMIT;
+                items.push(MenuItem {
+                    label: format!("更多已隐藏贴图（其余 {remaining} 张）…"),
+                    action: format!("{TRAY_HIDDEN_PIN_PAGE_PREFIX}0"),
+                    checked: false,
+                });
+            }
+        }
+    }
+    if flags.audio || flags.memory || flags.utilities {
+        add_tr(&mut items, "-", "", false);
+    }
+    if flags.audio {
+        add_tr(
+            &mut items,
+            "menu.switch_playback",
+            "audio.switch_playback",
+            false,
+        );
+    }
+    if flags.memory {
+        add_tr(&mut items, "menu.memory_clean", "memory.clean", false);
+    }
+    if flags.utilities {
+        add_tr(
+            &mut items,
+            "menu.keep_awake",
+            "utilities.keep_awake",
+            flags.is_awake,
+        );
+    }
+    add_tr(&mut items, "-", "", false);
+    add_tr(&mut items, "menu.exit", "app.exit", false);
+    TrayMenu {
+        items,
+        hidden_pin_ids,
+    }
+}
+
+fn build_hidden_pins_page_menu(pins: &[orbment_vision::PinInfo], page: usize) -> Option<TrayMenu> {
+    let hidden = sorted_hidden_pins(pins);
+    if hidden.is_empty() {
+        return None;
+    }
+    let total = hidden.len();
+    let offset_base = if total > TRAY_HIDDEN_PIN_INLINE_LIMIT {
+        TRAY_HIDDEN_PIN_INLINE_LIMIT
+    } else {
+        0
+    };
+    let overflow_len = total - offset_base;
+    let page_count = overflow_len.div_ceil(TRAY_HIDDEN_PIN_PAGE_SIZE);
+    let page = page.min(page_count - 1);
+    let start = offset_base + page * TRAY_HIDDEN_PIN_PAGE_SIZE;
+    let end = (start + TRAY_HIDDEN_PIN_PAGE_SIZE).min(total);
+    let hidden_pin_ids: Vec<String> = hidden.iter().map(|pin| pin.id.clone()).collect();
+    let mut items = Vec::new();
+    if total > 1 {
+        items.push(MenuItem {
+            label: format!("已隐藏贴图（{total}）· 恢复全部"),
+            action: TRAY_HIDDEN_PIN_ALL_ACTION.into(),
+            checked: false,
+        });
+        items.push(MenuItem {
+            label: "-".into(),
+            action: String::new(),
+            checked: false,
+        });
+    }
+    for (index, pin) in hidden.iter().enumerate().take(end).skip(start) {
+        let short = hidden_pin_short_label(index, pin);
+        items.push(MenuItem {
+            label: if total == 1 {
+                format!("已隐藏贴图：{short}")
+            } else {
+                format!("恢复 {short}")
+            },
+            action: format!("{TRAY_HIDDEN_PIN_ITEM_PREFIX}{index}"),
+            checked: false,
+        });
+    }
+    if page_count > 1 {
+        items.push(MenuItem {
+            label: "-".into(),
+            action: String::new(),
+            checked: false,
+        });
+        if page > 0 {
+            items.push(MenuItem {
+                label: format!("上一页（{page}/{page_count}）"),
+                action: format!("{TRAY_HIDDEN_PIN_PAGE_PREFIX}{}", page - 1),
+                checked: false,
+            });
+        }
+        if page + 1 < page_count {
+            items.push(MenuItem {
+                label: format!("下一页（{}/{page_count}）", page + 2),
+                action: format!("{TRAY_HIDDEN_PIN_PAGE_PREFIX}{}", page + 1),
+                checked: false,
+            });
+        }
+    }
+    Some(TrayMenu {
+        items,
+        hidden_pin_ids,
+    })
+}
+
+fn checkpoint_if_due(
+    last_checkpoint: &mut Instant,
+    now: Instant,
+    min_interval: Duration,
+    run: impl FnOnce() -> Result<()>,
+) -> Result<bool> {
+    if now.saturating_duration_since(*last_checkpoint) < min_interval {
+        return Ok(false);
+    }
+    run()?;
+    *last_checkpoint = now;
+    Ok(true)
+}
 
 pub enum Event {
     Audio(AudioEvent),
@@ -66,7 +353,7 @@ pub enum Event {
     Monitor(Box<MonitorUpdate>),
     MonitorPosition(i32, i32),
     MonitorAction(u8),
-    MonitorHistory(Result<Value>),
+    MonitorHistory(u64, Result<Value>),
     ActionCompleted(Result<Value>),
 }
 pub fn send_event(sender: &Sender<Event>, hwnd: usize, event: Event) {
@@ -204,6 +491,8 @@ struct App {
     utilities: Rc<RefCell<UtilitiesModule>>,
     graphics: Rc<D2dContext>,
     settings: Option<MainHostWindow>,
+    history_request: u64,
+    pin_revision: Option<u64>,
     hotkeys: Hotkeys,
     hotkey_actions: BTreeMap<i32, Action>,
     hotkey_conflicts: Vec<String>,
@@ -438,6 +727,9 @@ impl App {
             ) {
                 self.report(&error);
             }
+        }
+        if let Err(error) = self.sync_pin_history() {
+            self.report(&error);
         }
         actions
     }
@@ -690,6 +982,9 @@ impl App {
     }
     fn refresh_audio_tray(&mut self) -> Result<()> {
         if self.audio.borrow().service_state() != ServiceState::Running {
+            if let Some(host) = &self.settings {
+                host.set_audio_devices(Value::Null);
+            }
             self.audio_tray.take();
             self.tray.set_icon_path("")?;
             self.tray.set_tooltip(&tr("app.name"))?;
@@ -707,9 +1002,11 @@ impl App {
         }
         if let Some(host) = &self.settings {
             if selections_changed {
-                host.sync_config(self.store.get("")?);
+                host.sync_module("audio", self.store.get("audio")?);
             }
-            host.set_audio_devices(serde_json::to_value(&snapshot)?);
+            if host.settings_page_data() == "audio" {
+                host.set_audio_devices(serde_json::to_value(&snapshot)?);
+            }
         }
         let config = &self.ctx.config.audio;
         let playback = snapshot
@@ -793,44 +1090,70 @@ impl App {
         status["file_tools"] = self.file_tools.diagnostics();
         Ok(status)
     }
-    fn sync_settings(&mut self) -> Result<()> {
-        if self.settings.is_none() {
-            return Ok(());
+    fn sync_settings(&self, path: &str) -> Result<()> {
+        if let Some(host) = &self.settings {
+            if path.is_empty() {
+                host.sync_config(self.store.get("")?);
+            } else {
+                let module = path.split('.').next().expect("module");
+                host.sync_module(module, self.store.get(module)?);
+            }
         }
-        let config = self.store.get("")?;
-        let devices = match self.audio.borrow().service.as_ref() {
-            Some(service) => serde_json::to_value(service.snapshot()?)?,
-            None => json!({}),
+        Ok(())
+    }
+    fn sync_monitor_notices(&self) {
+        if let Some(host) = &self.settings {
+            host.set_monitor_notices(
+                self.monitor_unavailable
+                    .values()
+                    .map(|key| tr(key))
+                    .collect(),
+            );
+        }
+    }
+    fn refresh_settings_page(&mut self) -> Result<()> {
+        let Some(host) = &self.settings else {
+            return Ok(());
         };
-        let mut diagnostics = self.hotkey_conflicts.clone();
-        let monitor_notices = self
-            .monitor_unavailable
-            .values()
-            .map(|key| tr(key))
-            .collect();
-        diagnostics.push(serde_json::to_string_pretty(&self.status()?)?);
-        let pin_history = if self.vision.borrow().service_state() == ServiceState::Running {
-            serde_json::to_value(self.vision.borrow_mut().service()?.pin_history()?)?
-        } else {
-            json!([])
-        };
-        if let Some(host) = &mut self.settings {
-            host.sync_config(config);
-            host.set_audio_devices(devices);
-            host.set_pin_history(pin_history);
-            host.set_diagnostics(diagnostics);
-            host.set_monitor_notices(monitor_notices);
+        match host.settings_page_data() {
+            "audio" => {
+                let devices = match self.audio.borrow().service.as_ref() {
+                    Some(service) => serde_json::to_value(service.snapshot()?)?,
+                    None => Value::Null,
+                };
+                host.set_audio_devices(devices);
+            }
+            "diagnostics" => {
+                let mut diagnostics = self.hotkey_conflicts.clone();
+                diagnostics.push(serde_json::to_string_pretty(&self.status()?)?);
+                host.set_diagnostics(diagnostics);
+            }
+            "vision_pins" => {
+                self.pin_revision = None;
+                self.sync_pin_history()?;
+            }
+            _ => {}
         }
         Ok(())
     }
     fn sync_pin_history(&mut self) -> Result<()> {
-        if let Some(host) = &self.settings {
-            let history = if self.vision.borrow().service_state() == ServiceState::Running {
-                serde_json::to_value(self.vision.borrow_mut().service()?.pin_history()?)?
-            } else {
-                json!([])
-            };
-            host.set_pin_history(history);
+        let Some(host) = &self.settings else {
+            return Ok(());
+        };
+        if host.settings_page_data() != "vision_pins" {
+            return Ok(());
+        }
+        let mut vision = self.vision.borrow_mut();
+        if vision.service_state() != ServiceState::Running {
+            self.pin_revision = None;
+            host.set_pin_history(json!([]));
+            return Ok(());
+        }
+        let service = vision.service()?;
+        let revision = service.pin_history_revision();
+        if self.pin_revision != Some(revision) {
+            self.pin_revision = Some(revision);
+            host.set_pin_history(serde_json::to_value(service.pin_history()?)?);
         }
         Ok(())
     }
@@ -842,6 +1165,7 @@ impl App {
             }
         }
         if self.settings.is_none() {
+            self.history_request = self.history_request.wrapping_add(1);
             self.settings = Some(MainHostWindow::new(
                 self.graphics.clone(),
                 self.store.get("")?,
@@ -850,16 +1174,11 @@ impl App {
             if let Some(host) = &self.settings {
                 host.set_file_tools_state(self.file_tools.state.clone());
             }
+            self.sync_monitor_notices();
         }
-        self.sync_settings()?;
         if let Some(host) = &self.settings {
             host.show();
         }
-        let events = self.events.clone();
-        let hwnd = self.hwnd.0 as usize;
-        self.request_history(Value::Null, move |result| {
-            send_event(&events, hwnd, Event::MonitorHistory(result));
-        });
         Ok(())
     }
     fn sync_pipe(&mut self) -> Result<()> {
@@ -927,6 +1246,7 @@ impl App {
         }
         if path.is_empty() || path == "monitor" || path.starts_with("monitor.") {
             self.monitor_unavailable.clear();
+            self.sync_monitor_notices();
             if let Err(error) = self.monitor.borrow_mut().apply_config(&self.ctx) {
                 errors.push(error);
             }
@@ -988,8 +1308,19 @@ impl App {
         if let Err(error) = self.sync_pipe() {
             errors.push(error);
         }
-        if let Err(error) = self.sync_settings() {
+        if let Err(error) = self.sync_settings(path) {
             errors.push(error);
+        }
+        if path.is_empty() {
+            self.pin_revision = None;
+            if self
+                .settings
+                .as_ref()
+                .is_some_and(|host| host.settings_page_data() == "diagnostics")
+                && let Err(error) = self.refresh_settings_page()
+            {
+                errors.push(error);
+            }
         }
         if !errors.is_empty() {
             bail!(
@@ -1003,14 +1334,13 @@ impl App {
         }
         Ok(())
     }
-    fn set_config(&mut self, path: &str, value: Value, external: bool) -> Result<Value> {
+    fn set_config(&mut self, path: &str, value: Value, external: bool) -> Result<()> {
         if external {
             self.store.set_external(path, value)?;
-        } else {
-            self.store.set_json(path, value)?;
+        } else if !self.store.set_json_if_changed(path, value)? {
+            return self.sync_settings(path);
         }
-        self.apply_config(path)?;
-        self.store.get(path)
+        self.apply_config(path)
     }
     fn request_history(
         &self,
@@ -1122,62 +1452,37 @@ impl App {
     fn external_allowed(&self, action: &str) -> Result<()> {
         orbment_mcp::check_external_action(&self.ctx.config.mcp, action)
     }
-    fn menu(&self) -> Vec<MenuItem> {
-        let mut items = Vec::new();
-        let mut add = |key: &str, action: &str, checked: bool| {
-            items.push(MenuItem {
-                label: if action.is_empty() {
-                    "-".into()
-                } else {
-                    tr(key)
-                },
-                action: action.into(),
-                checked,
-            });
+    fn tray_menu(&self) -> TrayMenu {
+        let hidden_pins = if self.ctx.config.vision.enabled {
+            self.vision.borrow().hidden_pins()
+        } else {
+            Vec::new()
         };
-        add("menu.config", "app.open_config", false);
-        if self.ctx.config.clipboard.enabled
-            || self.ctx.config.vision.enabled
-            || self.ctx.config.file_search.enabled
-            || self.ctx.config.quick_ask.enabled
-        {
-            add("-", "", false);
+        let flags = TrayMenuFlags {
+            clipboard: self.ctx.config.clipboard.enabled,
+            vision: self.ctx.config.vision.enabled,
+            file_search: self.ctx.config.file_search.enabled,
+            quick_ask: self.ctx.config.quick_ask.enabled,
+            audio: self.ctx.config.audio.enabled,
+            memory: self.ctx.config.memory.enabled,
+            utilities: self.ctx.config.utilities.enabled,
+            is_awake: self.ctx.config.utilities.enabled && self.utilities.borrow().is_awake(),
+        };
+        build_tray_menu(flags, &hidden_pins)
+    }
+    fn restore_hidden_pin(&mut self, id: &str) -> Result<()> {
+        if !self.ctx.config.vision.enabled {
+            return Ok(());
         }
-        if self.ctx.config.clipboard.enabled {
-            add("menu.clipboard", "clipboard.toggle", false);
+        self.vision.borrow_mut().restore_hidden_pin(id)?;
+        self.sync_pin_history()
+    }
+    fn restore_all_hidden_pins(&mut self) -> Result<()> {
+        if !self.ctx.config.vision.enabled {
+            return Ok(());
         }
-        if self.ctx.config.vision.enabled {
-            add("vision.capture", "vision.capture", false);
-            add("vision.open_history", "vision.open_history", false);
-        }
-        if self.ctx.config.file_search.enabled {
-            add("file_tools.search", "file_search.toggle", false);
-        }
-        if self.ctx.config.quick_ask.enabled {
-            add("quickask.open", "quick_ask.open", false);
-        }
-        if self.ctx.config.audio.enabled
-            || self.ctx.config.memory.enabled
-            || self.ctx.config.utilities.enabled
-        {
-            add("-", "", false);
-        }
-        if self.ctx.config.audio.enabled {
-            add("menu.switch_playback", "audio.switch_playback", false);
-        }
-        if self.ctx.config.memory.enabled {
-            add("menu.memory_clean", "memory.clean", false);
-        }
-        if self.ctx.config.utilities.enabled {
-            add(
-                "menu.keep_awake",
-                "utilities.keep_awake",
-                self.utilities.borrow().is_awake(),
-            );
-        }
-        add("-", "", false);
-        add("menu.exit", "app.exit", false);
-        items
+        self.vision.borrow_mut().restore_all_hidden_pins()?;
+        self.sync_pin_history()
     }
     fn command(&mut self, action: &str, params: Value) -> Result<Value> {
         match action {
@@ -1216,7 +1521,9 @@ impl App {
                     .vision
                     .borrow_mut()
                     .command(action, params, &self.ctx)?;
-                if let Some(host) = &self.settings {
+                if let Some(host) = &self.settings
+                    && host.settings_page_data() == "vision_pins"
+                {
                     host.set_pin_history(history.clone());
                 }
                 return Ok(history);
@@ -1257,6 +1564,8 @@ impl App {
                 self.store.set_json("app.autostart", json!(false))?;
                 self.store
                     .set_json("vision.shell_context_menu", json!(false))?;
+                self.sync_settings("app")?;
+                self.pin_revision = None;
                 self.apply_config("vision")?;
                 return Ok(json!({"ok":true}));
             }
@@ -1294,7 +1603,8 @@ impl App {
             "app.config_get" => return self.store.get(&parameters::<GetConfig>(params)?.path),
             "app.config_set" => {
                 let request: SetConfig = parameters(params)?;
-                return self.set_config(&request.path, request.value, true);
+                self.set_config(&request.path, request.value, true)?;
+                return self.store.get(&request.path);
             }
             "clipboard.write" | "clipboard.paste" | "clipboard.quick_paste" => {
                 return Ok(self.queue_action(action, params));
@@ -1418,8 +1728,10 @@ impl App {
             "monitor.traffic_history" => {
                 let events = self.events.clone();
                 let hwnd = self.hwnd.0 as usize;
+                self.history_request = self.history_request.wrapping_add(1);
+                let request = self.history_request;
                 self.request_history(params, move |result| {
-                    send_event(&events, hwnd, Event::MonitorHistory(result));
+                    send_event(&events, hwnd, Event::MonitorHistory(request, result));
                 });
                 return Ok(json!({"queued":true}));
             }
@@ -1495,10 +1807,12 @@ impl App {
     }
     fn event(&mut self, event: Event) -> Result<Option<Action>> {
         match event {
-            Event::MonitorHistory(result) => {
-                let history = result?;
-                if let Some(host) = &self.settings {
-                    host.set_monitor_history(history);
+            Event::MonitorHistory(request, result) => {
+                if request == self.history_request
+                    && let Some(host) = &self.settings
+                    && host.settings_page_data() == "history"
+                {
+                    host.set_monitor_history(result?);
                 }
             }
             Event::ActionCompleted(result) => {
@@ -1595,7 +1909,7 @@ impl App {
                 if self.ctx.config.monitor.enabled {
                     if self.monitor_unavailable != update.snapshot.sensors.unavailable {
                         self.monitor_unavailable = update.snapshot.sensors.unavailable.clone();
-                        self.sync_settings()?;
+                        self.sync_monitor_notices();
                     }
                     for alert in &update.alerts {
                         let message = tr(alert.key)
@@ -1612,8 +1926,8 @@ impl App {
                 config.pos_y = y;
                 self.store
                     .set_json("monitor.floating", serde_json::to_value(config)?)?;
-                self.ctx.config = self.store.config.clone();
-                self.sync_settings()?;
+                self.ctx.config.monitor = self.store.config.monitor.clone();
+                self.sync_settings("monitor")?;
             }
             Event::MonitorAction(action) => {
                 let name = match action {
@@ -1664,13 +1978,16 @@ impl App {
                             let _ = spawn_error.send(Err(error.to_string()));
                         }
                     }
+                    SettingsEvent::Action { action, .. } if action == "settings.refresh_page" => {
+                        self.refresh_settings_page()?;
+                    }
                     SettingsEvent::Action { action, params } => {
                         self.command(&action, params)?;
                     }
                     SettingsEvent::ConfigChanged { path, value } => {
                         if let Err(error) = self.set_config(&path, value, false) {
                             self.report(&error);
-                            self.sync_settings()?;
+                            self.sync_settings("")?;
                         }
                     }
                     SettingsEvent::Closed if from_settings => {
@@ -1760,6 +2077,15 @@ impl App {
         self.graphics = graphics;
         Ok(())
     }
+    fn checkpoint_database(&mut self, min_interval: Duration) -> Result<()> {
+        checkpoint_if_due(
+            &mut self.last_checkpoint,
+            Instant::now(),
+            min_interval,
+            || db::checkpoint(&self.database),
+        )?;
+        Ok(())
+    }
     fn maintenance(&mut self) -> Result<()> {
         self.audio.borrow_mut().osd.retain_alive();
         let mut failure = None;
@@ -1770,6 +2096,12 @@ impl App {
             self.file_tools.maintenance(),
         ] {
             if let Err(error) = result {
+                failure.get_or_insert(error);
+            }
+        }
+        let pending_pins = self.clipboard.borrow_mut().take_pin_requests();
+        for params in pending_pins {
+            if let Err(error) = self.command("vision.pin_create", params) {
                 failure.get_or_insert(error);
             }
         }
@@ -1806,11 +2138,8 @@ impl App {
         if let Some(host) = &self.settings {
             host.set_utilities_status(self.utilities.borrow().status());
         }
-        if self.last_checkpoint.elapsed() >= Duration::from_secs(60) {
-            if let Err(error) = db::checkpoint(&self.database) {
-                failure.get_or_insert(error);
-            }
-            self.last_checkpoint = Instant::now();
+        if let Err(error) = self.checkpoint_database(CHECKPOINT_INTERVAL) {
+            failure.get_or_insert(error);
         }
         if self.last_log_cleanup.elapsed() >= Duration::from_secs(86_400) {
             if let Err(error) = logging::cleanup_old_logs(
@@ -2044,6 +2373,8 @@ fn run() -> Result<()> {
         utilities,
         graphics,
         settings: None,
+        history_request: 0,
+        pin_revision: None,
         hotkeys: Hotkeys::new(hwnd),
         hotkey_actions: BTreeMap::new(),
         hotkey_conflicts: Vec::new(),
@@ -2175,16 +2506,66 @@ fn run() -> Result<()> {
                 | UiEvent::AudioTray(message)
                 | UiEvent::MemoryTray(message) => match message {
                     WM_CONTEXTMENU => {
-                        let app = app.borrow();
-                        _menu_foreground = app
-                            .audio
-                            .borrow()
-                            .service()
-                            .ok()
-                            .map(|service| service.capture_menu_foreground());
-                        app.tray
-                            .show_menu(&app.menu())?
-                            .map(|action| (action, Value::Null))
+                        let selection = {
+                            let app = app.borrow();
+                            _menu_foreground = app
+                                .audio
+                                .borrow()
+                                .service()
+                                .ok()
+                                .map(|service| service.capture_menu_foreground());
+                            let menu = app.tray_menu();
+                            app.tray
+                                .show_menu(&menu.items)?
+                                .and_then(|action| menu.resolve(action))
+                        };
+                        match selection {
+                            Some(TrayMenuAction::Command(action)) => Some((action, Value::Null)),
+                            Some(TrayMenuAction::RestoreHiddenPin(id)) => {
+                                app.borrow_mut().restore_hidden_pin(&id)?;
+                                None
+                            }
+                            Some(TrayMenuAction::RestoreAllHiddenPins) => {
+                                app.borrow_mut().restore_all_hidden_pins()?;
+                                None
+                            }
+                            Some(TrayMenuAction::ShowHiddenPinsPage(mut page)) => {
+                                loop {
+                                    let page_selection = {
+                                        let app = app.borrow();
+                                        let hidden_pins = if app.ctx.config.vision.enabled {
+                                            app.vision.borrow().hidden_pins()
+                                        } else {
+                                            Vec::new()
+                                        };
+                                        let Some(menu) =
+                                            build_hidden_pins_page_menu(&hidden_pins, page)
+                                        else {
+                                            break;
+                                        };
+                                        app.tray
+                                            .show_menu(&menu.items)?
+                                            .and_then(|action| menu.resolve(action))
+                                    };
+                                    match page_selection {
+                                        Some(TrayMenuAction::RestoreHiddenPin(id)) => {
+                                            app.borrow_mut().restore_hidden_pin(&id)?;
+                                            break;
+                                        }
+                                        Some(TrayMenuAction::RestoreAllHiddenPins) => {
+                                            app.borrow_mut().restore_all_hidden_pins()?;
+                                            break;
+                                        }
+                                        Some(TrayMenuAction::ShowHiddenPinsPage(next)) => {
+                                            page = next;
+                                        }
+                                        Some(TrayMenuAction::Command(_)) | None => break,
+                                    }
+                                }
+                                None
+                            }
+                            None => None,
+                        }
                     }
                     WM_MBUTTONUP if memory_tray_event => {
                         use orbment_core::config::MemoryTrayAction;
@@ -2240,7 +2621,11 @@ fn run() -> Result<()> {
                             pending.reply(Err(error));
                             continue;
                         }
-                        app.borrow_mut().dispatch_request(pending);
+                        if orbment_mcp::is_history_action(&pending.request.action) {
+                            app.borrow().clipboard.borrow().request_history(pending);
+                        } else {
+                            app.borrow_mut().dispatch_request(pending);
+                        }
                     }
                     app.borrow_mut().settings_events();
                     let maintenance = app.borrow_mut().maintenance();
@@ -2280,7 +2665,7 @@ fn run() -> Result<()> {
                     }
                     let idle = u64::from(app.ctx.config.app.idle_destroy_seconds);
                     app.search_popup.tick(idle);
-                    db::checkpoint(&app.database)?;
+                    app.checkpoint_database(IDLE_CHECKPOINT_INTERVAL)?;
                     None
                 }
             };
@@ -2427,5 +2812,345 @@ mod tests {
             let resolved = vision::hotkey_action(action).expect("default hotkey must resolve");
             assert!(vision::ACTIONS.contains(&resolved));
         }
+    }
+
+    #[test]
+    fn checkpoint_coalesces_short_intervals_and_preserves_failures() {
+        let base = Instant::now();
+        let mut last = base;
+        let mut runs = 0;
+
+        // Within short cooldown after a previous checkpoint, IdleTimer skips.
+        assert!(
+            !checkpoint_if_due(
+                &mut last,
+                base + Duration::from_secs(5),
+                IDLE_CHECKPOINT_INTERVAL,
+                || {
+                    runs += 1;
+                    Ok(())
+                },
+            )
+            .unwrap()
+        );
+        assert_eq!(runs, 0);
+
+        // Failed checkpoint surfaces error and does not advance last_checkpoint.
+        let err = checkpoint_if_due(
+            &mut last,
+            base + Duration::from_secs(20),
+            IDLE_CHECKPOINT_INTERVAL,
+            || {
+                runs += 1;
+                bail!("busy")
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "busy");
+        assert_eq!(runs, 1);
+        assert_eq!(last, base);
+
+        // Successful IdleTimer checkpoint updates last_checkpoint, suppressing near-term maintenance.
+        assert!(
+            checkpoint_if_due(
+                &mut last,
+                base + Duration::from_secs(25),
+                IDLE_CHECKPOINT_INTERVAL,
+                || {
+                    runs += 1;
+                    Ok(())
+                },
+            )
+            .unwrap()
+        );
+        assert_eq!(runs, 2);
+        assert_eq!(last, base + Duration::from_secs(25));
+
+        assert!(
+            !checkpoint_if_due(
+                &mut last,
+                base + Duration::from_secs(60),
+                CHECKPOINT_INTERVAL,
+                || {
+                    runs += 1;
+                    Ok(())
+                },
+            )
+            .unwrap()
+        );
+        assert_eq!(runs, 2);
+    }
+
+    fn test_pin(
+        id: &str,
+        kind: &str,
+        title: &str,
+        width: f64,
+        height: f64,
+        visible: bool,
+    ) -> orbment_vision::PinInfo {
+        orbment_vision::PinInfo {
+            id: id.into(),
+            kind: kind.into(),
+            group: "secret-group".into(),
+            title: title.into(),
+            bounds: orbment_vision::Rect {
+                x: 0.0,
+                y: 0.0,
+                width,
+                height,
+            },
+            scale_pct: 100.0,
+            opacity_pct: 100.0,
+            topmost: true,
+            locked: false,
+            penetrate: false,
+            thumbnail: false,
+            visible,
+        }
+    }
+
+    fn assert_no_adjacent_separators(items: &[MenuItem]) {
+        assert!(!items.is_empty());
+        assert!(!items.first().unwrap().action.is_empty());
+        assert!(!items.last().unwrap().action.is_empty());
+        for pair in items.windows(2) {
+            assert!(
+                !(pair[0].action.is_empty() && pair[1].action.is_empty()),
+                "adjacent separators in tray menu"
+            );
+        }
+    }
+
+    #[test]
+    fn tray_menu_omits_hidden_pins_when_none_hidden_or_vision_disabled() {
+        let visible_only = vec![test_pin("p1", "image", "visible", 400.0, 300.0, true)];
+        let hidden = vec![test_pin(
+            "p2",
+            "text",
+            "secret clipboard",
+            480.0,
+            180.0,
+            false,
+        )];
+
+        let flags_enabled = TrayMenuFlags {
+            vision: true,
+            ..Default::default()
+        };
+        let menu = build_tray_menu(flags_enabled, &visible_only);
+        assert_no_adjacent_separators(&menu.items);
+        assert!(menu.hidden_pin_ids.is_empty());
+        assert!(
+            menu.items
+                .iter()
+                .any(|item| item.action == "vision.capture")
+        );
+        assert!(
+            menu.items
+                .iter()
+                .any(|item| item.action == "vision.open_history")
+        );
+        assert!(
+            !menu
+                .items
+                .iter()
+                .any(|item| item.label.contains("已隐藏贴图"))
+        );
+
+        let flags_disabled = TrayMenuFlags {
+            vision: false,
+            ..Default::default()
+        };
+        let menu = build_tray_menu(flags_disabled, &hidden);
+        assert_no_adjacent_separators(&menu.items);
+        assert!(menu.hidden_pin_ids.is_empty());
+        assert!(
+            !menu
+                .items
+                .iter()
+                .any(|item| item.label.contains("已隐藏贴图"))
+        );
+    }
+
+    #[test]
+    fn tray_menu_single_and_multiple_hidden_pins_use_safe_labels_and_stable_order() {
+        let flags = TrayMenuFlags {
+            clipboard: true,
+            vision: true,
+            audio: true,
+            ..Default::default()
+        };
+
+        let single = vec![
+            test_pin("pin-v", "image", "visible-pin", 200.0, 100.0, true),
+            test_pin(
+                "pin-secret-guid",
+                "text",
+                "机密密码 sk-live-12345",
+                480.4,
+                179.6,
+                false,
+            ),
+        ];
+        let single_menu = build_tray_menu(flags, &single);
+        assert_no_adjacent_separators(&single_menu.items);
+        assert!(
+            single_menu
+                .items
+                .iter()
+                .any(|item| item.action == "vision.open_history")
+        );
+        let hidden_item = single_menu
+            .items
+            .iter()
+            .find(|item| item.label.contains("已隐藏贴图"))
+            .expect("single hidden pin entry");
+        assert_eq!(hidden_item.label, "已隐藏贴图：#1 文本 480×180");
+        assert!(!hidden_item.label.contains("机密密码"));
+        assert!(!hidden_item.label.contains("sk-live"));
+        assert!(!hidden_item.label.contains("secret-group"));
+        assert!(!hidden_item.label.contains("pin-secret-guid"));
+        assert!(!hidden_item.action.contains("pin-secret-guid"));
+        assert!(!hidden_item.action.contains("机密密码"));
+        assert!(!vision::ACTIONS.contains(&hidden_item.action.as_str()));
+        assert!(
+            !single_menu
+                .items
+                .iter()
+                .any(|item| item.action == TRAY_HIDDEN_PIN_ALL_ACTION)
+        );
+        assert_eq!(
+            single_menu.resolve(hidden_item.action.clone()),
+            Some(TrayMenuAction::RestoreHiddenPin("pin-secret-guid".into()))
+        );
+
+        let multiple = vec![
+            test_pin("pin-c", "color", "#FF00AA", 480.0, 240.0, false),
+            test_pin("pin-a", "image", "img", 1280.0, 720.0, false),
+            test_pin("pin-b", "window_roi", "win", f64::NAN, 0.0, false),
+        ];
+        let multi_menu = build_tray_menu(flags, &multiple);
+        assert_no_adjacent_separators(&multi_menu.items);
+        assert_eq!(
+            multi_menu.resolve(TRAY_HIDDEN_PIN_ALL_ACTION.into()),
+            Some(TrayMenuAction::RestoreAllHiddenPins)
+        );
+        let labels: Vec<&str> = multi_menu
+            .items
+            .iter()
+            .filter(|item| item.action.starts_with(TRAY_HIDDEN_PIN_ITEM_PREFIX))
+            .map(|item| item.label.as_str())
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                "恢复 #1 图片 1280×720",
+                "恢复 #2 窗口",
+                "恢复 #3 色卡 480×240"
+            ]
+        );
+        assert_eq!(
+            multi_menu.resolve(format!("{TRAY_HIDDEN_PIN_ITEM_PREFIX}0")),
+            Some(TrayMenuAction::RestoreHiddenPin("pin-a".into()))
+        );
+        assert_eq!(
+            multi_menu.resolve(format!("{TRAY_HIDDEN_PIN_ITEM_PREFIX}1")),
+            Some(TrayMenuAction::RestoreHiddenPin("pin-b".into()))
+        );
+        assert_eq!(
+            multi_menu.resolve(format!("{TRAY_HIDDEN_PIN_ITEM_PREFIX}2")),
+            Some(TrayMenuAction::RestoreHiddenPin("pin-c".into()))
+        );
+        assert_eq!(
+            multi_menu.resolve(format!("{TRAY_HIDDEN_PIN_ITEM_PREFIX}99")),
+            None
+        );
+        assert_eq!(multi_menu.resolve("__tray_internal.unknown".into()), None);
+        assert_eq!(
+            multi_menu.resolve("vision.open_history".into()),
+            Some(TrayMenuAction::Command("vision.open_history".into()))
+        );
+    }
+
+    #[test]
+    fn tray_menu_overflow_pagination_keeps_every_hidden_pin_reachable() {
+        let pins: Vec<_> = (0..25)
+            .map(|index| {
+                test_pin(
+                    &format!("pin-{index:02}"),
+                    "image",
+                    &format!("private-note-{index}"),
+                    320.0 + index as f64,
+                    240.0,
+                    false,
+                )
+            })
+            .collect();
+        let main_menu = build_tray_menu(
+            TrayMenuFlags {
+                vision: true,
+                ..Default::default()
+            },
+            &pins,
+        );
+        assert_no_adjacent_separators(&main_menu.items);
+
+        let mut reachable = Vec::new();
+        for item in &main_menu.items {
+            assert!(!item.label.contains("private-note"));
+            assert!(!item.action.contains("private-note"));
+            if let Some(TrayMenuAction::RestoreHiddenPin(id)) =
+                main_menu.resolve(item.action.clone())
+            {
+                reachable.push(id);
+            }
+        }
+        assert_eq!(reachable.len(), TRAY_HIDDEN_PIN_INLINE_LIMIT);
+        assert!(
+            main_menu
+                .items
+                .iter()
+                .any(|item| item.label == "更多已隐藏贴图（其余 17 张）…")
+        );
+        assert_eq!(
+            main_menu.resolve(format!("{TRAY_HIDDEN_PIN_PAGE_PREFIX}0")),
+            Some(TrayMenuAction::ShowHiddenPinsPage(0))
+        );
+
+        let mut page = 0;
+        loop {
+            let page_menu =
+                build_hidden_pins_page_menu(&pins, page).expect("overflow page must exist");
+            assert_no_adjacent_separators(&page_menu.items);
+            assert!(
+                page_menu
+                    .items
+                    .iter()
+                    .any(|item| item.action == TRAY_HIDDEN_PIN_ALL_ACTION)
+            );
+            let mut next_page = None;
+            for item in &page_menu.items {
+                assert!(!item.label.contains("private-note"));
+                match page_menu.resolve(item.action.clone()) {
+                    Some(TrayMenuAction::RestoreHiddenPin(id)) => reachable.push(id),
+                    Some(TrayMenuAction::ShowHiddenPinsPage(next)) if next > page => {
+                        next_page = Some(next);
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(next) = next_page {
+                page = next;
+            } else {
+                break;
+            }
+        }
+
+        let expected: Vec<String> = (0..25).map(|index| format!("pin-{index:02}")).collect();
+        assert_eq!(reachable, expected);
+        assert!(build_hidden_pins_page_menu(&[], 0).is_none());
+        let clamped = build_hidden_pins_page_menu(&pins, 99).expect("clamped page");
+        assert_no_adjacent_separators(&clamped.items);
     }
 }

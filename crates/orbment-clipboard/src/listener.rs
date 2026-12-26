@@ -278,18 +278,17 @@ impl ClipboardService {
         }
     }
 
-    pub fn recognize_item(&self, seq: i64) -> Result<()> {
+    /// A removed/replaced item is finished. Only a read or enqueue error is retryable.
+    pub fn resume_image_ocr(&self, seq: i64) -> Result<()> {
         ensure!(self.has_ocr, "{}", tr("clipboard.error.ocr_unavailable"));
-        let item = self
+        if self
             .store
             .get(seq)?
-            .context(tr("clipboard.error.item_missing"))?;
-        ensure!(
-            item.kind == "image",
-            "{}",
-            tr("clipboard.error.invalid_image")
-        );
-        OcrRequests::enqueue(&self.ocr_requests, &self.ocr_sender, self.has_ocr, seq)
+            .is_some_and(|item| item.kind == "image")
+        {
+            OcrRequests::enqueue(&self.ocr_requests, &self.ocr_sender, self.has_ocr, seq)?;
+        }
+        Ok(())
     }
 
     pub fn write(
@@ -447,7 +446,7 @@ impl ListenerState {
         if self.config.history.cleanup_interval_hours == 0
             && (self.config.history.max_count > 0 || self.config.history.retention_value > 0)
         {
-            self.store.cleanup()?;
+            self.store.cleanup_after_capture()?;
         }
         Ok(())
     }

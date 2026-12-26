@@ -181,6 +181,21 @@ impl ArrowCommentEditor {
         &mut self.comment
     }
 
+    pub(crate) fn matches_preview(&self, preview: &ArrowComment) -> bool {
+        if self.preedit.is_empty() {
+            return &self.comment == preview;
+        }
+        let start = self.cursor.min(self.anchor);
+        let end = self.cursor.max(self.anchor);
+        self.comment.font == preview.font
+            && self.comment.orientation == preview.orientation
+            && preview
+                .text
+                .strip_prefix(&self.comment.text[..start])
+                .and_then(|rest| rest.strip_prefix(&self.preedit))
+                == Some(&self.comment.text[end..])
+    }
+
     pub fn preview(&self) -> ArrowComment {
         let mut result = self.comment.clone();
         if !self.preedit.is_empty() {

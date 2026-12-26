@@ -3,7 +3,9 @@ use orbment_core::i18n::tr;
 use orbment_ui::{D2dContext, PopupPanel, SettingsEvent, TransientPanelWindow};
 use orbment_vision::{
     CapturedImage,
-    recorder::{EffectOptions, ExportFormat, RecordedSession, TICKS_PER_SECOND, TrimRange},
+    recorder::{
+        EffectOptions, ExportFormat, RecordedSession, SessionPreview, TICKS_PER_SECOND, TrimRange,
+    },
 };
 use std::{
     collections::VecDeque,
@@ -610,6 +612,7 @@ fn playback_worker(
         .lock()
         .expect("recording editor lock poisoned")
         .playback();
+    let mut preview: Option<SessionPreview> = None;
     let mut audio: Option<WaveAudio> = None;
     let mut audio_cursor = playback.position;
     let mut epoch = Instant::now();
@@ -650,7 +653,15 @@ fn playback_worker(
             if let Some(output) = &mut audio
                 && let Err(error) = output.reset()
             {
+                if let Some(preview) = &mut preview {
+                    preview.release_handles();
+                }
                 set_error(&state, &mut playback, error);
+            }
+            if (!playback.playing || !playback.audio)
+                && let Some(preview) = &mut preview
+            {
+                preview.release_audio();
             }
             audio_cursor = playback.position;
             epoch_position = playback.position;
@@ -673,6 +684,8 @@ fn playback_worker(
                     if let Some(output) = &mut audio {
                         let _ = output.reset();
                     }
+                    // Drop preview COM/MF/audio handles before export and session cleanup.
+                    preview = None;
                     playback.playing = false;
                     let result =
                         recording.export_with_cancel(&path, format, trim, &effects, &cancel);
@@ -704,6 +717,13 @@ fn playback_worker(
         }
         if playback.playing || render {
             let result = (|| -> Result<egui::ColorImage> {
+                if preview.is_none() {
+                    preview = Some(recording.preview_session()?);
+                }
+                let preview = preview.as_mut().expect("preview session opened");
+                if !playback.playing || !playback.audio {
+                    preview.release_audio();
+                }
                 if playback.playing {
                     if playback.audio {
                         if audio.is_none() {
@@ -724,8 +744,12 @@ fn playback_worker(
                             if frames == 0 {
                                 break;
                             }
-                            let samples =
-                                recording.preview_audio(audio_cursor, frames, &playback.effects)?;
+                            let samples = recording.preview_audio_with(
+                                preview,
+                                audio_cursor,
+                                frames,
+                                &playback.effects,
+                            )?;
                             output.write(samples)?;
                             audio_cursor += frames as i64 * TICKS_PER_SECOND / 48_000;
                         }
@@ -742,10 +766,15 @@ fn playback_worker(
                         }
                     }
                 }
-                preview_image(recording.preview_frame(
+                let frame = preview_image(recording.preview_frame_with(
+                    preview,
                     playback.position.min(recording.duration_100ns() - 1),
                     &playback.effects,
-                )?)
+                )?)?;
+                if !playback.playing {
+                    preview.release_handles();
+                }
+                Ok(frame)
             })();
             match result {
                 Ok(frame) => {
@@ -758,6 +787,9 @@ fn playback_worker(
                     if let Some(output) = &mut audio {
                         let _ = output.reset();
                     }
+                    if let Some(preview) = &mut preview {
+                        preview.reset();
+                    }
                     set_error(&state, &mut playback, error);
                 }
             }
@@ -766,6 +798,7 @@ fn playback_worker(
         }
     }
     drop(audio);
+    drop(preview);
     if !exported {
         if let Err(error) = recording.cancel() {
             tracing::warn!(%error, "Cancel recording editor session");
@@ -938,9 +971,11 @@ mod tests {
             .unwrap();
             assert_eq!(preview.size, expected);
             assert!(preview.pixels.len() <= 960 * 540);
-            assert!(preview.pixels.iter().all(|pixel| {
-                *pixel == egui::Color32::from_rgba_unmultiplied(30, 20, 10, 128)
-            }));
+            assert!(
+                preview.pixels.iter().all(|pixel| {
+                    *pixel == egui::Color32::from_rgba_unmultiplied(30, 20, 10, 128)
+                })
+            );
         }
     }
 

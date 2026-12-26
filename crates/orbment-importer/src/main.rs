@@ -196,12 +196,7 @@ fn run(options: Options) -> Result<Report> {
     let existing = target.join(orbment_core::db::FILE_NAME);
     let seeded = existing.is_file();
     if seeded {
-        let snapshot = source::snapshot(&existing, temporary.path(), 0)?;
-        Backup::new(&snapshot, &mut working)?.run_to_completion(
-            256,
-            Duration::from_millis(20),
-            None,
-        )?;
+        source::snapshot_into(&existing, &mut working)?;
     }
     orbment_core::db::initialize(&mut working)?;
     let mut config = config::ConfigPlan::new(

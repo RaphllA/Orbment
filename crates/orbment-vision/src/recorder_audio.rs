@@ -129,7 +129,11 @@ impl AudioTrack {
 }
 
 pub struct TrackMixer {
-    tracks: Vec<(File, f32)>,
+    system: Option<File>,
+    microphone: Option<File>,
+    system_gain: f32,
+    microphone_gain: f32,
+    scratch: Vec<u8>,
 }
 impl TrackMixer {
     pub fn open(directory: &Path, system_gain: f32, microphone_gain: f32) -> Result<Self> {
@@ -137,37 +141,62 @@ impl TrackMixer {
             system_gain.is_finite() && microphone_gain.is_finite(),
             "invalid audio gain"
         );
-        let mut tracks = Vec::new();
-        for (name, gain) in [
-            ("system.f32", system_gain),
-            ("microphone.f32", microphone_gain),
-        ] {
-            let path = directory.join(name);
-            if path.exists() {
-                tracks.push((File::open(path)?, gain));
+        let open_track = |name: &str| -> Result<Option<File>> {
+            match File::open(directory.join(name)) {
+                Ok(file) => Ok(Some(file)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error.into()),
             }
-        }
-        Ok(Self { tracks })
+        };
+        Ok(Self {
+            system: open_track("system.f32")?,
+            microphone: open_track("microphone.f32")?,
+            system_gain,
+            microphone_gain,
+            scratch: Vec::new(),
+        })
+    }
+    pub fn set_gains(&mut self, system_gain: f32, microphone_gain: f32) -> Result<()> {
+        ensure!(
+            system_gain.is_finite() && microphone_gain.is_finite(),
+            "invalid audio gain"
+        );
+        self.system_gain = system_gain;
+        self.microphone_gain = microphone_gain;
+        Ok(())
     }
     pub fn has_audio(&self) -> bool {
-        !self.tracks.is_empty()
+        self.system.is_some() || self.microphone.is_some()
     }
     pub fn read(&mut self, first_frame: u64, frames: usize) -> Result<Vec<f32>> {
         let mut mixed = vec![0.0; frames * 2];
-        let mut bytes = vec![0; frames * 8];
-        for (file, gain) in &mut self.tracks {
-            bytes.fill(0);
+        if frames == 0 {
+            return Ok(mixed);
+        }
+        let byte_len = frames * 8;
+        self.scratch.resize(byte_len, 0);
+        for (track, gain) in [
+            (&mut self.system, self.system_gain),
+            (&mut self.microphone, self.microphone_gain),
+        ] {
+            let Some(file) = track else {
+                continue;
+            };
             file.seek(SeekFrom::Start(first_frame * 8))?;
             let mut read = 0;
-            while read < bytes.len() {
-                let count = file.read(&mut bytes[read..])?;
+            while read < byte_len {
+                let count = file.read(&mut self.scratch[read..byte_len])?;
                 if count == 0 {
                     break;
                 }
                 read += count;
             }
-            for (output, value) in mixed.iter_mut().zip(bytes.as_chunks::<4>().0) {
-                *output += f32::from_le_bytes(*value) * *gain;
+            self.scratch[read..byte_len].fill(0);
+            for (output, value) in mixed
+                .iter_mut()
+                .zip(self.scratch[..byte_len].as_chunks::<4>().0)
+            {
+                *output += f32::from_le_bytes(*value) * gain;
             }
         }
         for sample in &mut mixed {
@@ -219,5 +248,59 @@ impl LiveMixer {
             .map(|_| self.values.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0))
             .collect();
         Some((time, samples))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    #[test]
+    fn track_mixer_reuses_handles_across_continuous_gain_changes_and_seeks() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "orbment-track-mixer-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        ));
+        fs::create_dir_all(&dir)?;
+        let mut system = AudioTrack::create(&dir.join("system.f32"))?;
+        let mut microphone = AudioTrack::create(&dir.join("microphone.f32"))?;
+        system.packet(0, &[0.4, -0.4].repeat(16))?;
+        microphone.packet(0, &[0.2, 0.5].repeat(16))?;
+        system.finish(TICKS / 100)?;
+        microphone.finish(TICKS / 100)?;
+
+        let mut mixer = TrackMixer::open(&dir, 1.0, 0.5)?;
+        assert!(mixer.has_audio());
+
+        let first = mixer.read(0, 4)?;
+        assert_eq!(first.len(), 8);
+        assert!((first[0] - 0.5).abs() < 1e-6);
+        assert!((first[1] - (-0.15)).abs() < 1e-6);
+
+        mixer.set_gains(0.25, 2.0)?;
+        let second = mixer.read(4, 4)?;
+        assert!((second[0] - 0.5).abs() < 1e-6);
+        assert!((second[1] - 0.9).abs() < 1e-6);
+
+        // Non-finite gains must be rejected without corrupting active gains.
+        assert!(mixer.set_gains(f32::NAN, 1.0).is_err());
+        let still_second = mixer.read(4, 2)?;
+        assert!((still_second[1] - 0.9).abs() < 1e-6);
+
+        // Backward seek with updated gain and clamping.
+        mixer.set_gains(0.0, 3.0)?;
+        let rewound = mixer.read(0, 2)?;
+        assert!((rewound[0] - 0.6).abs() < 1e-6);
+        assert!((rewound[1] - 1.0).abs() < 1e-6);
+
+        drop(mixer);
+        fs::remove_dir_all(&dir)?;
+        assert!(!dir.exists());
+        Ok(())
     }
 }

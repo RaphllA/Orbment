@@ -111,16 +111,31 @@ impl Query {
         modified: i64,
         directory: bool,
     ) -> Option<u64> {
-        let name = name.to_lowercase();
-        let path = normalized_path(path);
+        self.score_normalized(
+            &name.to_lowercase(),
+            &normalized_path(path),
+            size,
+            modified,
+            directory,
+        )
+    }
+
+    fn score_normalized(
+        &self,
+        name: &str,
+        path: &str,
+        size: u64,
+        modified: i64,
+        directory: bool,
+    ) -> Option<u64> {
         let mut score = 0u64;
         for term in &self.0 {
             let (matches, weight) = match &term.predicate {
                 Predicate::Text(text) => {
                     let haystack = if text.contains(['\\', ':']) {
-                        path.as_str()
+                        path
                     } else {
-                        name.as_str()
+                        name
                     };
                     if text.contains(['*', '?']) {
                         (wildcard(text, haystack), 200)
@@ -363,6 +378,57 @@ fn wildcard(pattern: &str, value: &str) -> bool {
     p == pattern.len()
 }
 
+/// The restricted interface accepts name/path predicates only; disallow metadata probes.
+pub fn validate_name_search(text: &str, limit: usize) -> Result<(), String> {
+    NameSearch::parse(text, limit).map(|_| ())
+}
+
+pub struct NameSearch {
+    query: Query,
+    limit: usize,
+}
+
+impl NameSearch {
+    pub fn parse(text: &str, limit: usize) -> Result<Self, String> {
+        if !(1..=100).contains(&limit)
+            || text.chars().count() > 256
+            || text.chars().any(char::is_control)
+        {
+            return Err("Use a query of up to 256 characters and a limit from 1 to 100".into());
+        }
+        let query = Query::parse(text)?;
+        if query.0.is_empty()
+            || query
+                .0
+                .iter()
+                .any(|t| matches!(t.predicate, Predicate::Size(_) | Predicate::Modified(_)))
+        {
+            return Err(
+                "Supply a name, path or extension query without size or date filters".into(),
+            );
+        }
+        Ok(Self { query, limit })
+    }
+
+    pub fn execute(
+        self,
+        tree: &MftTree,
+        config: &FileSearchConfig,
+    ) -> Result<Vec<SearchResult>, String> {
+        Ok(query_parsed(
+            tree,
+            config,
+            self.query,
+            self.limit,
+            &HashMap::new(),
+            || false,
+        )
+        .unwrap_or_default())
+    }
+}
+
+const CANCEL_CHECK_INTERVAL: usize = 2048;
+
 pub fn query_builtin(
     tree: &MftTree,
     config: &FileSearchConfig,
@@ -370,9 +436,43 @@ pub fn query_builtin(
     limit: usize,
     history: &HashMap<String, u64>,
 ) -> Result<Vec<SearchResult>, String> {
-    let query = Query::parse(query)?;
+    Ok(
+        query_parsed(tree, config, Query::parse(query)?, limit, history, || false)
+            .unwrap_or_default(),
+    )
+}
+
+pub fn query_builtin_cancellable(
+    tree: &MftTree,
+    config: &FileSearchConfig,
+    query: &str,
+    limit: usize,
+    history: &HashMap<String, u64>,
+    mut cancelled: impl FnMut() -> bool,
+) -> Result<Option<Vec<SearchResult>>, String> {
+    if cancelled() {
+        return Ok(None);
+    }
+    Ok(query_parsed(
+        tree,
+        config,
+        Query::parse(query)?,
+        limit,
+        history,
+        cancelled,
+    ))
+}
+
+fn query_parsed(
+    tree: &MftTree,
+    config: &FileSearchConfig,
+    query: Query,
+    limit: usize,
+    history: &HashMap<String, u64>,
+    mut cancelled: impl FnMut() -> bool,
+) -> Option<Vec<SearchResult>> {
     if limit == 0 {
-        return Ok(Vec::new());
+        return Some(Vec::new());
     }
     let included: Vec<_> = config
         .included_drives
@@ -394,8 +494,40 @@ pub fn query_builtin(
             .and_modify(|old| *old = (*old).max(*count))
             .or_insert(*count);
     }
+    let (path_terms, name_terms): (Vec<_>, Vec<_>) = query
+        .0
+        .into_iter()
+        .partition(|term| matches!(&term.predicate, Predicate::Text(t) if t.contains(['\\', ':'])));
+    let needs_name = name_terms
+        .iter()
+        .any(|term| matches!(term.predicate, Predicate::Text(_) | Predicate::Extension(_)));
+    let names = Query(name_terms);
+    let paths = Query(path_terms);
+    let order = |a: &SearchResult, b: &SearchResult| {
+        b.score.cmp(&a.score).then_with(|| a.path.cmp(&b.path))
+    };
     let mut results = Vec::new();
     for (index, node) in tree.nodes.iter().enumerate() {
+        if index != 0 && index % CANCEL_CHECK_INTERVAL == 0 && cancelled() {
+            return None;
+        }
+        // Skip parent traversal and path allocations unless the cheap predicates match.
+        let name = tree.name(index);
+        let is_directory = node.flags & 1 != 0;
+        let normalized_name = if needs_name {
+            name.to_lowercase()
+        } else {
+            String::new()
+        };
+        let Some(name_score) = names.score_normalized(
+            &normalized_name,
+            "",
+            node.logical_size,
+            node.modified_time_ns100,
+            is_directory,
+        ) else {
+            continue;
+        };
         let path = tree.path(index).to_string_lossy().into_owned();
         let normalized = normalized_path(&path);
         if (!included.is_empty() && !included.iter().any(|root| within_path(&normalized, root)))
@@ -403,15 +535,14 @@ pub fn query_builtin(
         {
             continue;
         }
-        let name = tree.name(index);
-        let is_directory = node.flags & 1 != 0;
-        if let Some(score) = query.score(
-            name,
-            &path,
+        if let Some(path_score) = paths.score_normalized(
+            "",
+            &normalized,
             node.logical_size,
             node.modified_time_ns100,
             is_directory,
         ) {
+            let score = name_score.saturating_add(path_score);
             results.push(SearchResult {
                 path,
                 name: name.to_owned(),
@@ -426,17 +557,19 @@ pub fn query_builtin(
                         .saturating_mul(10_000),
                 ),
             });
+            // Repeated top-k selection bounds memory even for very broad filename patterns.
+            if results.len() >= limit.saturating_mul(2).max(64) {
+                results.select_nth_unstable_by(limit, order);
+                results.truncate(limit);
+            }
         }
     }
-    let order = |a: &SearchResult, b: &SearchResult| {
-        b.score.cmp(&a.score).then_with(|| a.path.cmp(&b.path))
-    };
     if results.len() > limit {
         results.select_nth_unstable_by(limit, order);
         results.truncate(limit);
     }
     results.sort_unstable_by(order);
-    Ok(results)
+    Some(results)
 }
 
 const IPC_REPLY: u32 = 0x4f52424d;
@@ -849,6 +982,134 @@ mod everything {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn restricted_query_rejects_metadata_and_unbounded_input() {
+        for text in ["", "  ", "size:>4KB", "file: dm:today", "!size:5", "x\ny"] {
+            assert!(super::validate_name_search(text, 10).is_err());
+        }
+        assert!(NameSearch::parse(&"中".repeat(257), 10).is_err());
+        assert!(NameSearch::parse(&"中".repeat(256), 10).is_ok());
+        assert!(super::validate_name_search("*.rs", 0).is_err());
+        assert!(super::validate_name_search("*.rs", 101).is_err());
+        assert!(super::validate_name_search(r"D:\example ext:rs;md !target", 20).is_ok());
+    }
+
+    #[test]
+    fn top_k_search_matches_full_order_and_mixed_path_terms() {
+        use crate::mft_engine::{MftNode, MftTree};
+        let mut tree = MftTree::default();
+        for i in (0..=320).rev() {
+            let root = i == 320;
+            let name = if root {
+                r"D:\".to_string()
+            } else {
+                format!("样例-{i:04}.txt")
+            };
+            tree.nodes.push(MftNode {
+                parent_index: if root { u32::MAX } else { 0 },
+                name_offset: tree.strings.len() as u32,
+                name_len: name.len() as u16,
+                flags: u16::from(root),
+                ..Default::default()
+            });
+            tree.strings.extend_from_slice(name.as_bytes());
+        }
+        let history = std::collections::HashMap::from([(r"D:\样例-0300.txt".to_string(), 2)]);
+        let run = |limit| {
+            super::query_builtin(
+                &tree,
+                &Default::default(),
+                r"D:\ 样例 ext:txt !-0001",
+                limit,
+                &history,
+            )
+            .unwrap()
+        };
+        let names = NameSearch::parse(r#""样例-0300" ext:txt"#, 1)
+            .unwrap()
+            .execute(&tree, &Default::default())
+            .unwrap();
+        assert_eq!(names[0].name, "样例-0300.txt");
+        let full = run(500);
+        let short = run(7);
+        assert_eq!(full.len(), 319);
+        assert_eq!(short.len(), 7);
+        assert_eq!(short[0].name, "样例-0300.txt");
+        for (expected, actual) in full.iter().zip(short) {
+            assert_eq!(expected.path, actual.path);
+            assert_eq!(expected.score, actual.score);
+        }
+    }
+
+    #[test]
+    fn cancellable_builtin_stops_in_flight_scan_and_matches_uncancelled_results() {
+        use crate::mft_engine::{MftNode, MftTree};
+        let mut tree = MftTree::default();
+        let total_files = CANCEL_CHECK_INTERVAL * 3 + 17;
+        let root_name = r"D:\";
+        tree.nodes.push(MftNode {
+            parent_index: u32::MAX,
+            name_offset: 0,
+            name_len: root_name.len() as u16,
+            flags: 1,
+            ..Default::default()
+        });
+        tree.strings.extend_from_slice(root_name.as_bytes());
+        for i in (0..total_files).rev() {
+            let name = format!("样例-{i:05}.txt");
+            tree.nodes.push(MftNode {
+                parent_index: 0,
+                name_offset: tree.strings.len() as u32,
+                name_len: name.len() as u16,
+                logical_size: i as u64,
+                allocated_size: 4096,
+                ..Default::default()
+            });
+            tree.strings.extend_from_slice(name.as_bytes());
+        }
+        let config = FileSearchConfig::default();
+        let history = HashMap::from([(r"D:\样例-04200.txt".to_string(), 3)]);
+        for query in ["", r"D:\ 样例 ext:txt !-00001"] {
+            let expected = query_builtin(&tree, &config, query, 100, &history).unwrap();
+            let mut checks = 0usize;
+            let actual = query_builtin_cancellable(&tree, &config, query, 100, &history, || {
+                checks += 1;
+                false
+            })
+            .unwrap()
+            .unwrap();
+            assert_eq!(checks, 1 + (tree.nodes.len() - 1) / CANCEL_CHECK_INTERVAL);
+            assert_eq!(actual.len(), expected.len());
+            for (lhs, rhs) in actual.iter().zip(&expected) {
+                assert_eq!(lhs.path, rhs.path);
+                assert_eq!(lhs.name, rhs.name);
+                assert_eq!(lhs.logical_size, rhs.logical_size);
+                assert_eq!(lhs.allocated_size, rhs.allocated_size);
+                assert_eq!(lhs.is_directory, rhs.is_directory);
+                assert_eq!(lhs.score, rhs.score);
+            }
+        }
+        // Interrupt an already running empty-query scan on the second check (after first batch).
+        let search_events = std::sync::Mutex::new(0usize);
+        let mut checks = 0usize;
+        let interrupted = query_builtin_cancellable(&tree, &config, "", 100, &history, || {
+            checks += 1;
+            if checks == 2 {
+                *search_events.lock().unwrap() = 1;
+            }
+            *search_events.lock().unwrap() != 0
+        })
+        .unwrap();
+        assert!(interrupted.is_none());
+        assert_eq!(checks, 2);
+        // Already cancelled before parsing returns Ok(None) without surfacing a syntax error.
+        assert!(
+            query_builtin_cancellable(&tree, &config, "\"unterminated", 100, &history, || true)
+                .unwrap()
+                .is_none()
+        );
+    }
+
     use super::*;
 
     #[test]

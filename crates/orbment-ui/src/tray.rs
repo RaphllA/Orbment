@@ -117,15 +117,17 @@ impl Tray {
             );
             (icon, true)
         };
-        self.replace_icon(icon, owned)
+        self.replace_icon(icon, owned);
+        Ok(())
     }
 
     pub fn set_memory_icon(&mut self, percent: u32, config: &MemoryTrayIconConfig) -> Result<()> {
         let icon = render_memory_icon(percent.min(100), config)?;
-        self.replace_icon(icon, true)
+        self.replace_icon(icon, true);
+        Ok(())
     }
 
-    fn replace_icon(&mut self, icon: HICON, owned: bool) -> Result<()> {
+    fn replace_icon(&mut self, icon: HICON, owned: bool) {
         if self.owned_icon {
             unsafe {
                 let _ = DestroyIcon(self.icon);
@@ -137,7 +139,6 @@ impl Tray {
         data.uFlags = NIF_ICON;
         data.hIcon = self.icon;
         self.modify_or_readd(&data);
-        Ok(())
     }
 
     fn modify_or_readd(&self, data: &NOTIFYICONDATAW) {
@@ -564,7 +565,7 @@ mod tests {
                 let mut tray = Tray::new(HWND::default()).unwrap();
                 let application_icon = tray.icon;
                 let owned_icon = unsafe { CopyIcon(application_icon).unwrap() };
-                tray.replace_icon(owned_icon, true).unwrap();
+                tray.replace_icon(owned_icon, true);
                 tray.set_icon_path("").unwrap();
                 assert_eq!(tray.icon, application_icon);
                 assert!(!tray.owned_icon);
@@ -594,9 +595,9 @@ mod tests {
                 assert!(!tray.registered.get());
                 tray.set_tooltip("Memory: 42%").unwrap();
                 let old_icon = unsafe { CopyIcon(tray.icon).unwrap() };
-                tray.replace_icon(old_icon, true).unwrap();
+                tray.replace_icon(old_icon, true);
                 let icon = unsafe { CopyIcon(old_icon).unwrap() };
-                tray.replace_icon(icon, true).unwrap();
+                tray.replace_icon(icon, true);
                 assert!(unsafe { CopyIcon(old_icon) }.is_err());
                 assert_eq!(tray.icon, icon);
                 assert!(tray.owned_icon);
@@ -637,7 +638,7 @@ mod tests {
                 tray.set_tooltip("First update").unwrap();
                 assert!(tray.registered.get());
                 let icon = unsafe { CopyIcon(tray.icon).unwrap() };
-                tray.replace_icon(icon, true).unwrap();
+                tray.replace_icon(icon, true);
                 assert!(!tray.registered.get());
                 assert_eq!(tray.icon, icon);
                 tray.set_tooltip("Latest update").unwrap();

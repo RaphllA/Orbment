@@ -135,18 +135,10 @@ impl PendingToolCall {
 }
 
 pub fn available_tools(bus: &ActionBus, policy: &McpConfig) -> Vec<Value> {
-    orbment_mcp::tool_definitions()
-        .into_iter()
-        .filter(|definition| {
-            definition["name"]
-                .as_str()
-                .and_then(orbment_mcp::tool_to_action)
-                .is_some_and(|action| {
-                    bus.names().any(|name| name == action)
-                        && orbment_mcp::check_action_risk(policy, action).is_ok()
-                })
-        })
-        .collect()
+    orbment_mcp::filtered_tool_definitions(|action| {
+        bus.names().any(|name| name == action)
+            && orbment_mcp::check_action_risk(policy, action).is_ok()
+    })
 }
 
 pub enum LlmEvent {
@@ -202,9 +194,16 @@ pub(crate) fn start_turn(
     let cancelled = Arc::new(AtomicBool::new(false));
     let task_cancelled = cancelled.clone();
     std::thread::Builder::new().name("orbment-quickask-http".into()).spawn(move || {
+        let text_ready = tokio::sync::Notify::new();
         let publish = |event| {
-            let _ = events.send(event);
-            wake();
+            let text = matches!(event, LlmEvent::Text(_));
+            if events.send(event).is_ok() {
+                if text {
+                    text_ready.notify_one();
+                } else {
+                    wake();
+                }
+            }
         };
         let result = (|| -> Result<Option<Conversation>> {
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
@@ -213,6 +212,7 @@ pub(crate) fn start_turn(
                     biased;
                     _ = cancellation.changed() => Ok(None),
                     result = run(config, request_conversation, tools, &publish, task_cancelled) => result.map(Some),
+                    _ = wake_text_frames(&text_ready, &*wake) => unreachable!(),
                 }
             })
         })();
@@ -223,6 +223,15 @@ pub(crate) fn start_turn(
         }
     })?;
     Ok((LlmJob { cancel, cancelled }, conversation))
+}
+
+// Lives only for this turn. No timer runs while the stream is idle.
+async fn wake_text_frames(ready: &tokio::sync::Notify, wake: &dyn Fn()) {
+    loop {
+        ready.notified().await;
+        tokio::time::sleep(Duration::from_millis(16)).await;
+        wake();
+    }
 }
 
 fn user_message(
@@ -967,11 +976,18 @@ impl TurnBuilder {
                         let fragment = value["delta"][field]
                             .as_str()
                             .context(tr("quick_ask.invalid_stream"))?;
-                        if let Some(block) = self.thinking_blocks.get_mut(&index) {
-                            let mut text = block[field].as_str().unwrap_or_default().to_owned();
-                            text.push_str(fragment);
-                            block[field] = json!(text);
-                        }
+                        let block = self
+                            .thinking_blocks
+                            .get_mut(&index)
+                            .and_then(Value::as_object_mut)
+                            .context(tr("quick_ask.invalid_stream"))?;
+                        let Value::String(text) = block
+                            .entry(field)
+                            .or_insert_with(|| Value::String(String::new()))
+                        else {
+                            bail!("{}", tr("quick_ask.invalid_stream"));
+                        };
+                        text.push_str(fragment);
                     }
                     _ => bail!("{}", tr("quick_ask.invalid_stream")),
                 },
@@ -1139,6 +1155,35 @@ mod tests {
         io::{Read, Write},
         net::TcpListener,
     };
+
+    #[test]
+    fn fragmented_thinking_preserves_order_and_rejects_invalid_deltas() {
+        let provider = QuickAskProvider::Anthropic;
+        let mut turn = TurnBuilder::default();
+        let mut feed = |event: Value| turn.event(provider, &event.to_string(), &|_| panic!());
+        let delta = |index: u64, field: &str, value: Value| {
+            json!({
+                "type":"content_block_delta", "index":index,
+                "delta":{"type":format!("{field}_delta"), (field):value}
+            })
+        };
+        assert!(feed(delta(1, "thinking", json!("x"))).is_err());
+        feed(json!({"type":"content_block_start","index":1,
+            "content_block":{"type":"thinking","thinking":"prefix"}}))
+        .unwrap();
+        for _ in 0..1000 {
+            feed(delta(1, "thinking", json!("abc"))).unwrap();
+        }
+        for _ in 0..10 {
+            feed(delta(1, "signature", json!("xy"))).unwrap();
+        }
+        assert!(feed(delta(1, "signature", json!(42))).is_err());
+        assert_eq!(
+            turn.thinking_blocks[&1]["thinking"],
+            format!("prefix{}", "abc".repeat(1000))
+        );
+        assert_eq!(turn.thinking_blocks[&1]["signature"], "xy".repeat(10));
+    }
 
     const PROVIDERS: [QuickAskProvider; 4] = [
         QuickAskProvider::OpenAI,

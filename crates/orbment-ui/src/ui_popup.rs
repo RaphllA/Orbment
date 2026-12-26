@@ -24,6 +24,7 @@ pub struct ClipboardRow {
     pub is_sensitive: bool,
     pub is_favorite: bool,
     pub is_pinned: bool,
+    pub group_ids: Vec<String>,
     pub image_path: Option<PathBuf>,
     /// Display name of the application the item was copied from.
     pub source: Option<String>,
@@ -173,9 +174,12 @@ pub(crate) struct ClipboardView {
     pub config: ClipboardConfig,
     query: PopupQuery,
     generation: u64,
+    counting: bool,
+    failed_pages: BTreeSet<usize>,
     total: usize,
     rows: BTreeMap<usize, Rc<ClipboardRow>>,
     row_heights: BTreeMap<usize, f32>,
+    row_geometry: Option<Rc<RowGeometry>>,
     layout_key: Option<[u32; 7]>,
     pending: BTreeSet<usize>,
     loaded_pages: BTreeSet<usize>,
@@ -185,8 +189,8 @@ pub(crate) struct ClipboardView {
     scroll_selection: bool,
     focus_search: bool,
     reset_scroll: bool,
-    preview: Option<Rc<ClipboardRow>>,
-    reveal_sensitive: bool,
+    preview_open: bool,
+    reveal_sensitive_for: Option<String>,
     copied_feedback: Option<(String, Instant)>,
     fixed: bool,
     confirm_delete: Option<Rc<ClipboardRow>>,
@@ -207,9 +211,12 @@ impl ClipboardView {
                 ..Default::default()
             },
             generation: 0,
+            counting: false,
+            failed_pages: BTreeSet::new(),
             total: 0,
             rows: BTreeMap::new(),
             row_heights: BTreeMap::new(),
+            row_geometry: None,
             layout_key: None,
             pending: BTreeSet::new(),
             loaded_pages: BTreeSet::new(),
@@ -219,8 +226,8 @@ impl ClipboardView {
             scroll_selection: false,
             focus_search: false,
             reset_scroll: true,
-            preview: None,
-            reveal_sensitive: false,
+            preview_open: false,
+            reveal_sensitive_for: None,
             copied_feedback: None,
             fixed: false,
             confirm_delete: None,
@@ -260,23 +267,41 @@ impl ClipboardView {
                 Some(config.window.select_group_on_open.clone())
             };
         }
-        self.refresh();
+        self.preview_open = false;
+        self.reveal_sensitive_for = None;
+        self.reset_results();
     }
     pub fn hidden(&mut self) {
         if self.config.search.clear_on_hide {
             self.query.text.clear();
         }
-        self.preview = None;
-        self.reveal_sensitive = false;
+        self.preview_open = false;
+        self.reveal_sensitive_for = None;
         self.confirm_delete = None;
         self.note_editor = None;
         self.group_editor = None;
         self.manage_groups = false;
         self.composing = false;
     }
+    fn reset_results(&mut self) {
+        // Old cards must not remain clickable under a different filter.
+        self.rows.clear();
+        self.row_heights.clear();
+        self.row_geometry = None;
+        self.reveal_sensitive_for = None;
+        self.confirm_delete = None;
+        self.scroll_selection = false;
+        if self.reset_scroll {
+            self.total = 0;
+        }
+        self.refresh();
+    }
+
     pub fn refresh(&mut self) {
+        self.counting = true;
         self.generation = NEXT_QUERY.fetch_add(1, Ordering::Relaxed);
         self.pending.clear();
+        self.failed_pages.clear();
         self.loaded_pages.clear();
         self.commands.retain(|command| {
             !matches!(
@@ -294,7 +319,7 @@ impl ClipboardView {
     }
     fn request_page(&mut self, index: usize) {
         let offset = index / PAGE * PAGE;
-        if self.pending.insert(offset) {
+        if !self.failed_pages.contains(&offset) && self.pending.insert(offset) {
             let mut query = self.query.clone();
             query.offset = offset;
             query.limit = PAGE;
@@ -305,6 +330,36 @@ impl ClipboardView {
                 }));
         }
     }
+    pub fn query_failed(&mut self, generation: u64, offset: usize) {
+        if self.generation == generation {
+            self.counting = false;
+            self.pending.remove(&offset);
+            self.failed_pages.insert(offset);
+        }
+    }
+
+    pub fn set_first_page(&mut self, generation: u64, offset: usize, rows: Vec<ClipboardRow>) {
+        if self.generation != generation {
+            return;
+        }
+        // Keep the previous scroll extent during a same-filter refresh.
+        let extent = self.total.max(offset.saturating_add(rows.len()));
+        self.set_page(generation, extent, offset, rows);
+        self.counting = true;
+    }
+
+    pub fn set_total(&mut self, generation: u64, total: usize) {
+        if self.generation != generation {
+            return;
+        }
+        self.counting = false;
+        self.total = total;
+        self.rows.retain(|index, _| *index < total);
+        self.row_heights.retain(|index, _| *index < total);
+        self.row_geometry = None;
+        self.selected = self.selected.min(total.saturating_sub(1));
+    }
+
     pub fn set_page(
         &mut self,
         generation: u64,
@@ -315,6 +370,7 @@ impl ClipboardView {
         if generation != self.generation {
             return;
         }
+        self.counting = false;
         self.pending.remove(&offset);
         self.loaded_pages.insert(offset);
         self.total = total;
@@ -329,6 +385,7 @@ impl ClipboardView {
         });
         self.row_heights
             .retain(|index, _| *index < offset || *index >= end);
+        self.row_geometry = None;
         for (index, row) in rows
             .into_iter()
             .take(end.saturating_sub(offset))
@@ -338,7 +395,123 @@ impl ClipboardView {
         }
     }
     pub fn set_groups(&mut self, groups: Vec<ClipboardGroup>) {
+        let removed_active = self.query.group_id.as_deref().is_some_and(|active| {
+            self.groups.iter().any(|group| group.id == active)
+                && !groups.iter().any(|group| group.id == active)
+        });
         self.groups = groups;
+        self.row_heights.clear();
+        self.row_geometry = None;
+        if removed_active {
+            self.query.group_id = None;
+            self.selected = 0;
+            self.reset_scroll = true;
+            self.reset_results();
+        }
+    }
+    fn selected_row(&self) -> Option<Rc<ClipboardRow>> {
+        self.rows.get(&self.selected).cloned()
+    }
+    fn is_sensitive_redacted(&self, row: &ClipboardRow) -> bool {
+        row.is_sensitive
+            && self.config.sensitive.redact_secrets
+            && self.reveal_sensitive_for.as_deref() != Some(row.id.as_str())
+    }
+    fn row_has_group(&self, row_id: &str, group_id: &str) -> bool {
+        self.rows
+            .values()
+            .find(|row| row.id == row_id)
+            .is_some_and(|row| row.group_ids.iter().any(|id| id == group_id))
+    }
+    fn row_group_names(&self, row: &ClipboardRow) -> Vec<String> {
+        let mut names = Vec::new();
+        for group_id in &row.group_ids {
+            if let Some(group) = self.groups.iter().find(|group| &group.id == group_id)
+                && !names.iter().any(|existing| existing == &group.name)
+            {
+                names.push(group.name.clone());
+            }
+        }
+        names
+    }
+    fn toggle_favorite_group(&mut self, row_id: &str, group_id: &str) {
+        let is_member = self.row_has_group(row_id, group_id);
+        let action = if is_member {
+            "removeFavoriteGroup"
+        } else {
+            "addFavoriteGroup"
+        };
+        self.emit_action(row_id, action, Some(group_id.to_owned()), false);
+        let mut affected = Vec::new();
+        for (&index, row) in &mut self.rows {
+            if row.id == row_id {
+                let mutable = Rc::make_mut(row);
+                if is_member {
+                    mutable.group_ids.retain(|id| id != group_id);
+                } else {
+                    if !mutable.group_ids.iter().any(|id| id == group_id) {
+                        mutable.group_ids.push(group_id.to_owned());
+                    }
+                    mutable.is_favorite = true;
+                }
+                affected.push(index);
+            }
+        }
+        if !affected.is_empty() {
+            for index in affected {
+                self.row_heights.remove(&index);
+            }
+            self.row_geometry = None;
+        }
+    }
+    fn select_category(&mut self, category: &str) {
+        self.query.category = category.into();
+        self.query.group_id = None;
+        self.selected = 0;
+        self.reset_scroll = true;
+        self.reset_results();
+    }
+    fn select_group(&mut self, group_id: String) {
+        self.query.group_id = Some(group_id);
+        self.query.category = "all".into();
+        self.selected = 0;
+        self.reset_scroll = true;
+        self.reset_results();
+    }
+    fn delete_group(&mut self, group_id: &str) {
+        self.emit_action(group_id, "deleteGroup", None, true);
+        if self.query.group_id.as_deref() == Some(group_id) {
+            self.query.group_id = None;
+            self.selected = 0;
+            self.reset_scroll = true;
+            self.reset_results();
+        }
+    }
+    fn split_visible_groups(
+        &self,
+        max_inline: usize,
+    ) -> (Vec<ClipboardGroup>, Vec<ClipboardGroup>) {
+        let visible: Vec<ClipboardGroup> = self
+            .groups
+            .iter()
+            .filter(|group| !group.is_hidden)
+            .cloned()
+            .collect();
+        if max_inline == 0 || visible.len() <= max_inline {
+            return (visible, Vec::new());
+        }
+        let mut inline = visible[..max_inline].to_vec();
+        let mut overflow = visible[max_inline..].to_vec();
+        if let Some(active) = &self.query.group_id
+            && let Some(pos) = overflow.iter().position(|group| &group.id == active)
+        {
+            let active_group = overflow.remove(pos);
+            if let Some(demoted) = inline.pop() {
+                overflow.insert(0, demoted);
+            }
+            inline.push(active_group);
+        }
+        (inline, overflow)
     }
     fn action(&mut self, row: &Rc<ClipboardRow>, action: &str, confirmed: bool) {
         let action = match action {
@@ -356,6 +529,27 @@ impl ClipboardView {
             }),
             "note" => {
                 self.note_editor = Some((row.id.clone(), row.note.clone().unwrap_or_default()))
+            }
+            "star" => {
+                let next_favorite = !row.is_favorite;
+                self.emit_action(&row.id, "star", None, confirmed);
+                let mut affected = Vec::new();
+                for (&index, cached) in &mut self.rows {
+                    if cached.id == row.id {
+                        let mutable = Rc::make_mut(cached);
+                        mutable.is_favorite = next_favorite;
+                        if !next_favorite {
+                            mutable.group_ids.clear();
+                        }
+                        affected.push(index);
+                    }
+                }
+                if !affected.is_empty() {
+                    for index in affected {
+                        self.row_heights.remove(&index);
+                    }
+                    self.row_geometry = None;
+                }
             }
             "delete" => {
                 match self.config.content.delete_policy(
@@ -394,12 +588,19 @@ impl ClipboardView {
                 confirmed,
             }));
     }
-    fn open_preview(&mut self, row: Rc<ClipboardRow>) {
-        self.reveal_sensitive = false;
-        if self.preview.is_none() {
-            self.commands.push(PopupCommand::Preview(true));
+    pub(crate) fn set_preview_open(&mut self, open: bool) {
+        if self.preview_open != open {
+            self.preview_open = open;
+            if !open {
+                self.reveal_sensitive_for = None;
+            }
+            self.commands.push(PopupCommand::Preview(open));
         }
-        self.preview = Some(row);
+    }
+    /// Sets initial expanded state for offscreen preview captures without queueing a native resize.
+    pub(crate) fn with_preview_open(mut self, open: bool) -> Self {
+        self.preview_open = open;
+        self
     }
     /// Loads a fixed page without the query round-trip, for rendered previews.
     pub fn with_rows(
@@ -455,11 +656,16 @@ impl ClipboardView {
     }
 
     fn body_height(&self, context: &Context, row: &ClipboardRow, width: f32) -> f32 {
+        let tags_height = if self.row_group_names(row).is_empty() {
+            0.0
+        } else {
+            CARD_TAGS_GAP + CARD_TAGS_HEIGHT
+        };
         if row.is_sensitive && self.config.sensitive.redact_secrets {
-            return 22.0;
+            return 22.0 + tags_height;
         }
         if row.kind == "image" && self.config.content.show_original_preview {
-            return (self.config.display.image_max_height as f32).clamp(96.0, 110.0);
+            return (self.config.display.image_max_height as f32).clamp(96.0, 110.0) + tags_height;
         }
         let line_height =
             context.fonts(|fonts| fonts.row_height(&egui::FontId::proportional(CARD_FONT)));
@@ -473,19 +679,57 @@ impl ClipboardView {
             .y
             .max(line_height)
             .max(swatch_height)
+            + tags_height
+    }
+    fn draw_favorite_group_picker(
+        &mut self,
+        ui: &mut egui::Ui,
+        row_id: &str,
+        in_context_menu: bool,
+    ) {
+        ui.set_min_width(164.0);
+        if !in_context_menu {
+            ui.label(theme::strong(ui, "收藏到分组", 12.5));
+            ui.add_space(2.0);
+        }
+        let groups = self.groups.clone();
+        if groups.is_empty() {
+            ui.label(theme::faint("暂无分组"));
+        } else {
+            for group in groups {
+                let mut checked = self.row_has_group(row_id, &group.id);
+                let label = if group.is_hidden {
+                    format!("{}（已隐藏）", group.name)
+                } else {
+                    group.name.clone()
+                };
+                if ui.checkbox(&mut checked, label).changed() {
+                    self.toggle_favorite_group(row_id, &group.id);
+                }
+            }
+        }
+        ui.separator();
+        if ui.add(theme::small_button("+ 新建分组")).clicked() {
+            self.group_editor = Some((String::new(), String::new()));
+            if in_context_menu {
+                ui.close_menu();
+            } else {
+                ui.memory_mut(|memory| memory.close_popup());
+            }
+        }
     }
     fn draw_header(&mut self, context: &Context) {
         egui::TopBottomPanel::top("clipboard-header")
-            .show_separator_line(false)
+            .show_separator_line(true)
             .frame(
                 egui::Frame::new()
                     .fill(theme::NAV_BG)
-                    .inner_margin(egui::Margin::same(12)),
+                    .inner_margin(egui::Margin::symmetric(10, 8)),
             )
             .show(context, |ui| {
                 let drag_rect = egui::Rect::from_min_size(
                     ui.min_rect().min,
-                    egui::vec2((ui.available_width() - 190.0).max(40.0), 30.0),
+                    egui::vec2((ui.available_width() - 184.0).max(40.0), 24.0),
                 );
                 if ui
                     .interact(drag_rect, ui.id().with("header-drag"), egui::Sense::drag())
@@ -495,83 +739,141 @@ impl ClipboardView {
                 }
                 ui.horizontal(|ui| {
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.spacing_mut().item_spacing.x = 6.0;
                         theme::icon(ui, IconKind::Clipboard, theme::ACCENT_LIGHT);
                         ui.add(
-                            egui::Label::new(theme::strong(ui, tr("clipboard.title"), 15.0))
+                            egui::Label::new(theme::strong(ui, tr("clipboard.title"), 14.5))
                                 .selectable(false),
                         );
                     });
                     theme::pill(
                         ui,
-                        format!("{} {}", self.total, tr("clipboard.count_unit")),
+                        if !self.failed_pages.is_empty() {
+                            tr("clipboard.operation_failed").to_string()
+                        } else if self.counting {
+                            tr("clipboard.loading").to_string()
+                        } else {
+                            format!("{} {}", self.total, tr("clipboard.count_unit"))
+                        },
                         theme::TEXT_MUTED,
-                        theme::CARD,
+                        theme::TOOL_CHIP,
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        if theme::chip(ui, "×", false)
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if ui
+                            .add(theme::small_button("×").min_size(egui::vec2(26.0, 24.0)))
                             .on_hover_text(tr("clipboard.close"))
                             .clicked()
                         {
                             self.commands.push(PopupCommand::Hide);
                         }
-                        if theme::icon_chip(
-                            ui,
-                            IconKind::Folder,
-                            tr("clipboard.groups_short"),
-                            self.manage_groups,
-                        )
-                        .on_hover_text(tr("clipboard.groups"))
-                        .clicked()
+                        if ui
+                            .add(
+                                theme::IconButton::new(
+                                    if self.manage_groups {
+                                        theme::ButtonKind::ChipSelected
+                                    } else {
+                                        theme::ButtonKind::Small
+                                    },
+                                    tr("clipboard.groups_short"),
+                                )
+                                .icon(IconKind::Folder)
+                                .min_size(egui::vec2(0.0, 24.0)),
+                            )
+                            .on_hover_text(tr("clipboard.groups"))
+                            .clicked()
                         {
                             self.manage_groups = !self.manage_groups;
                         }
-                        if theme::icon_chip(
-                            ui,
-                            IconKind::Pin,
-                            tr("clipboard.fixed_short"),
-                            self.fixed,
-                        )
-                        .on_hover_text(tr("clipboard.fixed"))
-                        .clicked()
+                        if ui
+                            .add(
+                                theme::IconButton::new(
+                                    if self.fixed {
+                                        theme::ButtonKind::ChipSelected
+                                    } else {
+                                        theme::ButtonKind::Small
+                                    },
+                                    tr("clipboard.fixed_short"),
+                                )
+                                .icon(IconKind::Pin)
+                                .min_size(egui::vec2(0.0, 24.0)),
+                            )
+                            .on_hover_text(tr("clipboard.fixed"))
+                            .clicked()
                         {
                             self.fixed = !self.fixed;
                             self.commands.push(PopupCommand::Fixed(self.fixed));
                         }
                     });
                 });
-                ui.add_space(4.0);
+                ui.add_space(6.0);
                 let search_id = egui::Id::new("clipboard-search");
                 if self.focus_search {
                     ui.memory_mut(|memory| memory.request_focus(search_id));
                     self.focus_search = false;
                 }
-                let response = theme::edit_with_icon(
-                    ui,
-                    egui::TextEdit::singleline(&mut self.query.text)
-                        .id(search_id)
-                        .hint_text(
-                            egui::RichText::new(tr("clipboard.search")).color(theme::TEXT_FAINT),
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let toggle_width = 70.0;
+                    let search_width = (ui.available_width() - toggle_width - 6.0).max(120.0);
+                    let response = theme::edit_with_icon(
+                        ui,
+                        egui::TextEdit::singleline(&mut self.query.text)
+                            .id(search_id)
+                            .hint_text(
+                                egui::RichText::new(tr("clipboard.search"))
+                                    .color(theme::TEXT_FAINT),
+                            )
+                            .margin(egui::Margin {
+                                left: theme::ICON_GUTTER,
+                                right: 10,
+                                top: 6,
+                                bottom: 6,
+                            })
+                            .desired_width(
+                                (search_width - f32::from(theme::ICON_GUTTER) - 10.0).max(48.0),
+                            ),
+                        IconKind::Search,
+                    );
+                    if response.changed() {
+                        self.selected = 0;
+                        self.reset_scroll = true;
+                        self.reset_results();
+                    }
+                    let toggle_label = if self.preview_open {
+                        "收起"
+                    } else {
+                        "展开"
+                    };
+                    let toggle_icon = if self.preview_open {
+                        IconKind::Back
+                    } else {
+                        IconKind::ChevronRight
+                    };
+                    let toggle_kind = if self.preview_open {
+                        theme::ButtonKind::ChipSelected
+                    } else {
+                        theme::ButtonKind::Secondary
+                    };
+                    if ui
+                        .add(
+                            theme::IconButton::new(toggle_kind, toggle_label)
+                                .icon(toggle_icon)
+                                .min_size(egui::vec2(toggle_width, 30.0)),
                         )
-                        .margin(egui::Margin {
-                            left: theme::ICON_GUTTER,
-                            right: 10,
-                            top: 7,
-                            bottom: 7,
+                        .on_hover_text(if self.preview_open {
+                            "收起详情预览 (Space / Esc)"
+                        } else {
+                            "展开详情预览 (Space)"
                         })
-                        .desired_width(f32::INFINITY),
-                    IconKind::Search,
-                );
-                if response.changed() {
-                    self.selected = 0;
-                    self.reset_scroll = true;
-                    self.refresh();
-                }
-                ui.add_space(4.0);
+                        .clicked()
+                    {
+                        self.set_preview_open(!self.preview_open);
+                    }
+                });
+                ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                    let mut changed = false;
+                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
                     for category in ["all", "text", "image", "files", "favorite"] {
                         let label = tr(&format!("clipboard.category.{category}"));
                         let selected =
@@ -582,78 +884,401 @@ impl ClipboardView {
                             theme::chip(ui, label, selected)
                         };
                         if response.clicked() {
-                            self.query.category = category.into();
-                            self.query.group_id = None;
-                            changed = true;
+                            self.select_category(category);
                         }
                     }
-                    for group in self.groups.iter().filter(|group| !group.is_hidden) {
-                        if theme::chip(
+                    let (inline_groups, overflow_groups) =
+                        self.split_visible_groups(MAX_INLINE_GROUPS);
+                    for group in inline_groups {
+                        let active = self.query.group_id.as_ref() == Some(&group.id);
+                        let display = truncate_label(&group.name, 10);
+                        let response = theme::chip(ui, display, active).on_hover_text(&group.name);
+                        if response.clicked() {
+                            self.select_group(group.id.clone());
+                        }
+                        response.context_menu(|ui| {
+                            if ui.button(tr("clipboard.rename_group")).clicked() {
+                                self.group_editor = Some((group.id.clone(), group.name.clone()));
+                                ui.close_menu();
+                            }
+                            if ui.button(tr("clipboard.hide_group")).clicked() {
+                                self.emit_action(&group.id, "toggleGroup", None, false);
+                                ui.close_menu();
+                            }
+                            if ui.button(tr("clipboard.delete_group")).clicked() {
+                                self.delete_group(&group.id);
+                                ui.close_menu();
+                            }
+                        });
+                    }
+                    if !overflow_groups.is_empty() {
+                        let overflow_id = ui.make_persistent_id("clipboard-groups-overflow");
+                        let overflow_open = ui.memory(|memory| memory.is_popup_open(overflow_id));
+                        let overflow_btn = theme::icon_chip(
                             ui,
-                            &group.name,
-                            self.query.group_id.as_ref() == Some(&group.id),
+                            IconKind::ChevronDown,
+                            format!("+{}组", overflow_groups.len()),
+                            overflow_open,
                         )
-                        .clicked()
-                        {
-                            self.query.group_id = Some(group.id.clone());
-                            self.query.category = "all".into();
-                            changed = true;
+                        .on_hover_text("查看更多分组");
+                        if overflow_btn.clicked() {
+                            ui.memory_mut(|memory| memory.toggle_popup(overflow_id));
                         }
+                        egui::popup_below_widget(
+                            ui,
+                            overflow_id,
+                            &overflow_btn,
+                            egui::PopupCloseBehavior::CloseOnClickOutside,
+                            |ui| {
+                                ui.set_min_width(148.0);
+                                for group in &overflow_groups {
+                                    let active = self.query.group_id.as_ref() == Some(&group.id);
+                                    let item = ui
+                                        .selectable_label(active, &group.name)
+                                        .on_hover_text(&group.name);
+                                    if item.clicked() {
+                                        self.select_group(group.id.clone());
+                                        ui.memory_mut(|memory| memory.close_popup());
+                                    }
+                                }
+                                ui.separator();
+                                if ui
+                                    .add(theme::small_button(tr("clipboard.groups")))
+                                    .clicked()
+                                {
+                                    self.manage_groups = true;
+                                    ui.memory_mut(|memory| memory.close_popup());
+                                }
+                            },
+                        );
                     }
-                    if changed {
-                        self.selected = 0;
-                        self.reset_scroll = true;
-                        self.refresh();
+                    if theme::icon_chip(ui, IconKind::Plus, "新组", false)
+                        .on_hover_text(tr("clipboard.create_group"))
+                        .clicked()
+                    {
+                        self.group_editor = Some((String::new(), String::new()));
                     }
                 });
             });
     }
-    fn draw_preview(&mut self, context: &Context, row: Rc<ClipboardRow>) {
+    fn draw_preview(&mut self, context: &Context) {
+        let preview_width = preview_panel_width(context.screen_rect().width());
         egui::SidePanel::right("clipboard-preview")
-            .default_width(320.0)
-            .min_width(140.0)
+            .exact_width(preview_width)
+            .resizable(false)
+            .show_separator_line(true)
             .frame(
                 egui::Frame::new()
                     .fill(theme::NAV_BG)
-                    .inner_margin(egui::Margin::same(14)),
+                    .inner_margin(egui::Margin::symmetric(14, 10)),
             )
             .show(context, |ui| {
+                let drag_rect = egui::Rect::from_min_size(
+                    ui.min_rect().min,
+                    egui::vec2((ui.available_width() - 36.0).max(40.0), 24.0),
+                );
+                if ui
+                    .interact(
+                        drag_rect,
+                        ui.id().with("preview-header-drag"),
+                        egui::Sense::drag(),
+                    )
+                    .drag_started()
+                {
+                    self.commands.push(PopupCommand::Drag);
+                }
                 ui.horizontal(|ui| {
-                    ui.label(theme::strong(ui, tr("clipboard.preview"), 15.0));
+                    ui.add(
+                        egui::Label::new(theme::strong(ui, tr("clipboard.preview"), 14.5))
+                            .selectable(false),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if theme::chip(ui, "×", false).clicked() {
-                            self.preview = None;
-                            self.commands.push(PopupCommand::Preview(false));
+                        if ui
+                            .add(theme::small_button("×").min_size(egui::vec2(26.0, 24.0)))
+                            .on_hover_text("收起预览 (Esc)")
+                            .clicked()
+                        {
+                            self.set_preview_open(false);
                         }
                     });
                 });
-                let redacted = row.is_sensitive
-                    && self.config.sensitive.redact_secrets
-                    && !self.reveal_sensitive;
+                ui.add_space(6.0);
+                let Some(row) = self.selected_row() else {
+                    ui.add_space(40.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(theme::faint(if self.counting || !self.pending.is_empty() {
+                            tr("clipboard.loading")
+                        } else {
+                            "选择一条记录查看详情".to_owned()
+                        }));
+                    });
+                    return;
+                };
+                let color = (row.kind == "text")
+                    .then(|| parse_color(&row.content))
+                    .flatten();
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                    kind_badge(ui, &row.kind, color);
+                    let mut meta_parts = Vec::new();
+                    if let Some(source) = &row.source {
+                        meta_parts.push(source.clone());
+                    }
+                    if let Some(size) = metadata(&row) {
+                        meta_parts.push(size);
+                    }
+                    if let Some(time) = row.created_at.as_deref().and_then(local_time_label) {
+                        meta_parts.push(time);
+                    }
+                    if !meta_parts.is_empty() {
+                        ui.label(theme::muted(meta_parts.join(" · ")));
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if theme::icon_button(
+                        ui,
+                        IconKind::Star,
+                        if row.is_favorite {
+                            theme::WARNING
+                        } else {
+                            theme::TEXT_MUTED
+                        },
+                        row.is_favorite,
+                    )
+                    .on_hover_text(action_label("star", &row))
+                    .clicked()
+                    {
+                        self.action(&row, "star", false);
+                    }
+                    let group_popup_id = ui.make_persistent_id(("preview-fav-groups", &row.id));
+                    let group_popup_open = ui.memory(|memory| memory.is_popup_open(group_popup_id));
+                    let has_groups = !row.group_ids.is_empty();
+                    let group_btn = theme::icon_button(
+                        ui,
+                        IconKind::Folder,
+                        if has_groups || group_popup_open {
+                            theme::ACCENT_LIGHT
+                        } else {
+                            theme::TEXT_MUTED
+                        },
+                        has_groups || group_popup_open,
+                    )
+                    .on_hover_text("收藏到分组");
+                    if group_btn.clicked() {
+                        ui.memory_mut(|memory| memory.toggle_popup(group_popup_id));
+                    }
+                    egui::popup_below_widget(
+                        ui,
+                        group_popup_id,
+                        &group_btn,
+                        egui::PopupCloseBehavior::CloseOnClickOutside,
+                        |ui| {
+                            self.draw_favorite_group_picker(ui, &row.id, false);
+                        },
+                    );
+                    if theme::icon_button(
+                        ui,
+                        IconKind::Pin,
+                        if row.is_pinned {
+                            theme::ACCENT_LIGHT
+                        } else {
+                            theme::TEXT_MUTED
+                        },
+                        row.is_pinned,
+                    )
+                    .on_hover_text(action_label("pinItem", &row))
+                    .clicked()
+                    {
+                        self.action(&row, "pinItem", false);
+                    }
+                    if theme::icon_button(
+                        ui,
+                        IconKind::Note,
+                        if row.note.is_some() {
+                            theme::ACCENT_LIGHT
+                        } else {
+                            theme::TEXT_MUTED
+                        },
+                        row.note.is_some(),
+                    )
+                    .on_hover_text("编辑备注")
+                    .clicked()
+                    {
+                        self.action(&row, "note", false);
+                    }
+                });
+                let group_names = self.row_group_names(&row);
+                if !group_names.is_empty() {
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                        for name in group_names.iter().take(4) {
+                            theme::badge(
+                                ui,
+                                truncate_label(name, 8),
+                                11.5,
+                                theme::ACCENT_LIGHT,
+                                theme::ACCENT_SOFT,
+                                egui::vec2(6.0, 2.0),
+                                5,
+                            );
+                        }
+                    });
+                }
+                ui.add_space(8.0);
+                let sep_rect = ui.available_rect_before_wrap();
+                ui.painter().hline(
+                    sep_rect.left()..=sep_rect.right(),
+                    sep_rect.top(),
+                    theme::stroke(1.0, theme::NAV_DIVIDER),
+                );
+                ui.add_space(8.0);
+                let redacted = self.is_sensitive_redacted(&row);
                 if redacted {
                     theme::callout(ui, theme::Tone::Warning, tr("clipboard.sensitive"));
+                    ui.add_space(8.0);
                     if ui
                         .add(theme::secondary_button(tr("clipboard.reveal_sensitive")))
                         .clicked()
                     {
-                        self.reveal_sensitive = true;
+                        self.reveal_sensitive_for = Some(row.id.clone());
                     }
                 } else {
-                    egui::ScrollArea::both()
+                    let buttons_height = 34.0;
+                    let pin = !row.is_sensitive && matches!(row.kind.as_str(), "image" | "text");
+                    let buttons = egui::Rect::from_min_size(
+                        egui::pos2(
+                            ui.min_rect().left(),
+                            ui.max_rect().bottom() - buttons_height,
+                        ),
+                        egui::vec2(ui.available_width(), buttons_height),
+                    );
+                    let reserve_actions = buttons.top() >= ui.cursor().top() + 45.0;
+                    if reserve_actions {
+                        let mut bar = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(buttons)
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        );
+                        bar.spacing_mut().item_spacing.x = 6.0;
+                        let has_room = pin && buttons.width() >= 222.0;
+                        let copied = self.copied_feedback.as_ref().is_some_and(|(id, t)| {
+                            *id == row.id && t.elapsed() < Duration::from_secs(1)
+                        });
+                        let main_width =
+                            (buttons.width() - if has_room { 156.0 } else { 84.0 }).max(66.0);
+                        if bar
+                            .add(
+                                theme::primary_button("粘贴")
+                                    .icon(IconKind::Clipboard)
+                                    .min_size(egui::vec2(main_width, 32.0)),
+                            )
+                            .on_hover_text("粘贴到之前的窗口 (Enter)")
+                            .clicked()
+                        {
+                            self.action(&row, "paste", false);
+                        }
+                        if bar
+                            .add(
+                                theme::secondary_button("复制")
+                                    .icon(if copied {
+                                        IconKind::Check
+                                    } else {
+                                        IconKind::Copy
+                                    })
+                                    .min_size(egui::vec2(70.0, 32.0)),
+                            )
+                            .clicked()
+                        {
+                            self.action(&row, "copy", false);
+                        }
+                        if has_room
+                            && bar
+                                .add(
+                                    theme::secondary_button("贴图")
+                                        .icon(IconKind::Pin)
+                                        .min_size(egui::vec2(70.0, 32.0)),
+                                )
+                                .on_hover_text("贴到桌面并保存在贴图历史中")
+                                .clicked()
+                        {
+                            self.emit_action(&row.id, "desktopPin", None, false);
+                        }
+                    }
+                    let content_height = if reserve_actions {
+                        buttons.top() - ui.cursor().top() - 8.0
+                    } else {
+                        ui.available_height()
+                    };
+                    egui::ScrollArea::vertical()
+                        .max_height(content_height)
                         .id_salt("clipboard-preview-scroll")
+                        .auto_shrink([false, false])
                         .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            if let Some(color) = color {
+                                let (swatch, _) = ui.allocate_exact_size(
+                                    egui::vec2(ui.available_width().min(220.0), 40.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().rect(
+                                    swatch,
+                                    8,
+                                    color,
+                                    theme::stroke(1.0, theme::SWATCH_BORDER),
+                                    egui::StrokeKind::Inside,
+                                );
+                                ui.add_space(8.0);
+                            }
                             if row.kind == "image" {
                                 self.image(ui, &row, true, 1200.0);
                             } else if row.kind == "files" {
                                 for path in file_paths(&row.content) {
-                                    ui.label(theme::muted(path));
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(path).size(12.5).color(theme::TEXT),
+                                        )
+                                        .wrap()
+                                        .selectable(true),
+                                    );
+                                    ui.add_space(4.0);
                                 }
                             } else {
-                                ui.add(egui::Label::new(&row.content).wrap().selectable(true));
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&row.content)
+                                            .size(13.5)
+                                            .color(theme::TEXT),
+                                    )
+                                    .wrap()
+                                    .selectable(true),
+                                );
                             }
-                            if let Some(note) = &row.note {
-                                ui.separator();
-                                ui.label(theme::muted(note.as_str()));
+                            if let Some(note) =
+                                row.note.as_deref().filter(|note| !note.trim().is_empty())
+                            {
+                                ui.add_space(10.0);
+                                egui::Frame::new()
+                                    .fill(theme::CARD)
+                                    .stroke(theme::stroke(1.0, theme::CARD_BORDER))
+                                    .corner_radius(8)
+                                    .inner_margin(egui::Margin::same(8))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label(theme::faint("备注"));
+                                        ui.add_space(2.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(note)
+                                                    .size(12.5)
+                                                    .color(theme::TEXT_MUTED),
+                                            )
+                                            .wrap()
+                                            .selectable(true),
+                                        );
+                                    });
                             }
                         });
                 }
@@ -669,11 +1294,16 @@ impl ClipboardView {
             }
         }
         self.keyboard(context);
-        self.draw_header(context);
         // The preview remains in the same native surface so it cannot steal activation.
-        if let Some(row) = self.preview.clone() {
-            self.draw_preview(context, row);
+        // Place it before the header/list so expanding to 720px keeps the 420px list column stable.
+        if self.preview_open {
+            self.draw_preview(context);
+            if context.screen_rect().width() < 600.0 {
+                self.dialogs(context);
+                return std::mem::take(&mut self.commands);
+            }
         }
+        self.draw_header(context);
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -684,7 +1314,9 @@ impl ClipboardView {
                 if self.total == 0 {
                     ui.add_space(40.0);
                     ui.vertical_centered(|ui| {
-                        ui.label(theme::faint(tr(if self.pending.is_empty() {
+                        ui.label(theme::faint(tr(if !self.failed_pages.is_empty() {
+                            "clipboard.operation_failed"
+                        } else if self.pending.is_empty() {
                             "clipboard.empty"
                         } else {
                             "clipboard.loading"
@@ -715,18 +1347,35 @@ impl ClipboardView {
                     ];
                     if self.layout_key != Some(layout_key) {
                         self.row_heights.clear();
+                        self.row_geometry = None;
                         self.layout_key = Some(layout_key);
                     }
+                    let mut heights_changed = false;
                     for (&index, row) in &self.rows {
                         if !self.row_heights.contains_key(&index) {
                             let height = overhead
                                 + self.body_height(context, row, width - CARD_PADDING * 2.0);
                             self.row_heights.insert(index, height);
+                            heights_changed = true;
                         }
                     }
                     let estimated = overhead
                         + line_height * self.config.display.text_max_lines.clamp(1, 12) as f32;
-                    let geometry = RowGeometry::new(self.total, estimated, &self.row_heights);
+                    let cached = self
+                        .row_geometry
+                        .as_ref()
+                        .filter(|geometry| {
+                            !heights_changed
+                                && geometry.total == self.total
+                                && geometry.estimated.to_bits() == estimated.to_bits()
+                        })
+                        .cloned();
+                    let geometry = cached.unwrap_or_else(|| {
+                        let geometry =
+                            Rc::new(RowGeometry::new(self.total, estimated, &self.row_heights));
+                        self.row_geometry = Some(geometry.clone());
+                        geometry
+                    });
                     ui.set_height(geometry.offset(self.total));
                     let origin = ui.max_rect().min;
                     if self.scroll_selection && self.total > 0 {
@@ -786,10 +1435,13 @@ impl ClipboardView {
         let rect = outer.shrink2(egui::vec2(0.0, CARD_GAP * 0.5));
         let is_hovered = ui.rect_contains_pointer(rect);
         let is_selected = index == self.selected;
+        let folder_popup_id = ui.make_persistent_id(("clip-fav-groups", &row.id));
+        let folder_popup_open = ui.memory(|memory| memory.is_popup_open(folder_popup_id));
+        let show_actions = is_hovered || is_selected || folder_popup_open;
         let (fill, stroke) = if is_selected {
             (
                 theme::CARD_SELECTED,
-                theme::stroke(1.0, theme::CONTROL_HOVER_BORDER),
+                theme::stroke(1.0, theme::ACCENT_LIGHT),
             )
         } else if is_hovered {
             (
@@ -801,6 +1453,13 @@ impl ClipboardView {
         };
         ui.painter()
             .rect(rect, 8, fill, stroke, egui::StrokeKind::Inside);
+        if is_selected {
+            let accent_bar = egui::Rect::from_min_max(
+                egui::pos2(rect.left() + 1.0, rect.top() + 8.0),
+                egui::pos2(rect.left() + 3.5, rect.bottom() - 8.0),
+            );
+            ui.painter().rect_filled(accent_bar, 2, theme::ACCENT_LIGHT);
+        }
         let inner = rect.shrink(CARD_PADDING);
         let mut card = ui.new_child(
             egui::UiBuilder::new()
@@ -812,58 +1471,148 @@ impl ClipboardView {
         let color = (row.kind == "text")
             .then(|| parse_color(&row.content))
             .flatten();
-        let actions_rect = egui::Rect::from_min_size(
-            egui::pos2(inner.right() - 108.0, inner.top()),
-            egui::vec2(108.0, 24.0),
-        );
-        let mut actions = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(actions_rect)
-                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-        );
-        actions.spacing_mut().item_spacing.x = 4.0;
+        let group_names = self.row_group_names(row);
         let copied = self
             .copied_feedback
             .as_ref()
             .is_some_and(|(id, since)| id == &row.id && since.elapsed() < Duration::from_secs(1));
-        for (action, icon, active, tint) in [
-            (
-                "copy",
-                if copied {
-                    IconKind::Check
-                } else {
-                    IconKind::Copy
-                },
-                copied,
-                theme::SUCCESS,
-            ),
-            ("star", IconKind::Star, row.is_favorite, theme::WARNING),
-            ("pinItem", IconKind::Pin, row.is_pinned, theme::ACCENT_LIGHT),
-            ("delete", IconKind::Trash, false, theme::DANGER),
-        ] {
-            let response = theme::icon_button(
-                &mut actions,
-                icon,
-                if active { tint } else { theme::TEXT_FAINT },
-                active,
-            )
-            .on_hover_text(action_label(action, row));
-            if response.hovered() && action == "delete" {
-                theme::draw_icon(
-                    actions.painter(),
-                    response.rect.shrink(4.0),
+        let right_reserved = if show_actions {
+            let actions_width = 132.0;
+            let actions_rect = egui::Rect::from_min_size(
+                egui::pos2(inner.right() - actions_width, inner.top()),
+                egui::vec2(actions_width, 24.0),
+            );
+            let mut actions = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(actions_rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            actions.spacing_mut().item_spacing.x = 3.0;
+            for (action, icon, active, tint) in [
+                (
+                    "copy",
+                    if copied {
+                        IconKind::Check
+                    } else {
+                        IconKind::Copy
+                    },
+                    copied,
+                    theme::SUCCESS,
+                ),
+                ("star", IconKind::Star, row.is_favorite, theme::WARNING),
+            ] {
+                let button = theme::icon_button(
+                    &mut actions,
                     icon,
-                    theme::DANGER,
-                );
+                    if active { tint } else { theme::TEXT_FAINT },
+                    active,
+                )
+                .on_hover_text(action_label(action, row));
+                if button.clicked() {
+                    self.action(row, action, false);
+                    ui.ctx().request_repaint();
+                }
             }
-            if response.clicked() {
-                self.action(row, action, false);
-                ui.ctx().request_repaint();
+            let has_groups = !row.group_ids.is_empty();
+            let folder_hint = if group_names.is_empty() {
+                "收藏到分组".to_owned()
+            } else {
+                format!("收藏到分组：{}", group_names.join("、"))
+            };
+            let folder_response = theme::icon_button(
+                &mut actions,
+                IconKind::Folder,
+                if has_groups || folder_popup_open {
+                    theme::ACCENT_LIGHT
+                } else {
+                    theme::TEXT_FAINT
+                },
+                has_groups || folder_popup_open,
+            )
+            .on_hover_text(folder_hint);
+            if folder_response.clicked() {
+                self.selected = index;
+                actions.memory_mut(|memory| memory.toggle_popup(folder_popup_id));
             }
-        }
+            let placement =
+                if folder_response.rect.bottom() + 180.0 > actions.ctx().screen_rect().bottom() {
+                    egui::AboveOrBelow::Above
+                } else {
+                    egui::AboveOrBelow::Below
+                };
+            egui::popup_above_or_below_widget(
+                &actions,
+                folder_popup_id,
+                &folder_response,
+                placement,
+                egui::PopupCloseBehavior::CloseOnClickOutside,
+                |ui| {
+                    self.draw_favorite_group_picker(ui, &row.id, false);
+                },
+            );
+            for (action, icon, active, tint) in [
+                ("pinItem", IconKind::Pin, row.is_pinned, theme::ACCENT_LIGHT),
+                ("delete", IconKind::Trash, false, theme::DANGER),
+            ] {
+                let button = theme::icon_button(
+                    &mut actions,
+                    icon,
+                    if active { tint } else { theme::TEXT_FAINT },
+                    active,
+                )
+                .on_hover_text(action_label(action, row));
+                if button.hovered() && action == "delete" {
+                    theme::draw_icon(
+                        actions.painter(),
+                        button.rect.shrink(4.0),
+                        icon,
+                        theme::DANGER,
+                    );
+                }
+                if button.clicked() {
+                    self.action(row, action, false);
+                    ui.ctx().request_repaint();
+                }
+            }
+            actions_width + 6.0
+        } else {
+            let mut markers = Vec::new();
+            if copied {
+                markers.push((IconKind::Check, theme::SUCCESS));
+            }
+            if row.is_pinned {
+                markers.push((IconKind::Pin, theme::ACCENT_LIGHT));
+            }
+            if row.is_favorite {
+                markers.push((IconKind::Star, theme::WARNING));
+            }
+            if markers.is_empty() {
+                0.0
+            } else {
+                let width = markers.len() as f32 * 16.0 + (markers.len() - 1) as f32 * 4.0;
+                let mut x = inner.right() - width;
+                let center_y = inner.top() + CARD_HEADER * 0.5;
+                for (icon, tint) in markers {
+                    theme::draw_icon(
+                        ui.painter(),
+                        egui::Rect::from_center_size(
+                            egui::pos2(x + 7.0, center_y),
+                            egui::Vec2::splat(12.0),
+                        ),
+                        icon,
+                        tint,
+                    );
+                    x += 20.0;
+                }
+                width + 6.0
+            }
+        };
         let meta_rect = egui::Rect::from_min_max(
             inner.min,
-            egui::pos2(actions_rect.left() - 6.0, inner.top() + CARD_HEADER),
+            egui::pos2(
+                (inner.right() - right_reserved).max(inner.left() + 40.0),
+                inner.top() + CARD_HEADER,
+            ),
         );
         let mut meta = card.new_child(
             egui::UiBuilder::new()
@@ -885,13 +1634,19 @@ impl ClipboardView {
         meta.add(
             egui::Label::new(
                 egui::RichText::new(details.join(" · "))
-                    .size(12.5)
+                    .size(12.0)
                     .color(theme::TEXT_MUTED),
             )
             .truncate(),
         );
         card.allocate_space(egui::vec2(inner.width(), CARD_HEADER));
         card.add_space(CARD_BODY_GAP);
+        let tags_height = if group_names.is_empty() {
+            0.0
+        } else {
+            CARD_TAGS_GAP + CARD_TAGS_HEIGHT
+        };
+        let content_body_height = (body_height - tags_height).max(20.0);
         let redacted = row.is_sensitive && self.config.sensitive.redact_secrets;
         if redacted {
             card.horizontal(|ui| {
@@ -901,7 +1656,7 @@ impl ClipboardView {
         } else if row.kind == "image" && self.config.content.show_original_preview {
             let max_height = (self.config.display.image_max_height as f32)
                 .clamp(96.0, 110.0)
-                .min(body_height);
+                .min(content_body_height);
             self.image(&mut card, row, false, max_height);
         } else {
             let swatch_size = egui::vec2(40.0, 22.0);
@@ -909,7 +1664,7 @@ impl ClipboardView {
             let galley = self.text_layout(card.ctx(), row, inner.width());
             // The card reserves exactly its measured content height, with only the shared padding.
             let content_height = galley.size().y.max(color.map_or(0.0, |_| swatch_size.y));
-            let top = card.cursor().top() + ((body_height - content_height) * 0.5).max(0.0);
+            let top = card.cursor().top() + ((content_body_height - content_height) * 0.5).max(0.0);
             let middle = top + content_height * 0.5;
             if let Some(color) = color {
                 card.painter().rect(
@@ -926,6 +1681,41 @@ impl ClipboardView {
             let text_top = middle - galley.size().y * 0.5;
             card.painter()
                 .galley(egui::pos2(text_left, text_top), galley, theme::TEXT);
+        }
+        if !group_names.is_empty() {
+            let tags_rect = egui::Rect::from_min_max(
+                egui::pos2(inner.left(), inner.bottom() - CARD_TAGS_HEIGHT),
+                inner.max,
+            );
+            let mut tags = card.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(tags_rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            tags.set_clip_rect(tags_rect.intersect(ui.clip_rect()));
+            tags.spacing_mut().item_spacing.x = 4.0;
+            for name in group_names.iter().take(3) {
+                theme::badge(
+                    &mut tags,
+                    truncate_label(name, 8),
+                    11.0,
+                    theme::ACCENT_LIGHT,
+                    theme::ACCENT_SOFT,
+                    egui::vec2(5.0, 1.0),
+                    4,
+                );
+            }
+            if group_names.len() > 3 {
+                theme::badge(
+                    &mut tags,
+                    format!("+{}", group_names.len() - 3),
+                    11.0,
+                    theme::TEXT_MUTED,
+                    theme::TOOL_CHIP,
+                    egui::vec2(5.0, 1.0),
+                    4,
+                );
+            }
         }
         if response.drag_started() && !redacted {
             let paths = if let Some(path) = &row.image_path {
@@ -944,6 +1734,7 @@ impl ClipboardView {
         }
         if response.clicked() {
             self.selected = index;
+            ui.memory_mut(|memory| memory.surrender_focus(egui::Id::new("clipboard-search")));
             match self.config.content.auto_paste.as_str() {
                 "singleClickPaste" => self.action(row, "paste", false),
                 "singleClickCopy" => self.action(row, "copy", false),
@@ -966,29 +1757,38 @@ impl ClipboardView {
             for (action, caption) in context_actions(row) {
                 if ui.button(caption).clicked() {
                     if action == "preview" {
-                        self.open_preview(row.clone());
+                        self.selected = index;
+                        self.set_preview_open(true);
                     } else {
                         self.action(row, action, false);
                     }
                     ui.close_menu();
                 }
             }
-            ui.menu_button(tr("clipboard.move_group"), |ui| {
-                if ui.button(tr("clipboard.category.all")).clicked() {
-                    self.emit_action(&row.id, "moveGroup", None, false);
-                    ui.close_menu();
-                }
-                for group in self.groups.clone() {
-                    if ui.button(&group.name).clicked() {
-                        self.emit_action(&row.id, "moveGroup", Some(group.id), false);
+            ui.separator();
+            ui.menu_button("收藏到分组", |ui| {
+                self.draw_favorite_group_picker(ui, &row.id, true);
+            });
+            ui.menu_button(
+                format!("{}（单组归类）", tr("clipboard.move_group")),
+                |ui| {
+                    if ui.button(tr("clipboard.category.all")).clicked() {
+                        self.emit_action(&row.id, "moveGroup", None, false);
                         ui.close_menu();
                     }
-                }
-            });
+                    for group in self.groups.clone() {
+                        if ui.button(&group.name).clicked() {
+                            self.emit_action(&row.id, "moveGroup", Some(group.id), false);
+                            ui.close_menu();
+                        }
+                    }
+                },
+            );
         });
     }
     fn keyboard(&mut self, context: &Context) {
         let editing = context.wants_keyboard_input();
+        let popup_open = context.memory(|memory| memory.any_popup_open());
         let events = context.input(|input| input.events.clone());
         let mut ime_commit = false;
         for event in &events {
@@ -1009,6 +1809,7 @@ impl ClipboardView {
             || self.manage_groups;
         if !editing
             && !modal
+            && !popup_open
             && events.iter().any(|event| {
                 matches!(event,
                     egui::Event::Text(text) if !text.trim().is_empty()
@@ -1028,19 +1829,21 @@ impl ClipboardView {
             return;
         }
         if context.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape)) {
-            if modal {
+            if popup_open {
+                context.memory_mut(|memory| memory.close_popup());
+            } else if modal {
                 self.note_editor = None;
                 self.group_editor = None;
                 self.confirm_delete = None;
                 self.manage_groups = false;
-            } else if self.preview.take().is_none() {
-                self.commands.push(PopupCommand::Hide);
+            } else if self.preview_open {
+                self.set_preview_open(false);
             } else {
-                self.commands.push(PopupCommand::Preview(false));
+                self.commands.push(PopupCommand::Hide);
             }
             return;
         }
-        if modal {
+        if modal || popup_open {
             return;
         }
         if context.input(|input| input.key_pressed(Key::ArrowDown)) {
@@ -1057,15 +1860,16 @@ impl ClipboardView {
         if self.scroll_selection && !self.rows.contains_key(&self.selected) {
             self.request_page(self.selected);
         }
+        if !editing
+            && self.config.preview.space_enabled
+            && (self.preview_open || self.rows.contains_key(&self.selected))
+            && context.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Space))
+        {
+            self.set_preview_open(!self.preview_open);
+        }
         if let Some(row) = self.rows.get(&self.selected).cloned() {
             if context.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Enter)) {
                 self.action(&row, "paste", false);
-            }
-            if !editing
-                && self.config.preview.space_enabled
-                && context.input(|input| input.key_pressed(Key::Space))
-            {
-                self.open_preview(row.clone());
             }
             if !editing && context.input(|input| input.key_pressed(Key::Delete)) {
                 self.action(&row, "delete", false);
@@ -1123,87 +1927,136 @@ impl ClipboardView {
                 .collapsible(false)
                 .show(context, |ui| {
                     ui.label(tr("clipboard.delete_warning"));
-                    if ui.button(tr("clipboard.confirm")).clicked() {
-                        self.action(&row, "delete", true);
-                        self.confirm_delete = None;
-                    }
-                    if ui.button(tr("clipboard.cancel")).clicked() {
-                        self.confirm_delete = None;
-                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(theme::danger_button(tr("clipboard.confirm")))
+                            .clicked()
+                        {
+                            self.action(&row, "delete", true);
+                            self.confirm_delete = None;
+                        }
+                        if ui
+                            .add(theme::secondary_button(tr("clipboard.cancel")))
+                            .clicked()
+                        {
+                            self.confirm_delete = None;
+                        }
+                    });
                 });
         }
         if let Some((id, mut note)) = self.note_editor.clone() {
             let mut close = false;
-            egui::Window::new(tr("clipboard.action.note")).show(context, |ui| {
-                ui.text_edit_multiline(&mut note);
-                if ui.button(tr("clipboard.save")).clicked() {
-                    self.emit_action(&id, "note", Some(note.clone()), false);
-                    close = true;
-                }
-                if ui.button(tr("clipboard.cancel")).clicked() {
-                    close = true;
-                }
-            });
+            egui::Window::new(tr("clipboard.action.note"))
+                .collapsible(false)
+                .show(context, |ui| {
+                    ui.text_edit_multiline(&mut note);
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(theme::primary_button(tr("clipboard.save")))
+                            .clicked()
+                        {
+                            self.emit_action(&id, "note", Some(note.clone()), false);
+                            close = true;
+                        }
+                        if ui
+                            .add(theme::secondary_button(tr("clipboard.cancel")))
+                            .clicked()
+                        {
+                            close = true;
+                        }
+                    });
+                });
             self.note_editor = if close { None } else { Some((id, note)) };
         }
         if self.manage_groups {
-            egui::Window::new(tr("clipboard.groups")).show(context, |ui| {
-                if ui.button(tr("clipboard.create_group")).clicked() {
-                    self.group_editor = Some((String::new(), String::new()));
-                }
-                for group in self.groups.clone() {
-                    ui.horizontal(|ui| {
-                        ui.label(&group.name);
-                        if ui.button(tr("clipboard.rename_group")).clicked() {
-                            self.group_editor = Some((group.id.clone(), group.name.clone()));
-                        }
-                        if ui
-                            .button(tr(if group.is_hidden {
-                                "clipboard.show_group"
-                            } else {
-                                "clipboard.hide_group"
-                            }))
-                            .clicked()
-                        {
-                            self.emit_action(&group.id, "toggleGroup", None, false);
-                        }
-                        if ui.button(tr("clipboard.delete_group")).clicked() {
-                            self.emit_action(&group.id, "deleteGroup", None, true);
-                        }
-                    });
-                }
-                if ui.button(tr("clipboard.close")).clicked() {
-                    self.manage_groups = false;
-                }
-            });
+            egui::Window::new(tr("clipboard.groups"))
+                .collapsible(false)
+                .show(context, |ui| {
+                    if ui
+                        .add(
+                            theme::primary_button(tr("clipboard.create_group"))
+                                .icon(IconKind::Plus),
+                        )
+                        .clicked()
+                    {
+                        self.group_editor = Some((String::new(), String::new()));
+                    }
+                    ui.add_space(6.0);
+                    for group in self.groups.clone() {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Label::new(truncate_label(&group.name, 9)).truncate())
+                                .on_hover_text(&group.name);
+                            if ui
+                                .add(theme::small_button(tr("clipboard.rename_group")))
+                                .clicked()
+                            {
+                                self.group_editor = Some((group.id.clone(), group.name.clone()));
+                            }
+                            if ui
+                                .add(theme::small_button(tr(if group.is_hidden {
+                                    "clipboard.show_group"
+                                } else {
+                                    "clipboard.hide_group"
+                                })))
+                                .clicked()
+                            {
+                                self.emit_action(&group.id, "toggleGroup", None, false);
+                            }
+                            if ui
+                                .add(theme::danger_button(tr("clipboard.delete_group")))
+                                .clicked()
+                            {
+                                self.delete_group(&group.id);
+                            }
+                        });
+                    }
+                    ui.add_space(6.0);
+                    if ui
+                        .add(theme::secondary_button(tr("clipboard.close")))
+                        .clicked()
+                    {
+                        self.manage_groups = false;
+                    }
+                });
         }
         if let Some((id, mut name)) = self.group_editor.clone() {
             let mut close = false;
-            egui::Window::new(tr("clipboard.group_name")).show(context, |ui| {
-                ui.text_edit_singleline(&mut name);
-                if ui
-                    .add_enabled(
-                        !name.trim().is_empty(),
-                        egui::Button::new(tr("clipboard.save")),
-                    )
-                    .clicked()
-                {
-                    self.emit_action(
-                        &id,
-                        if id.is_empty() {
-                            "createGroup"
-                        } else {
-                            "renameGroup"
-                        },
-                        Some(name.trim().into()),
-                        false,
-                    );
-                    close = true;
-                }
-                if ui.button(tr("clipboard.cancel")).clicked() {
-                    close = true;
-                }
-            });
+            egui::Window::new(tr("clipboard.group_name"))
+                .collapsible(false)
+                .show(context, |ui| {
+                    let input = ui.text_edit_singleline(&mut name);
+                    let can_save = !name.trim().is_empty();
+                    let submit = can_save
+                        && input.lost_focus()
+                        && ui.input(|input| input.key_pressed(Key::Enter));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let clicked = ui
+                            .add_enabled(can_save, theme::primary_button(tr("clipboard.save")))
+                            .clicked();
+                        if submit || clicked {
+                            self.emit_action(
+                                &id,
+                                if id.is_empty() {
+                                    "createGroup"
+                                } else {
+                                    "renameGroup"
+                                },
+                                Some(name.trim().into()),
+                                false,
+                            );
+                            close = true;
+                        }
+                        if ui
+                            .add(theme::secondary_button(tr("clipboard.cancel")))
+                            .clicked()
+                        {
+                            close = true;
+                        }
+                    });
+                });
             self.group_editor = if close { None } else { Some((id, name)) };
         }
     }
@@ -1262,8 +2115,31 @@ impl RowGeometry {
 const CARD_PADDING: f32 = 7.0;
 const CARD_HEADER: f32 = 26.0;
 const CARD_BODY_GAP: f32 = 4.0;
+const CARD_TAGS_GAP: f32 = 5.0;
+const CARD_TAGS_HEIGHT: f32 = 18.0;
 const CARD_GAP: f32 = 6.0;
 const CARD_FONT: f32 = 14.5;
+const MAX_INLINE_GROUPS: usize = 4;
+
+fn preview_panel_width(screen_width: f32) -> f32 {
+    if screen_width < 600.0 {
+        screen_width
+    } else if screen_width >= 660.0 {
+        (screen_width - 420.0).clamp(240.0, 300.0)
+    } else {
+        (screen_width * 0.42).clamp(160.0, 260.0)
+    }
+}
+
+fn truncate_label(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
 
 fn kind_badge(ui: &mut egui::Ui, kind: &str, color: Option<egui::Color32>) {
     let (text, fg, bg) = match (kind, color) {
@@ -1495,6 +2371,7 @@ mod tests {
             is_sensitive: false,
             is_favorite: false,
             is_pinned: false,
+            group_ids: Vec::new(),
             image_path: None,
             source: None,
             size: None,
@@ -1619,6 +2496,42 @@ mod tests {
     }
 
     #[test]
+    fn changing_filters_discards_old_cards_and_late_counts() {
+        let mut view = ClipboardView::with_rows(
+            ClipboardConfig::default(),
+            vec![row("old", "text")],
+            vec![],
+            0,
+        );
+        let old = view.generation;
+        view.query.text = "中文".into();
+        view.reset_scroll = true;
+        view.reset_results();
+        let current = view.generation;
+        assert!(view.rows.is_empty());
+        view.set_first_page(old, 0, vec![row("late", "text")]);
+        assert!(view.rows.is_empty());
+        view.set_first_page(current, 0, vec![row("new", "text")]);
+        view.set_total(old, 0);
+        assert_eq!(view.rows[&0].id, "new");
+        assert!(view.counting);
+        view.set_total(current, PAGE * 5);
+        assert_eq!(view.total, PAGE * 5);
+        assert!(!view.counting);
+
+        view.query.text.clear();
+        view.reset_results();
+        view.query_failed(current, 0);
+        assert!(view.pending.contains(&0));
+        view.query_failed(view.generation, 0);
+        assert!(view.pending.is_empty());
+        view.request_page(0);
+        assert!(view.pending.is_empty());
+        view.refresh();
+        assert!(view.pending.contains(&0));
+    }
+
+    #[test]
     fn refreshing_keeps_cards_until_current_generation_arrives() {
         let mut view = ClipboardView::with_rows(
             ClipboardConfig::default(),
@@ -1690,6 +2603,48 @@ mod tests {
         assert_eq!(geometry.row_at(210.0), 2);
         assert_eq!(geometry.offset(10_000), 600_110.0);
         assert_eq!(geometry.row_at(600_110.0), 10_000);
+    }
+
+    #[test]
+    fn cached_row_geometry_reuses_table_and_invalidates_on_changes() {
+        let context = Context::default();
+        let mut config = ClipboardConfig::default();
+        config.display.text_max_lines = 12;
+        let mut long = row("long", "text");
+        long.content = "word ".repeat(40);
+        let mut view =
+            ClipboardView::with_rows(config, vec![long, row("second", "text")], vec![], 1);
+        draw_frame(&mut view, &context, 620.0);
+        let first = view.row_geometry.clone().unwrap();
+        draw_frame(&mut view, &context, 620.0);
+        let reused = view.row_geometry.clone().unwrap();
+        assert!(Rc::ptr_eq(&first, &reused));
+
+        draw_frame(&mut view, &context, 260.0);
+        let narrow = view.row_geometry.clone().unwrap();
+        assert!(!Rc::ptr_eq(&first, &narrow));
+        assert!(narrow.offset(1) > first.offset(1));
+
+        view.set_total(view.generation, 1);
+        assert!(view.row_geometry.is_none());
+        assert_eq!(view.selected, 0);
+        draw_frame(&mut view, &context, 260.0);
+        let shrunk = view.row_geometry.clone().unwrap();
+        assert_eq!(shrunk.total, 1);
+        assert_eq!(shrunk.offset(1), narrow.offset(1));
+
+        view.set_page(
+            view.generation,
+            2,
+            0,
+            vec![row("a", "text"), row("b", "text")],
+        );
+        assert!(view.row_geometry.is_none());
+        draw_frame(&mut view, &context, 260.0);
+        assert_eq!(view.row_geometry.as_ref().unwrap().total, 2);
+
+        view.reset_results();
+        assert!(view.row_geometry.is_none());
     }
 
     #[test]
@@ -1799,5 +2754,357 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    fn key_event(key: Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn draw_with_events(
+        view: &mut ClipboardView,
+        context: &Context,
+        width: f32,
+        events: Vec<egui::Event>,
+    ) -> Vec<PopupCommand> {
+        let mut commands = Vec::new();
+        drop(context.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 620.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |context| {
+                commands = view.draw(context);
+            },
+        ));
+        commands
+    }
+
+    #[test]
+    fn group_chips_overflow_and_filter_queries() {
+        let groups = vec![
+            ClipboardGroup {
+                id: "g1".into(),
+                name: "工作".into(),
+                is_hidden: false,
+            },
+            ClipboardGroup {
+                id: "g2".into(),
+                name: "代码".into(),
+                is_hidden: false,
+            },
+            ClipboardGroup {
+                id: "g3".into(),
+                name: "设计".into(),
+                is_hidden: false,
+            },
+            ClipboardGroup {
+                id: "g4".into(),
+                name: "文案".into(),
+                is_hidden: false,
+            },
+            ClipboardGroup {
+                id: "g5".into(),
+                name: "常用链接".into(),
+                is_hidden: false,
+            },
+            ClipboardGroup {
+                id: "g6".into(),
+                name: "归档".into(),
+                is_hidden: false,
+            },
+            ClipboardGroup {
+                id: "hidden".into(),
+                name: "隐藏组".into(),
+                is_hidden: true,
+            },
+        ];
+        let mut view = ClipboardView::with_rows(ClipboardConfig::default(), vec![], groups, 0);
+        let (inline, overflow) = view.split_visible_groups(MAX_INLINE_GROUPS);
+        assert_eq!(
+            inline.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(),
+            vec!["g1", "g2", "g3", "g4"]
+        );
+        assert_eq!(
+            overflow.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(),
+            vec!["g5", "g6"]
+        );
+
+        view.query.text = "关键词".into();
+        view.select_group("g5".into());
+        assert!(view.commands.iter().any(|command| matches!(
+            command,
+            PopupCommand::Event(ClipboardPopupEvent::Query { query, .. })
+                if query.group_id.as_deref() == Some("g5")
+                    && query.category == "all"
+                    && query.text == "关键词"
+        )));
+        let (inline_active, overflow_active) = view.split_visible_groups(MAX_INLINE_GROUPS);
+        assert_eq!(
+            inline_active
+                .iter()
+                .map(|g| g.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["g1", "g2", "g3", "g5"]
+        );
+        assert_eq!(
+            overflow_active
+                .iter()
+                .map(|g| g.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["g4", "g6"]
+        );
+
+        view.commands.clear();
+        view.select_category("favorite");
+        assert!(view.commands.iter().any(|command| matches!(
+            command,
+            PopupCommand::Event(ClipboardPopupEvent::Query { query, .. })
+                if query.category == "favorite"
+                    && query.group_id.is_none()
+                    && query.text == "关键词"
+        )));
+
+        view.select_group("g5".into());
+        view.commands.clear();
+        view.delete_group("g5");
+        assert!(view.commands.iter().any(|command| matches!(
+            command,
+            PopupCommand::Event(ClipboardPopupEvent::Action {
+                id,
+                action,
+                confirmed: true,
+                ..
+            }) if id == "g5" && action == "deleteGroup"
+        )));
+        assert_eq!(view.query.group_id, None);
+    }
+
+    #[test]
+    fn favorite_group_toggle_supports_multi_group_and_star_semantics() {
+        let groups = vec![
+            ClipboardGroup {
+                id: "g1".into(),
+                name: "工作".into(),
+                is_hidden: false,
+            },
+            ClipboardGroup {
+                id: "g2".into(),
+                name: "代码".into(),
+                is_hidden: false,
+            },
+        ];
+        let mut view = ClipboardView::with_rows(
+            ClipboardConfig::default(),
+            vec![row("1", "text")],
+            groups,
+            0,
+        );
+
+        view.toggle_favorite_group("1", "g1");
+        assert!(matches!(
+            view.commands.last(),
+            Some(PopupCommand::Event(ClipboardPopupEvent::Action {
+                id,
+                action,
+                value,
+                confirmed: false,
+            })) if id == "1" && action == "addFavoriteGroup" && value.as_deref() == Some("g1")
+        ));
+        assert!(view.rows[&0].is_favorite);
+        assert_eq!(view.rows[&0].group_ids, vec!["g1"]);
+
+        view.toggle_favorite_group("1", "g2");
+        assert!(matches!(
+            view.commands.last(),
+            Some(PopupCommand::Event(ClipboardPopupEvent::Action {
+                id,
+                action,
+                value,
+                confirmed: false,
+            })) if id == "1" && action == "addFavoriteGroup" && value.as_deref() == Some("g2")
+        ));
+        assert_eq!(view.rows[&0].group_ids, vec!["g1", "g2"]);
+
+        view.toggle_favorite_group("1", "g1");
+        assert!(matches!(
+            view.commands.last(),
+            Some(PopupCommand::Event(ClipboardPopupEvent::Action {
+                id,
+                action,
+                value,
+                confirmed: false,
+            })) if id == "1" && action == "removeFavoriteGroup" && value.as_deref() == Some("g1")
+        ));
+        assert_eq!(view.rows[&0].group_ids, vec!["g2"]);
+        assert!(view.rows[&0].is_favorite);
+
+        view.toggle_favorite_group("1", "g2");
+        assert!(view.rows[&0].group_ids.is_empty());
+        assert!(view.rows[&0].is_favorite);
+
+        view.toggle_favorite_group("1", "g1");
+        let starred = view.rows[&0].clone();
+        view.action(&starred, "star", false);
+        assert!(matches!(
+            view.commands.last(),
+            Some(PopupCommand::Event(ClipboardPopupEvent::Action {
+                id,
+                action,
+                value: None,
+                confirmed: false,
+            })) if id == "1" && action == "star"
+        ));
+        assert!(!view.rows[&0].is_favorite);
+        assert!(view.rows[&0].group_ids.is_empty());
+    }
+
+    #[test]
+    fn preview_toggle_preserves_state_follows_selection_and_protects_sensitive() {
+        let context = Context::default();
+        let mut config = ClipboardConfig::default();
+        config.sensitive.redact_secrets = true;
+        let mut s1 = row("s1", "text");
+        s1.is_sensitive = true;
+        s1.content = "secret-one".into();
+        let mut s2 = row("s2", "text");
+        s2.is_sensitive = true;
+        s2.content = "secret-two".into();
+        let mut view =
+            ClipboardView::with_rows(config, vec![row("plain", "text"), s1, s2], vec![], 1);
+        view.query.text = "secret".into();
+        view.reset_scroll = false;
+
+        view.set_preview_open(true);
+        assert!(view.preview_open);
+        assert!(
+            view.commands
+                .iter()
+                .any(|command| matches!(command, PopupCommand::Preview(true)))
+        );
+        assert_eq!(view.query.text, "secret");
+        assert_eq!(view.selected, 1);
+        assert!(!view.reset_scroll);
+        assert_eq!(preview_panel_width(720.0), 300.0);
+
+        draw_frame(&mut view, &context, 720.0);
+        assert_eq!(view.selected_row().unwrap().id, "s1");
+        assert!(view.is_sensitive_redacted(&view.rows[&1]));
+        view.reveal_sensitive_for = Some("s1".into());
+        assert!(!view.is_sensitive_redacted(&view.rows[&1]));
+
+        view.selected = 2;
+        assert_eq!(view.selected_row().unwrap().id, "s2");
+        assert!(view.is_sensitive_redacted(&view.rows[&2]));
+
+        view.set_preview_open(false);
+        assert!(!view.preview_open);
+        assert!(view.reveal_sensitive_for.is_none());
+        assert!(
+            view.commands
+                .iter()
+                .any(|command| matches!(command, PopupCommand::Preview(false)))
+        );
+        assert_eq!(view.query.text, "secret");
+        assert_eq!(view.selected, 2);
+        assert!(!view.reset_scroll);
+    }
+
+    #[test]
+    fn keyboard_handles_navigation_space_enter_escape_and_chinese_ime() {
+        let context = Context::default();
+        let mut config = ClipboardConfig::default();
+        config.preview.space_enabled = true;
+        let mut view =
+            ClipboardView::with_rows(config, vec![row("1", "text"), row("2", "text")], vec![], 0);
+        draw_with_events(&mut view, &context, 420.0, vec![]);
+
+        let commands =
+            draw_with_events(&mut view, &context, 420.0, vec![key_event(Key::ArrowDown)]);
+        assert_eq!(view.selected, 1);
+        assert!(commands.is_empty());
+
+        let commands = draw_with_events(&mut view, &context, 420.0, vec![key_event(Key::ArrowUp)]);
+        assert_eq!(view.selected, 0);
+        assert!(commands.is_empty());
+
+        let commands = draw_with_events(&mut view, &context, 420.0, vec![key_event(Key::Space)]);
+        assert!(view.preview_open);
+        assert!(
+            commands
+                .iter()
+                .any(|command| matches!(command, PopupCommand::Preview(true)))
+        );
+
+        let commands = draw_with_events(&mut view, &context, 720.0, vec![key_event(Key::Escape)]);
+        assert!(!view.preview_open);
+        assert!(
+            commands
+                .iter()
+                .any(|command| matches!(command, PopupCommand::Preview(false)))
+        );
+        assert!(
+            !commands
+                .iter()
+                .any(|command| matches!(command, PopupCommand::Hide))
+        );
+
+        let commands = draw_with_events(&mut view, &context, 420.0, vec![key_event(Key::Escape)]);
+        assert!(
+            commands
+                .iter()
+                .any(|command| matches!(command, PopupCommand::Hide))
+        );
+
+        let commands = draw_with_events(&mut view, &context, 420.0, vec![key_event(Key::Enter)]);
+        assert!(
+            commands
+                .iter()
+                .any(|command| matches!(command, PopupCommand::Paste { id, .. } if id == "1"))
+        );
+
+        // Active IME composition and its commit frame must not trigger Space/Enter/Escape actions.
+        let commands = draw_with_events(
+            &mut view,
+            &context,
+            420.0,
+            vec![
+                egui::Event::Ime(egui::ImeEvent::Preedit("zhong".into())),
+                key_event(Key::Space),
+                key_event(Key::Enter),
+                key_event(Key::Escape),
+            ],
+        );
+        assert!(view.composing);
+        assert!(!view.preview_open);
+        assert!(!commands.iter().any(|command| matches!(
+            command,
+            PopupCommand::Paste { .. } | PopupCommand::Hide | PopupCommand::Preview(_)
+        )));
+
+        let commands = draw_with_events(
+            &mut view,
+            &context,
+            420.0,
+            vec![
+                egui::Event::Ime(egui::ImeEvent::Commit("中".into())),
+                key_event(Key::Enter),
+            ],
+        );
+        assert!(!view.composing);
+        assert_eq!(view.query.text, "中");
+        assert!(!commands.iter().any(|command| matches!(
+            command,
+            PopupCommand::Paste { .. } | PopupCommand::Hide | PopupCommand::Preview(_)
+        )));
     }
 }

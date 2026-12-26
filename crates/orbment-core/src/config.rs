@@ -56,6 +56,8 @@ impl Default for AppConfig {
 #[serde(default)]
 pub struct McpConfig {
     pub enabled: bool,
+    pub clipboard_history_only: bool,
+    pub allow_file_names: bool,
     pub allow_memory_clean: bool,
     pub allow_process_kill: bool,
     pub allow_process_reap: bool,
@@ -2164,26 +2166,65 @@ impl OrbmentConfig {
         self.vision.validate()?;
         self.quick_ask.validate()?;
         self.hotkey_engine.validate()?;
+        self.app.validate()?;
+        self.file_search.validate()?;
+        self.disk_analyzer.validate()?;
+        self.memory.validate()?;
+        self.utilities.validate()?;
+        self.monitor.validate()?;
+        self.audio.validate()?;
+        Ok(())
+    }
+}
+
+impl AppConfig {
+    fn validate(&self) -> Result<()> {
         ensure!(
-            self.app.language == "zh-CN",
+            self.language == "zh-CN",
             "{}: app.language",
             tr("config.invalid_value")
         );
         ensure!(
-            ["BuiltinMft", "EverythingBridge"].contains(&self.file_search.backend.as_str())
-                && ["Resident", "SnapshotIncrement", "OnDemandOnly"]
-                    .contains(&self.file_search.residency_mode.as_str()),
-            "{}: file_search",
+            ["Ask", "WindowsNative", "OfflineOnnx"].contains(&self.ocr_engine_tier.as_str()),
+            "{}: app.ocr_engine_tier",
             tr("config.invalid_value")
         );
         ensure!(
-            ["Dynamic", "Bytes", "KB", "MB", "GB", "TB"]
-                .contains(&self.disk_analyzer.display_unit.as_str())
-                && (1..=8).contains(&self.disk_analyzer.default_detail_depth)
-                && self.disk_analyzer.min_block_pixel_size > 0
-                && self.disk_analyzer.max_top_files > 0
-                && !self.disk_analyzer.palette_colors.is_empty()
-                && self.disk_analyzer.palette_colors.iter().all(|color| {
+            self.log_retention_days > 0,
+            "{}: app.log_retention_days",
+            tr("config.invalid_value")
+        );
+        ensure!(
+            ["trace", "debug", "info", "warn", "error", "off"].contains(&self.log_level.as_str()),
+            "{}: app.log_level",
+            tr("config.invalid_value")
+        );
+        Ok(())
+    }
+}
+
+impl FileSearchConfig {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            ["BuiltinMft", "EverythingBridge"].contains(&self.backend.as_str())
+                && ["Resident", "SnapshotIncrement", "OnDemandOnly"]
+                    .contains(&self.residency_mode.as_str()),
+            "{}: file_search",
+            tr("config.invalid_value")
+        );
+        Ok(())
+    }
+}
+
+impl DiskAnalyzerConfig {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            ["Dynamic", "Bytes", "KB", "MB", "GB", "TB"].contains(&self.display_unit.as_str())
+                && (1..=8).contains(&self.default_detail_depth)
+                && self.min_block_pixel_size > 0
+                && self.max_top_files > 0
+                && !self.palette_colors.is_empty()
+                && self.palette_colors.iter().all(|color| {
                     color.len() == 7
                         && color.starts_with('#')
                         && color.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit)
@@ -2191,29 +2232,26 @@ impl OrbmentConfig {
             "{}: disk_analyzer",
             tr("config.invalid_value")
         );
+        Ok(())
+    }
+}
+
+impl MemoryConfig {
+    fn validate(&self) -> Result<()> {
         ensure!(
-            ["Ask", "WindowsNative", "OfflineOnnx"].contains(&self.app.ocr_engine_tier.as_str()),
-            "{}: app.ocr_engine_tier",
-            tr("config.invalid_value")
-        );
-        let monitor = &self.monitor;
-        let audio = &self.audio;
-        let memory = &self.memory;
-        let utilities = &self.utilities;
-        ensure!(
-            memory.clean_regions_mask != 0
-                && memory.clean_regions_mask & !0x3f == 0
-                && (1..=100).contains(&memory.auto_clean_threshold_pct)
-                && memory.auto_clean_interval_mins > 0
-                && memory.tray_icon.warn_level_pct < memory.tray_icon.danger_level_pct
-                && memory.tray_icon.danger_level_pct <= 100
-                && !memory.tray_icon.font.trim().is_empty()
-                && memory.reaper.close_timeout_seconds <= 60,
+            self.clean_regions_mask != 0
+                && self.clean_regions_mask & !0x3f == 0
+                && (1..=100).contains(&self.auto_clean_threshold_pct)
+                && self.auto_clean_interval_mins > 0
+                && self.tray_icon.warn_level_pct < self.tray_icon.danger_level_pct
+                && self.tray_icon.danger_level_pct <= 100
+                && !self.tray_icon.font.trim().is_empty()
+                && self.reaper.close_timeout_seconds <= 60,
             "{}: memory",
             tr("config.invalid_value")
         );
         let mut family_names = std::collections::BTreeSet::new();
-        for family in &memory.reaper.families {
+        for family in &self.reaper.families {
             ensure!(
                 !family.name.trim().is_empty()
                     && family_names.insert(family.name.to_lowercase())
@@ -2233,21 +2271,27 @@ impl OrbmentConfig {
                 tr("config.invalid_value")
             );
         }
+        Ok(())
+    }
+}
+
+impl UtilitiesConfig {
+    fn validate(&self) -> Result<()> {
         ensure!(
-            (1..=100).contains(&utilities.brightness_step_pct)
-                && (1..=5000).contains(&utilities.brightness_debounce_ms)
-                && utilities.topmost_border_color <= 0x00ffffff
-                && (utilities.keep_awake_duration != KeepAwakeDuration::Process
-                    || utilities.keep_awake_process_id.is_some_and(|pid| pid > 0)),
+            (1..=100).contains(&self.brightness_step_pct)
+                && (1..=5000).contains(&self.brightness_debounce_ms)
+                && self.topmost_border_color <= 0x00ffffff
+                && (self.keep_awake_duration != KeepAwakeDuration::Process
+                    || self.keep_awake_process_id.is_some_and(|pid| pid > 0)),
             "{}: utilities",
             tr("config.invalid_value")
         );
         for hotkey in [
-            &utilities.topmost_hotkey,
-            &utilities.color_picker_hotkey,
-            &utilities.keep_awake_hotkey,
-            &utilities.brightness_hotkey_up,
-            &utilities.brightness_hotkey_down,
+            &self.topmost_hotkey,
+            &self.color_picker_hotkey,
+            &self.keep_awake_hotkey,
+            &self.brightness_hotkey_up,
+            &self.brightness_hotkey_down,
         ]
         .into_iter()
         .flatten()
@@ -2258,34 +2302,25 @@ impl OrbmentConfig {
                 tr("config.invalid_value")
             );
         }
+        Ok(())
+    }
+}
+
+impl MonitorConfig {
+    fn validate(&self) -> Result<()> {
         ensure!(
-            monitor.sample_interval_ms > 0,
+            self.sample_interval_ms > 0,
             "{}: monitor.sample_interval_ms",
             tr("config.invalid_value")
         );
         ensure!(
-            audio.banner_on_screen_time_ms > 0,
-            "{}: audio.banner_on_screen_time_ms",
-            tr("config.invalid_value")
-        );
-        ensure!(
-            self.app.log_retention_days > 0,
-            "{}: app.log_retention_days",
-            tr("config.invalid_value")
-        );
-        ensure!(
-            (10..=100).contains(&audio.banner_opacity_pct) && audio.max_number_notifications > 0,
-            "{}: audio.banner_opacity_pct/max_number_notifications",
-            tr("config.invalid_value")
-        );
-        ensure!(
-            (20..=100).contains(&monitor.floating.opacity_pct),
+            (20..=100).contains(&self.floating.opacity_pct),
             "{}: monitor.floating.opacity_pct",
             tr("config.invalid_value")
         );
         for (key, size) in [
-            ("monitor.taskbar.size", monitor.taskbar.size),
-            ("monitor.floating.size", monitor.floating.size),
+            ("monitor.taskbar.size", self.taskbar.size),
+            ("monitor.floating.size", self.floating.size),
         ] {
             ensure!(
                 size.is_finite() && size >= 1.0,
@@ -2294,18 +2329,18 @@ impl OrbmentConfig {
             );
         }
         ensure!(
-            monitor.speed_unit <= 3
-                && monitor.memory_display_mode <= 2
-                && monitor.double_click_action <= 7
-                && monitor.floating.allow_out_of_border <= 2
-                && monitor.alerts.memory_pct <= 100,
+            self.speed_unit <= 3
+                && self.memory_display_mode <= 2
+                && self.double_click_action <= 7
+                && self.floating.allow_out_of_border <= 2
+                && self.alerts.memory_pct <= 100,
             "{}",
             tr("config.invalid_value")
         );
         for temperature in [
-            monitor.alerts.cpu_temperature_c,
-            monitor.alerts.gpu_temperature_c,
-            monitor.alerts.disk_temperature_c,
+            self.alerts.cpu_temperature_c,
+            self.alerts.gpu_temperature_c,
+            self.alerts.disk_temperature_c,
         ] {
             ensure!(
                 temperature.is_finite() && (0.0..=200.0).contains(&temperature),
@@ -2313,45 +2348,61 @@ impl OrbmentConfig {
                 tr("config.invalid_value")
             );
         }
+        ensure!(
+            ["MB", "GB"].contains(&self.alerts.traffic_unit.as_str()),
+            "{}: monitor.alerts.traffic_unit",
+            tr("config.invalid_value")
+        );
+        Ok(())
+    }
+}
+
+impl AudioConfig {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.banner_on_screen_time_ms > 0,
+            "{}: audio.banner_on_screen_time_ms",
+            tr("config.invalid_value")
+        );
+        ensure!(
+            (10..=100).contains(&self.banner_opacity_pct) && self.max_number_notifications > 0,
+            "{}: audio.banner_opacity_pct/max_number_notifications",
+            tr("config.invalid_value")
+        );
         for (key, value, choices) in [
             (
-                "app.log_level",
-                self.app.log_level.as_str(),
-                &["trace", "debug", "info", "warn", "error", "off"][..],
-            ),
-            (
                 "audio.switch_icon_mode",
-                audio.switch_icon_mode.as_str(),
+                self.switch_icon_mode.as_str(),
                 &["Playback", "Recording", "Both", "Never"][..],
             ),
             (
                 "audio.icon_double_click",
-                audio.icon_double_click.as_str(),
+                self.icon_double_click.as_str(),
                 &["SwitchDevice", "OpenSettings"][..],
             ),
             (
                 "audio.tooltip_info",
-                audio.tooltip_info.as_str(),
+                self.tooltip_info.as_str(),
                 &["Playback", "Recording", "Both", "None"][..],
             ),
             (
                 "audio.switch_device_notification",
-                audio.switch_device_notification.as_str(),
+                self.switch_device_notification.as_str(),
                 &["Banner", "SystemToast", "Sound", "None"][..],
             ),
             (
                 "audio.switch_profile_notification",
-                audio.switch_profile_notification.as_str(),
+                self.switch_profile_notification.as_str(),
                 &["Banner", "SystemToast", "None"][..],
             ),
             (
                 "audio.mic_mute_notification",
-                audio.mic_mute_notification.as_str(),
+                self.mic_mute_notification.as_str(),
                 &["Banner", "SystemToast", "None"][..],
             ),
             (
                 "audio.banner_position",
-                audio.banner_position.as_str(),
+                self.banner_position.as_str(),
                 &[
                     "TopLeft",
                     "TopCenter",
@@ -2367,23 +2418,18 @@ impl OrbmentConfig {
             ),
             (
                 "audio.banner_display_info",
-                audio.banner_display_info.as_str(),
+                self.banner_display_info.as_str(),
                 &["Full", "IconOnly", "TextOnly"][..],
             ),
             (
                 "audio.mic_mute_banner_mode",
-                audio.mic_mute_banner_mode.as_str(),
+                self.mic_mute_banner_mode.as_str(),
                 &["None", "Temporary", "Persistent"][..],
             ),
             (
                 "audio.mic_unmute_banner_mode",
-                audio.mic_unmute_banner_mode.as_str(),
+                self.mic_unmute_banner_mode.as_str(),
                 &["None", "Temporary", "Persistent"][..],
-            ),
-            (
-                "monitor.alerts.traffic_unit",
-                monitor.alerts.traffic_unit.as_str(),
-                &["MB", "GB"][..],
             ),
         ] {
             ensure!(
@@ -2393,7 +2439,7 @@ impl OrbmentConfig {
             );
         }
         let mut profile_ids = std::collections::BTreeSet::new();
-        for profile in &audio.profiles {
+        for profile in &self.profiles {
             ensure!(
                 !profile.id.trim().is_empty() && profile_ids.insert(&profile.id),
                 "{}: audio.profiles.id",
@@ -2460,17 +2506,155 @@ impl ConfigStore {
     }
     /// Returns effective values, including defaults absent from the sparse TOML document.
     pub fn get(&self, dotted_key: &str) -> Result<serde_json::Value> {
-        let value = serde_json::to_value(&self.config)?;
         if dotted_key.is_empty() {
+            return Ok(serde_json::to_value(&self.config)?);
+        }
+        let keys = config_path(dotted_key)?;
+        let value = match keys[0] {
+            "app" => serde_json::to_value(&self.config.app)?,
+            "file_search" => serde_json::to_value(&self.config.file_search)?,
+            "disk_analyzer" => serde_json::to_value(&self.config.disk_analyzer)?,
+            "memory" => serde_json::to_value(&self.config.memory)?,
+            "utilities" => serde_json::to_value(&self.config.utilities)?,
+            "monitor" => serde_json::to_value(&self.config.monitor)?,
+            "audio" => serde_json::to_value(&self.config.audio)?,
+            "clipboard" => serde_json::to_value(&self.config.clipboard)?,
+            "vision" => serde_json::to_value(&self.config.vision)?,
+            "quick_ask" => serde_json::to_value(&self.config.quick_ask)?,
+            "hotkey_engine" => serde_json::to_value(&self.config.hotkey_engine)?,
+            "mcp" => serde_json::to_value(&self.config.mcp)?,
+            key => anyhow::bail!("{}: {key}", tr("config.unknown_path")),
+        };
+        if keys.len() == 1 {
             return Ok(value);
         }
-        Ok(json_path(&value, &config_path(dotted_key)?)?.clone())
+        Ok(json_path(&value, &keys[1..])?.clone())
     }
 
     /// Trusted settings UI mutation; external callers must use `set_external`.
     pub fn set_json(&mut self, dotted_key: &str, value: serde_json::Value) -> Result<()> {
+        self.set_json_if_changed(dotted_key, value).map(|_| ())
+    }
+
+    /// Module-local edits start from a validated store. Imports, external writes and
+    /// Quick Ask's legacy/channel mirrors retain the full document transaction.
+    pub fn set_json_if_changed(
+        &mut self,
+        dotted_key: &str,
+        value: serde_json::Value,
+    ) -> Result<bool> {
+        let keys = config_path(dotted_key)?;
+        if keys.len() > 1 && keys[0] != "quick_ask" {
+            match keys[0] {
+                "app" => {
+                    return edit_module(
+                        &self.path,
+                        &mut self.document,
+                        &mut self.config.app,
+                        &keys,
+                        value,
+                        AppConfig::validate,
+                    );
+                }
+                "file_search" => {
+                    return edit_module(
+                        &self.path,
+                        &mut self.document,
+                        &mut self.config.file_search,
+                        &keys,
+                        value,
+                        FileSearchConfig::validate,
+                    );
+                }
+                "disk_analyzer" => {
+                    return edit_module(
+                        &self.path,
+                        &mut self.document,
+                        &mut self.config.disk_analyzer,
+                        &keys,
+                        value,
+                        DiskAnalyzerConfig::validate,
+                    );
+                }
+                "memory" => {
+                    return edit_module(
+                        &self.path,
+                        &mut self.document,
+                        &mut self.config.memory,
+                        &keys,
+                        value,
+                        MemoryConfig::validate,
+                    );
+                }
+                "utilities" => {
+                    return edit_module(
+                        &self.path,
+                        &mut self.document,
+                        &mut self.config.utilities,
+                        &keys,
+                        value,
+                        UtilitiesConfig::validate,
+                    );
+                }
+                "monitor" => {
+                    return edit_module(
+                        &self.path,
+                        &mut self.document,
+                        &mut self.config.monitor,
+                        &keys,
+                        value,
+                        MonitorConfig::validate,
+                    );
+                }
+                "audio" => {
+                    return edit_module(
+                        &self.path,
+                        &mut self.document,
+                        &mut self.config.audio,
+                        &keys,
+                        value,
+                        AudioConfig::validate,
+                    );
+                }
+                "clipboard" => {
+                    return edit_module(
+                        &self.path,
+                        &mut self.document,
+                        &mut self.config.clipboard,
+                        &keys,
+                        value,
+                        ClipboardConfig::validate,
+                    );
+                }
+                "vision" => {
+                    return edit_module(
+                        &self.path,
+                        &mut self.document,
+                        &mut self.config.vision,
+                        &keys,
+                        value,
+                        VisionConfig::validate,
+                    );
+                }
+                "hotkey_engine" => {
+                    return edit_module(
+                        &self.path,
+                        &mut self.document,
+                        &mut self.config.hotkey_engine,
+                        &keys,
+                        value,
+                        HotkeyEngineConfig::validate,
+                    );
+                }
+                _ => {}
+            }
+        }
         let (document, config) = self.prepare_update(dotted_key, &value)?;
-        self.commit_update(document, config)
+        if serde_json::to_value(&self.config)? == serde_json::to_value(&config)? {
+            return Ok(false);
+        }
+        self.commit_update(document, config)?;
+        Ok(true)
     }
 
     /// Persist changes from the audio service without replacing unrelated audio settings.
@@ -2485,7 +2669,7 @@ impl ConfigStore {
         {
             return Ok(false);
         }
-        let effective = serde_json::to_value(&self.config)?;
+        let effective = serde_json::json!({"audio": audio});
         let mut document = self.document.clone();
         for (key, old, new) in [
             (
@@ -2635,6 +2819,40 @@ impl ConfigStore {
     pub fn save(&self) -> Result<()> {
         atomic_write(&self.path, self.document.to_string().as_bytes())
     }
+}
+
+fn edit_module<T: Serialize + serde::de::DeserializeOwned>(
+    path: &Path,
+    document: &mut DocumentMut,
+    current: &mut T,
+    keys: &[&str],
+    value: serde_json::Value,
+    validate: fn(&T) -> Result<()>,
+) -> Result<bool> {
+    let mut candidate = serde_json::to_value(&*current)?;
+    let target = json_path_mut(&mut candidate, &keys[1..])?;
+    if *target == value {
+        return Ok(false);
+    }
+    let previous = std::mem::replace(target, value);
+    let next: T = serde_json::from_value(candidate).with_context(|| tr("config.invalid_value"))?;
+    validate(&next)?;
+    // Materialize missing array siblings from the normalized module, including defaults.
+    let normalized = serde_json::Value::Object(
+        [(keys[0].to_owned(), serde_json::to_value(&next)?)]
+            .into_iter()
+            .collect(),
+    );
+    let updated = json_path(&normalized, keys)?;
+    if updated == &previous {
+        return Ok(false);
+    }
+    let mut edited = document.clone();
+    update_document(edited.as_item_mut(), &normalized, keys, updated)?;
+    atomic_write(path, edited.to_string().as_bytes()).with_context(|| tr("config.write_failed"))?;
+    *document = edited;
+    *current = next;
+    Ok(true)
 }
 
 fn config_path(path: &str) -> Result<Vec<&str>> {
@@ -3539,6 +3757,8 @@ max_tokens = 2048
         let mut store = ConfigStore::load(&dir)?;
         for (path, value) in [
             ("mcp.allow_memory_clean", json!(true)),
+            ("mcp.clipboard_history_only", json!(true)),
+            ("mcp.allow_file_names", json!(true)),
             ("mcp", json!({"allow_memory_clean":true})),
             ("app.autostart", json!(true)),
             ("app", json!({"autostart":true})),
@@ -3581,6 +3801,38 @@ max_tokens = 2048
             }),
         )?;
         assert!(!fs::read_to_string(store.path())?.contains("untrusted.exe"));
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn unchanged_edits_do_not_materialize_defaults_or_rewrite_the_document() -> Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("orbment-config-no-change-{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        let path = dir.join("config.toml");
+        let input = "# untouched\n[monitor]\nfuture = 9\n";
+        fs::write(&path, input)?;
+        let mut store = ConfigStore::load(&dir)?;
+        assert!(!store.set_json_if_changed("monitor.sample_interval_ms", serde_json::json!(1000))?);
+        let size = store.config.monitor.floating.size;
+        assert!(
+            !store.set_json_if_changed("monitor.floating.size", serde_json::json!(size as u64))?
+        );
+        assert_eq!(fs::read_to_string(&path)?, input);
+        for value in [46, 47, 48] {
+            assert!(
+                store.set_json_if_changed(
+                    "monitor.floating.opacity_pct",
+                    serde_json::json!(value)
+                )?
+            );
+        }
+        assert_eq!(
+            ConfigStore::load(&dir)?.config.monitor.floating.opacity_pct,
+            48
+        );
+        assert!(fs::read_to_string(&path)?.contains("future = 9"));
         fs::remove_dir_all(dir)?;
         Ok(())
     }

@@ -8,6 +8,8 @@ pub struct ClipboardItem {
     pub kind: String,
     pub sub_kind: Option<String>,
     pub group_id: Option<String>,
+    #[serde(skip)]
+    pub group_ids: Vec<String>,
     pub source_app_id: Option<String>,
     pub content: String,
     pub raw_payload: Option<Vec<u8>>,
@@ -91,7 +93,8 @@ pub(crate) struct Captured {
     pub sub_kind: Option<String>,
     pub content: String,
     pub raw_payload: Option<Vec<u8>>,
-    pub search_text: String,
+    /// None uses the original content without cloning or rescanning it.
+    pub search_text: Option<String>,
     pub size: u64,
     pub dimensions: Option<(u32, u32)>,
     pub source: Option<SourceApp>,

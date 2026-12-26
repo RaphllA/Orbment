@@ -73,31 +73,39 @@ fn collect(tree: &MftTree, target: &Path) -> Result<Subtree, String> {
         .find_map(|(index, node)| {
             if node.parent_index != u32::MAX
                 && !tree.name(index).eq_ignore_ascii_case(basename)
-                && tree.name(index).to_lowercase() != basename
+                && (tree.name(index).is_ascii() || tree.name(index).to_lowercase() != basename)
             {
                 return None;
             }
             (normalized_path(&tree.path(index).to_string_lossy()) == normalized).then_some(index)
         })
         .ok_or_else(|| format!("Target is not present in the MFT tree: {target_text}"))?;
-    let mut first_child = vec![usize::MAX; tree.nodes.len()];
-    let mut next_sibling = vec![usize::MAX; tree.nodes.len()];
-    // Reverse insertion preserves the snapshot's deterministic sibling order.
-    for (index, node) in tree.nodes.iter().enumerate().rev() {
-        let parent = node.parent_index as usize;
-        if parent < tree.nodes.len() {
-            next_sibling[index] = first_child[parent];
-            first_child[parent] = index;
+    let volume = tree
+        .volumes
+        .iter()
+        .find(|volume| {
+            root.checked_sub(volume.first_node_index as usize)
+                .is_some_and(|offset| offset < volume.node_count as usize)
+        })
+        .ok_or("Target is outside MFT volume ranges")?;
+    let start = volume.first_node_index as usize;
+    let end = start
+        .checked_add(volume.node_count as usize)
+        .ok_or("MFT volume node range is invalid")?;
+    let nodes = tree
+        .nodes
+        .get(start..end)
+        .ok_or("MFT volume node range is invalid")?;
+    // Local u32 links match MFT indices. Insert in forward order so the LIFO
+    // traversal visits siblings in snapshot order without a per-directory buffer.
+    let mut first_child = vec![u32::MAX; nodes.len()];
+    let mut next_sibling = vec![u32::MAX; nodes.len()];
+    for (offset, node) in nodes.iter().enumerate() {
+        if let Some(parent) = node.parent_index.checked_sub(volume.first_node_index)
+            && let Some(head) = first_child.get_mut(parent as usize)
+        {
+            next_sibling[offset] = std::mem::replace(head, offset as u32);
         }
-    }
-    let mut volumes = vec![0u64; tree.nodes.len()];
-    for volume in &tree.volumes {
-        let start = volume.first_node_index as usize;
-        let end = start + volume.node_count as usize;
-        let range = volumes
-            .get_mut(start..end)
-            .ok_or("MFT volume node range is invalid")?;
-        range.fill(volume.volume_serial);
     }
     let mut entries = Vec::new();
     let mut sources = Vec::new();
@@ -106,7 +114,7 @@ fn collect(tree: &MftTree, target: &Path) -> Result<Subtree, String> {
     let mut pending = vec![(root, None)];
     while let Some((index, parent)) = pending.pop() {
         let node = &tree.nodes[index];
-        if !seen.insert(identity(volumes[index], node.file_ref_number)) {
+        if !seen.insert(identity(volume.volume_serial, node.file_ref_number)) {
             continue;
         }
         let position = entries.len();
@@ -118,23 +126,16 @@ fn collect(tree: &MftTree, target: &Path) -> Result<Subtree, String> {
             allocated_size: if is_directory { 0 } else { node.allocated_size },
             is_directory,
             file_ref_number: node.file_ref_number,
-            volume_serial: volumes[index],
+            volume_serial: volume.volume_serial,
         });
         sources.push(index);
         parents.push(parent);
         if is_directory && node.flags & REPARSE_POINT == 0 {
-            let mut children = Vec::new();
-            let mut child = first_child[index];
-            while child != usize::MAX {
-                children.push(child);
-                child = next_sibling[child];
+            let mut child = first_child[index - start];
+            while child != u32::MAX {
+                pending.push((start + child as usize, Some(position)));
+                child = next_sibling[child as usize];
             }
-            pending.extend(
-                children
-                    .into_iter()
-                    .rev()
-                    .map(|child| (child, Some(position))),
-            );
         }
     }
     for index in (1..entries.len()).rev() {
@@ -158,8 +159,13 @@ fn collect(tree: &MftTree, target: &Path) -> Result<Subtree, String> {
     })
 }
 
-fn sort_entries(entries: &mut Vec<DiskEntry>, limit: usize, allocated: bool) {
-    let order = |a: &DiskEntry, b: &DiskEntry| {
+fn sort_entries<T: std::borrow::Borrow<DiskEntry>>(
+    entries: &mut Vec<T>,
+    limit: usize,
+    allocated: bool,
+) {
+    let order = |a: &T, b: &T| {
+        let (a, b) = (a.borrow(), b.borrow());
         let a_size = if allocated {
             a.allocated_size
         } else {
@@ -229,7 +235,7 @@ pub fn analyze(
             stat.logical_size += entry.logical_size;
             stat.allocated_size += entry.allocated_size;
             if visible[position] {
-                top_files.push(entry.clone());
+                top_files.push(entry);
             }
         }
     }
@@ -314,7 +320,7 @@ pub fn analyze(
     Ok(DiskReport {
         target: root.path.clone(),
         treemap,
-        top_files,
+        top_files: top_files.into_iter().cloned().collect(),
         extensions,
         logical_size: root.logical_size,
         allocated_size: root.allocated_size,
@@ -562,6 +568,42 @@ mod tests {
         assert_eq!(filtered.logical_size, 300);
         assert_eq!(filtered.treemap.bytes, 8192);
         assert_eq!(filtered.top_files.len(), 1);
+    }
+
+    #[test]
+    fn second_volume_uses_local_links_and_stable_ranking() {
+        let mut tree = fixture();
+        let mut other = fixture();
+        other.strings[0] = b'D';
+        other.volumes[0].volume_serial = 10;
+        other.nodes[4].allocated_size = 4096;
+        tree.replace_volume(other).unwrap();
+        let mut config = DiskAnalyzerConfig {
+            show_free_space: false,
+            max_top_files: 1,
+            ..Default::default()
+        };
+        let root = Path::new(r"D:\");
+        let report = analyze(&tree, root, &config, "").unwrap();
+        assert_eq!(report.file_count, 2);
+        assert_eq!(report.top_files[0].path, r"D:\docs\one.txt");
+        assert_eq!(report.top_files[0].volume_serial, 10);
+        config.show_allocated_size = false;
+        assert_eq!(
+            analyze(&tree, root, &config, "").unwrap().top_files[0].name,
+            "video.mp4"
+        );
+        config.max_top_files = 100;
+        assert_eq!(
+            analyze(&tree, root, &config, "").unwrap().top_files.len(),
+            2
+        );
+        assert!(
+            analyze(&tree, root, &config, "*.none")
+                .unwrap()
+                .top_files
+                .is_empty()
+        );
     }
 
     #[test]

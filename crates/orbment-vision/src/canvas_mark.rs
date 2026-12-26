@@ -373,6 +373,8 @@ impl Mark {
 pub struct Scene {
     marks: Vec<Mark>,
     #[serde(skip)]
+    revision: u64,
+    #[serde(skip)]
     selected: Option<u64>,
     #[serde(skip)]
     undo: Vec<Vec<Mark>>,
@@ -383,6 +385,9 @@ pub struct Scene {
 }
 
 impl Scene {
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
     pub fn marks(&self) -> &[Mark] {
         &self.marks
     }
@@ -409,6 +414,8 @@ impl Scene {
             .map(|mark| mark.id)
     }
     fn checkpoint(&mut self) {
+        // A transaction suppresses undo checkpoints, but each drag step changes the preview.
+        self.revision = self.revision.wrapping_add(1);
         if self.transaction.is_some() {
             return;
         }
@@ -418,8 +425,7 @@ impl Scene {
         }
         self.redo.clear();
     }
-    pub fn add(&mut self, mut kind: MarkKind, style: MarkStyle) -> u64 {
-        self.checkpoint();
+    pub(crate) fn pending_mark(&self, mut kind: MarkKind, style: MarkStyle) -> Mark {
         let id = self.marks.iter().map(|mark| mark.id).max().unwrap_or(0) + 1;
         if let MarkKind::Watermark { text, .. } = &mut kind {
             *text = crate::save_template::expand_text(
@@ -427,7 +433,13 @@ impl Scene {
                 &crate::save_template::SaveTemplateContext::now("", id),
             );
         }
-        self.marks.push(Mark { id, kind, style });
+        Mark { id, kind, style }
+    }
+    pub fn add(&mut self, kind: MarkKind, style: MarkStyle) -> u64 {
+        let mark = self.pending_mark(kind, style);
+        let id = mark.id;
+        self.checkpoint();
+        self.marks.push(mark);
         self.selected = Some(id);
         id
     }
@@ -545,6 +557,7 @@ impl Scene {
     }
     pub fn cancel_edit(&mut self) {
         if let Some(before) = self.transaction.take() {
+            self.revision = self.revision.wrapping_add(1);
             self.marks = before;
         }
     }
@@ -564,6 +577,7 @@ impl Scene {
     pub fn undo(&mut self) -> bool {
         self.cancel_edit();
         if let Some(before) = self.undo.pop() {
+            self.revision = self.revision.wrapping_add(1);
             self.redo.push(std::mem::replace(&mut self.marks, before));
             self.selected = None;
             true
@@ -574,6 +588,7 @@ impl Scene {
     pub fn redo(&mut self) -> bool {
         self.cancel_edit();
         if let Some(after) = self.redo.pop() {
+            self.revision = self.revision.wrapping_add(1);
             self.undo.push(std::mem::replace(&mut self.marks, after));
             self.selected = None;
             true
@@ -666,23 +681,24 @@ impl Scene {
         image: &CapturedImage,
         editor: Option<&ArrowCommentEditor>,
     ) -> Result<CapturedImage> {
-        self.render_scene(image, editor, false)
+        self.render_scene(image, editor, None, None)
     }
     pub fn render_with_selection(
         &self,
         image: &CapturedImage,
         editor: Option<&ArrowCommentEditor>,
     ) -> Result<CapturedImage> {
-        self.render_scene(image, editor, true)
+        self.render_scene(image, editor, None, self.selected)
     }
-    fn render_scene(
+    pub(crate) fn render_scene(
         &self,
         image: &CapturedImage,
         editor: Option<&ArrowCommentEditor>,
-        show_selection: bool,
+        pending: Option<&Mark>,
+        selected: Option<u64>,
     ) -> Result<CapturedImage> {
         image.validate()?;
-        if self.marks.is_empty() && (!show_selection || self.selected.is_none()) {
+        if self.marks.is_empty() && pending.is_none() && selected.is_none() {
             return Ok(image.clone());
         }
         let mut rgba = image.pixels.clone();
@@ -698,9 +714,13 @@ impl Scene {
                 .context("Invalid scene dimensions")?,
         )
         .context("Cannot allocate scene")?;
-        let original = canvas.clone();
+        let marks = self.marks.iter().chain(pending);
+        let original = marks
+            .clone()
+            .any(|m| matches!(m.kind, MarkKind::Eraser { .. }))
+            .then(|| canvas.clone());
         let mut selection = None;
-        for mark in &self.marks {
+        for mark in marks {
             let preview = editor
                 .filter(|editor| editor.mark_id == mark.id)
                 .map(|editor| {
@@ -718,10 +738,10 @@ impl Scene {
                     }
                     mark
                 });
-            let mark = preview.as_ref().unwrap_or(mark);
-            draw_mark(&mut canvas, &original, mark)?;
-            if show_selection && self.selected == Some(mark.id) {
-                selection = Some(mark.clone());
+            let mark = preview.map_or(std::borrow::Cow::Borrowed(mark), std::borrow::Cow::Owned);
+            draw_mark(&mut canvas, original.as_ref(), &mark)?;
+            if selected == Some(mark.id) {
+                selection = Some(mark);
             }
         }
         if let Some(mark) = selection {
@@ -865,7 +885,7 @@ fn draw_selection(canvas: &mut Pixmap, mark: &Mark) {
     }
 }
 
-fn draw_mark(canvas: &mut Pixmap, original: &Pixmap, mark: &Mark) -> Result<()> {
+fn draw_mark(canvas: &mut Pixmap, original: Option<&Pixmap>, mark: &Mark) -> Result<()> {
     let style = &mark.style;
     let paint = color_paint(style.argb);
     let stroke = Stroke {
@@ -934,6 +954,7 @@ fn draw_mark(canvas: &mut Pixmap, original: &Pixmap, mark: &Mark) -> Result<()> 
                 color = (color & 0xffffff) | ((color >> 24).min(90) << 24);
             }
             if matches!(mark.kind, MarkKind::Eraser { .. }) {
+                let original = original.context("Missing eraser source image")?;
                 let mut mask = Pixmap::new(canvas.width(), canvas.height())
                     .context("Cannot allocate eraser mask")?;
                 draw_path(&mut mask, points, &color_paint(0xffffffff), &stroke);

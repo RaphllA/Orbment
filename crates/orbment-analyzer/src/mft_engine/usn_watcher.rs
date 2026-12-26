@@ -45,8 +45,7 @@ pub(super) fn query(file: &File) -> io::Result<Journal> {
     })
 }
 
-fn changes(file: &File, previous: Journal) -> io::Result<(Journal, HashSet<u64>)> {
-    let target = query(file)?;
+fn validate_cursor(previous: Journal, target: Journal) -> io::Result<()> {
     if target.id != previous.id
         || previous.next < target.first.max(target.lowest)
         || previous.next > target.next
@@ -55,9 +54,19 @@ fn changes(file: &File, previous: Journal) -> io::Result<(Journal, HashSet<u64>)
             "USN journal replaced, truncated, or cursor invalid; full rescan required",
         ));
     }
+    Ok(())
+}
+
+fn changes(file: &File, previous: Journal) -> io::Result<(Journal, HashSet<u64>)> {
+    let target = query(file)?;
+    validate_cursor(previous, target)?;
     let mut cursor = previous.next;
     let mut changed = HashSet::new();
-    let mut output = vec![0u8; 1024 * 1024];
+    let mut output = if cursor < target.next {
+        vec![0u8; 1024 * 1024]
+    } else {
+        Vec::new()
+    };
     while cursor < target.next {
         // V0: StartUsn, ReasonMask, ReturnOnlyOnClose, Timeout, BytesToWaitFor, JournalId.
         // BytesToWaitFor=0 and Timeout=0 keep the worker's poll nonblocking.
@@ -179,11 +188,17 @@ fn apply(
     Ok(())
 }
 
+pub(super) enum Update {
+    Unchanged,
+    Cursor(i64),
+    Replace(ScanResult),
+}
+
 pub(super) fn refresh(
     volume: &VolumeInfo,
     tree: &MftTree,
     previous: MftVolume,
-) -> Result<Option<ScanResult>, String> {
+) -> Result<Update, String> {
     let mut raw = RawVolume::open(volume).map_err(|error| format!("Open USN volume: {error}"))?;
     let start = Journal {
         id: previous.usn_journal_id,
@@ -199,20 +214,23 @@ pub(super) fn refresh(
                 "{}: USN cursor invalid; volume rescanned ({error})",
                 volume.root.display()
             ));
-            return Ok(Some(scan));
+            return Ok(Update::Replace(scan));
         }
     };
     if changed.is_empty()
-        && cursor.next == previous.last_usn
         && previous.drive_letter == volume.drive_letter
         && tree.path(previous.first_node_index as usize) == volume.root
     {
-        return Ok(None);
+        return Ok(if cursor.next == previous.last_usn {
+            Update::Unchanged
+        } else {
+            Update::Cursor(cursor.next)
+        });
     }
     let mut entries = tree_entries(tree, previous)?;
     apply(&mut entries, changed, |number| raw.read_entry(number))?;
     let replacement = build_tree(volume, entries, Some(cursor), previous.flags)?;
-    Ok(Some(ScanResult {
+    Ok(Update::Replace(ScanResult {
         tree: replacement,
         warnings: Vec::new(),
     }))
@@ -334,6 +352,59 @@ mod tests {
             volume.root.join("created-during-scan").join("child")
         );
         assert_eq!(tree.nodes[0].logical_size, 8);
+    }
+
+    #[test]
+    fn cursor_rejects_replaced_or_truncated_journals_even_without_new_records() {
+        let old = Journal {
+            id: 1,
+            first: 1,
+            lowest: 1,
+            next: 10,
+        };
+        assert!(validate_cursor(old, old).is_ok());
+        for target in [
+            Journal { id: 2, ..old },
+            Journal {
+                first: 11,
+                next: 12,
+                ..old
+            },
+            Journal {
+                lowest: 11,
+                next: 12,
+                ..old
+            },
+            Journal { next: 9, ..old },
+        ] {
+            assert!(validate_cursor(old, target).is_err());
+        }
+    }
+
+    #[test]
+    fn record_reuse_discards_every_alias_of_the_old_sequence() {
+        let root = entry(5, 5, "", DIRECTORY, 1);
+        let mut entries = vec![
+            root.clone(),
+            entry(9, 5, "old", HARD_LINK, 2),
+            entry(9, 5, "alias", HARD_LINK, 2),
+        ];
+        let mut new = entry(9, 5, "new", 0, 3);
+        new.frn = (2 << 48) | 9;
+        apply(&mut entries, HashSet::from([9]), |number| {
+            Ok(vec![if number == 5 {
+                root.clone()
+            } else {
+                new.clone()
+            }])
+        })
+        .unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(
+            entries
+                .iter()
+                .any(|row| row.frn == new.frn && row.name == "new")
+        );
     }
 
     #[test]

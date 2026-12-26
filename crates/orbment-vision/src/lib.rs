@@ -21,7 +21,8 @@ use capture_overlay::{
 use desktop_toolbar::{DesktopToolbar, ToolbarAction};
 use orbment_core::{config::VisionConfig, ocr::OcrResult};
 use orbment_ui::D2dContext;
-use pin_window::{PinEvent, PinInfo, PinManager};
+pub use pin_window::PinInfo;
+use pin_window::{PinEvent, PinManager};
 use std::{
     path::{Path, PathBuf},
     rc::Rc,
@@ -102,6 +103,13 @@ impl VisionService {
     }
     pub fn capture(&self, rect: Rect) -> Result<CapturedImage> {
         capture_overlay::capture_rect(rect)
+    }
+    pub fn begin_longshot_selection(&mut self) -> Result<()> {
+        self.begin_capture()?;
+        if let Some(capture) = &mut self.capture {
+            capture.select_for_longshot();
+        }
+        Ok(())
     }
     pub fn begin_capture(&mut self) -> Result<()> {
         ensure!(self.capture.is_none(), "Capture selection is already open");
@@ -185,9 +193,17 @@ impl VisionService {
         self.capture.is_some() || self.preview.is_some()
     }
     pub fn image_ui_visible(&self) -> bool {
-        self.has_active_capture()
-            || self.has_recording_hud()
-            || self.pins.list().iter().any(|pin| pin.visible)
+        self.has_active_capture() || self.has_recording_hud() || self.pins.any_visible(true)
+    }
+    pub fn has_hidden_pins(&self) -> bool {
+        self.pins.any_visible(false)
+    }
+    pub fn hidden_pins(&self) -> Vec<PinInfo> {
+        self.pins
+            .list()
+            .into_iter()
+            .filter(|pin| !pin.visible)
+            .collect()
     }
     pub fn gesture_preview(&mut self, rect: Option<Rect>) -> Result<()> {
         let Some(rect) = rect else {
@@ -233,6 +249,9 @@ impl VisionService {
     pub fn list_pins(&self) -> Vec<PinInfo> {
         self.pins.list()
     }
+    pub fn pin_history_revision(&self) -> u64 {
+        self.pins.history_revision()
+    }
     pub fn pin_history(&self) -> Result<Vec<PinHistoryEntry>> {
         self.pins.history()
     }
@@ -265,6 +284,26 @@ impl VisionService {
     }
     pub fn show_pins(&mut self, group: Option<&str>, visible: bool) -> Result<()> {
         self.pins.show_group(group, visible)
+    }
+    pub fn set_pin_visible(&mut self, id: &str, visible: bool) -> Result<()> {
+        self.pins.set_visible(id, visible)
+    }
+    pub fn show_hidden_pins(&mut self) -> Result<usize> {
+        let ids: Vec<String> = self.hidden_pins().into_iter().map(|pin| pin.id).collect();
+        let mut restored = 0;
+        let mut first_error = None;
+        for id in ids {
+            match self.pins.set_visible(&id, true) {
+                Ok(()) => restored += 1,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        Ok(restored)
     }
     pub fn set_pin_controls(
         &mut self,
@@ -405,7 +444,7 @@ impl VisionService {
                     Ok(())
                 }
                 ToolbarAction::TogglePins => {
-                    let visible = !self.pins.list().iter().any(|pin| pin.visible);
+                    let visible = !self.pins.any_visible(true);
                     self.pins.show_group(None, visible)
                 }
             };

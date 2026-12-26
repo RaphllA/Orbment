@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, TransactionBehavior};
 use std::path::Path;
 
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 pub const FILE_NAME: &str = "orbment.db";
 
 pub fn open(data_dir: &Path) -> Result<Connection> {
@@ -45,6 +45,13 @@ pub fn initialize(connection: &mut Connection) -> Result<()> {
         transaction
             .execute_batch(SCHEMA_V1)
             .with_context(|| tr("db.migration_failed"))?;
+    }
+    if version < 2 {
+        transaction
+            .execute_batch(SCHEMA_V2)
+            .with_context(|| tr("db.migration_failed"))?;
+    }
+    if version < SCHEMA_VERSION {
         transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     transaction
@@ -179,6 +186,16 @@ CREATE TABLE IF NOT EXISTS file_run_history (
 );
 "#;
 
+const SCHEMA_V2: &str = r#"
+CREATE TABLE IF NOT EXISTS clipboard_favorite_groups (
+    item_seq INTEGER NOT NULL REFERENCES clipboard_items(seq) ON DELETE CASCADE,
+    group_id TEXT NOT NULL REFERENCES clipboard_groups(id) ON DELETE CASCADE,
+    PRIMARY KEY (item_seq, group_id)
+);
+CREATE INDEX IF NOT EXISTS idx_clipboard_favorite_groups_group
+    ON clipboard_favorite_groups(group_id, item_seq);
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,7 +258,9 @@ mod tests {
             )?;
             let reader = open(&directory)?;
             let count: i64 =
-                reader.query_row("SELECT count(*) FROM file_run_history", [], |row| row.get(0))?;
+                reader.query_row("SELECT count(*) FROM file_run_history", [], |row| {
+                    row.get(0)
+                })?;
             assert_eq!(count, 0);
             Ok(())
         })();
@@ -269,6 +288,131 @@ mod tests {
         assert_eq!(version, SCHEMA_VERSION);
         connection.pragma_update(None, "user_version", SCHEMA_VERSION + 1)?;
         assert!(initialize(&mut connection).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn v1_to_v2_migration_preserves_history_and_adds_favorite_groups() -> Result<()> {
+        let mut connection = Connection::open_in_memory()?;
+        connection.execute_batch("PRAGMA foreign_keys = ON;")?;
+        connection.execute_batch(SCHEMA_V1)?;
+        connection.pragma_update(None, "user_version", 1u32)?;
+        connection.execute_batch(
+            "INSERT INTO clipboard_groups VALUES
+                ('g1', 'Work', '', 0, 1, 'now', 'now'),
+                ('g2', 'Pinned', '', 0, 2, 'now', 'now');
+             INSERT INTO clipboard_items(seq,id,kind,group_id,content,content_hash,search_text,is_favorite,created_at,updated_at)
+             VALUES
+                (10,'fav-grouped','text','g1','alpha','h1','alpha',1,'now','now'),
+                (11,'plain-grouped','text','g1','beta','h2','beta',0,'now','now'),
+                (12,'fav-only','text',NULL,'gamma','h3','gamma',1,'now','now');",
+        )?;
+
+        initialize(&mut connection)?;
+        let version: u32 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        assert_eq!(version, SCHEMA_VERSION);
+
+        let table_exists: i64 = connection.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='clipboard_favorite_groups'",
+            [],
+            |row| row.get(0),
+        )?;
+        let index_exists: i64 = connection.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='idx_clipboard_favorite_groups_group'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(table_exists, 1);
+        assert_eq!(index_exists, 1);
+
+        let preserved: (Option<String>, bool, String) = connection.query_row(
+            "SELECT group_id, is_favorite, content FROM clipboard_items WHERE seq=10",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        assert_eq!(preserved, (Some("g1".into()), true, "alpha".into()));
+        let plain: (Option<String>, bool) = connection.query_row(
+            "SELECT group_id, is_favorite FROM clipboard_items WHERE seq=11",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(plain, (Some("g1".into()), false));
+        assert_eq!(matches(&connection, "alpha")?, 1);
+
+        connection.execute(
+            "INSERT INTO clipboard_favorite_groups(item_seq, group_id) VALUES (10, 'g2')",
+            [],
+        )?;
+        assert!(
+            connection
+                .execute(
+                    "INSERT INTO clipboard_favorite_groups(item_seq, group_id) VALUES (999, 'g2')",
+                    [],
+                )
+                .is_err()
+        );
+        assert!(
+            connection
+                .execute(
+                    "INSERT INTO clipboard_favorite_groups(item_seq, group_id) VALUES (10, 'missing')",
+                    [],
+                )
+                .is_err()
+        );
+
+        connection.execute("DELETE FROM clipboard_groups WHERE id='g2'", [])?;
+        let remaining_links: i64 = connection.query_row(
+            "SELECT count(*) FROM clipboard_favorite_groups WHERE item_seq=10",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(remaining_links, 0);
+        let still_fav: bool = connection.query_row(
+            "SELECT is_favorite FROM clipboard_items WHERE seq=10",
+            [],
+            |row| row.get(0),
+        )?;
+        assert!(still_fav);
+
+        connection.execute(
+            "INSERT INTO clipboard_favorite_groups(item_seq, group_id) VALUES (10, 'g1')",
+            [],
+        )?;
+        connection.execute("DELETE FROM clipboard_items WHERE seq=10", [])?;
+        let after_item_delete: i64 = connection.query_row(
+            "SELECT count(*) FROM clipboard_favorite_groups WHERE item_seq=10",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(after_item_delete, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn empty_and_repeated_migration_is_reentrant() -> Result<()> {
+        let mut connection = Connection::open_in_memory()?;
+        initialize(&mut connection)?;
+        let version: u32 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        assert_eq!(version, SCHEMA_VERSION);
+        connection.execute_batch(
+            "INSERT INTO clipboard_groups VALUES ('g1', 'Work', '', 0, 0, 'now', 'now');
+             INSERT INTO clipboard_items(seq,id,kind,content,content_hash,search_text,is_favorite,created_at,updated_at)
+             VALUES (1,'item-1','text','hello','h1','hello',1,'now','now');
+             INSERT INTO clipboard_favorite_groups(item_seq, group_id) VALUES (1, 'g1');",
+        )?;
+
+        initialize(&mut connection)?;
+        connection.pragma_update(None, "user_version", 1u32)?;
+        initialize(&mut connection)?;
+
+        let version: u32 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        assert_eq!(version, SCHEMA_VERSION);
+        let links: i64 = connection.query_row(
+            "SELECT count(*) FROM clipboard_favorite_groups WHERE item_seq=1 AND group_id='g1'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(links, 1);
         Ok(())
     }
 }

@@ -329,12 +329,8 @@ fn message_bubble(ui: &mut egui::Ui, message: &ChatLine) {
     let user = matches!(message.role, ChatRole::User);
     let max_text = width * if user { 0.72 } else { 0.86 } - 28.0;
     let font = egui::FontId::proportional(14.0);
-    let text_width = ui
-        .fonts(|fonts| fonts.layout(message.text.clone(), font, theme::TEXT, max_text))
-        .size()
-        .x
-        .ceil()
-        + 1.0;
+    let galley = ui.fonts(|fonts| fonts.layout(message.text.clone(), font, theme::TEXT, max_text));
+    let text_width = galley.size().x.ceil() + 1.0;
     let side = if user {
         egui::Align::Max
     } else {
@@ -368,15 +364,7 @@ fn message_bubble(ui: &mut egui::Ui, message: &ChatLine) {
                 ui.set_max_width(text_width);
                 ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                     ui.set_width(text_width);
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(&message.text)
-                                .size(14.0)
-                                .color(theme::TEXT),
-                        )
-                        .wrap()
-                        .selectable(true),
-                    );
+                    ui.add(egui::Label::new(galley).selectable(true));
                 });
             });
     });

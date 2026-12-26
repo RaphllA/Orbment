@@ -278,7 +278,7 @@ struct WgcCapture {
     filled: usize,
     size: [u32; 2],
     hdr: bool,
-    last_frame: Option<(i64, CapturedImage)>,
+    last_frame: Option<(i64, Arc<CapturedImage>)>,
 }
 impl WgcCapture {
     fn new(hwnd: Option<isize>, monitor: &Monitor, include_cursor: bool) -> Result<Self> {
@@ -315,6 +315,10 @@ impl WgcCapture {
                 interop.CreateForMonitor(HMONITOR(monitor.handle as *mut _))?
             };
             let size = item.Size()?;
+            ensure!(
+                size.Width > 0 && size.Height > 0,
+                "Capture source minimized or closed"
+            );
             let format = if monitor.hdr {
                 DirectXPixelFormat::R16G16B16A16Float
             } else {
@@ -368,14 +372,14 @@ impl WgcCapture {
             Ok((!raw.is_null()).then(|| Direct3D11CaptureFrame::from_raw(raw)))
         }
     }
-    fn next_fresh(&mut self) -> Result<(i64, CapturedImage)> {
+    fn next_fresh(&mut self) -> Result<(i64, Arc<CapturedImage>)> {
         let restart = self.started;
         if restart {
             self.session.Close()?;
             self.started = false;
         }
         while self.arrived.try_recv().is_ok() {}
-        drain_then_capture(
+        let frame = drain_then_capture(
             self,
             |capture| capture.try_frame(),
             |frame| frame.Close().map_err(Into::into),
@@ -393,7 +397,9 @@ impl WgcCapture {
                 capture.start()
             },
             |capture| capture.next(Duration::from_secs(3)),
-        )
+        );
+        self.last_frame = None;
+        frame
     }
     fn start(&mut self) -> Result<()> {
         if !self.started {
@@ -402,7 +408,7 @@ impl WgcCapture {
         }
         Ok(())
     }
-    fn next(&mut self, timeout: Duration) -> Result<(i64, CapturedImage)> {
+    fn next(&mut self, timeout: Duration) -> Result<(i64, Arc<CapturedImage>)> {
         self.start()?;
         let deadline = Instant::now() + timeout;
         let frame = loop {
@@ -421,7 +427,8 @@ impl WgcCapture {
                     {
                         self.last_frame = Some(self.read_staging(latest, self.size)?);
                     }
-                    return Ok(self.last_frame.as_ref().unwrap().clone());
+                    let (captured_at, image) = self.last_frame.as_ref().unwrap();
+                    return Ok((*captured_at, Arc::clone(image)));
                 }
                 Err(error) => return Err(error).context("WGC frame deadline elapsed"),
             }
@@ -463,10 +470,10 @@ impl WgcCapture {
             self.filled = (self.filled + 1).min(3);
             // After warm-up read the oldest completed slot while the GPU fills the current one.
             let read_slot = (slot + 4 - self.filled) % 3;
-            if let Some(previous) = &self.last_frame
-                && self.timestamps[read_slot] <= previous.0
+            if let Some((prev_ts, prev_image)) = &self.last_frame
+                && self.timestamps[read_slot] <= *prev_ts
             {
-                return Ok(previous.clone());
+                return Ok((*prev_ts, Arc::clone(prev_image)));
             }
             self.read_staging(read_slot, [size.Width as u32, size.Height as u32])
         })();
@@ -484,12 +491,16 @@ impl WgcCapture {
             self.staging = [None, None, None];
             self.filled = 0;
         }
-        if let Ok(image) = &result {
-            self.last_frame = Some(image.clone());
+        if let Ok((captured_at, image)) = &result {
+            self.last_frame = Some((*captured_at, Arc::clone(image)));
         }
         result
     }
-    fn read_staging(&self, slot: usize, content_size: [u32; 2]) -> Result<(i64, CapturedImage)> {
+    fn read_staging(
+        &self,
+        slot: usize,
+        content_size: [u32; 2],
+    ) -> Result<(i64, Arc<CapturedImage>)> {
         unsafe {
             let target = self.staging[slot]
                 .as_ref()
@@ -498,7 +509,15 @@ impl WgcCapture {
             target.GetDesc(&mut desc);
             let width = desc.Width.min(content_size[0]);
             let height = desc.Height.min(content_size[1]);
-            let mut pixels = vec![0u8; width as usize * height as usize * 4];
+            ensure!(
+                width > 0 && height > 0,
+                "Invalid capture staging dimensions"
+            );
+            let byte_len = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|v| v.checked_mul(4))
+                .context("Capture staging buffer size overflow")?;
+            let mut pixels = vec![0u8; byte_len];
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             map_staging_read(|flags| {
                 self.context
@@ -534,11 +553,11 @@ impl WgcCapture {
             self.context.Unmap(target, 0);
             Ok((
                 self.timestamps[slot],
-                CapturedImage {
+                Arc::new(CapturedImage {
                     width,
                     height,
                     pixels,
-                },
+                }),
             ))
         }
     }
@@ -731,14 +750,15 @@ struct CapturePipeline {
 }
 impl CapturePipeline {
     fn new(source: CaptureSource, include_cursor: bool) -> Result<Self> {
+        if let CaptureSource::Desktop(rect) = &source {
+            rect.validate()?;
+        }
         let all = monitors()?;
         let selected = match &source {
-            CaptureSource::Desktop(rect) => {
-                rect.validate()?;
-                all.into_iter()
-                    .filter(|m| m.bounds.intersection(*rect).is_some())
-                    .collect::<Vec<_>>()
-            }
+            CaptureSource::Desktop(rect) => all
+                .into_iter()
+                .filter(|m| m.bounds.intersection(*rect).is_some())
+                .collect::<Vec<_>>(),
             CaptureSource::Window { hwnd, .. } => {
                 let monitor =
                     unsafe { MonitorFromWindow(HWND(*hwnd as *mut _), MONITOR_DEFAULTTONEAREST) };
@@ -777,25 +797,22 @@ impl CapturePipeline {
         self.next_frame(false)
     }
     fn next_frame(&mut self, fresh: bool) -> Result<(i64, CapturedImage)> {
-        let bounds = match self.source {
-            CaptureSource::Desktop(rect) => rect,
+        let (bounds, is_window) = match self.source {
+            CaptureSource::Desktop(rect) => (rect, false),
             CaptureSource::Window { hwnd, .. } => {
                 let mut r = RECT::default();
                 unsafe {
                     GetWindowRect(HWND(hwnd as *mut _), &mut r)?;
                 }
-                rectangle(r)
+                (rectangle(r).validate()?, true)
             }
         };
-        bounds.validate()?;
-        let mut output = CapturedImage {
-            width: bounds.width as u32,
-            height: bounds.height as u32,
-            pixels: vec![0; bounds.width as usize * bounds.height as usize * 4],
-        };
+        let target_width = bounds.width as u32;
+        let target_height = bounds.height as u32;
+        let single_entry = self.entries.len() == 1;
+        let mut output: Option<CapturedImage> = None;
         let mut timestamp = 0;
         for (monitor, capture) in &mut self.entries {
-            let is_window = matches!(self.source, CaptureSource::Window { .. });
             let source_bounds = if is_window { bounds } else { monitor.bounds };
             let (captured_at, frame) = if let Some(wgc) = capture {
                 let frame = if fresh {
@@ -813,51 +830,106 @@ impl CapturePipeline {
                     Err(e) => {
                         tracing::debug!(error=%e,"WGC readback failed; using BitBlt");
                         *capture = None;
-                        bitblt_timed(source_bounds)?
+                        let (captured_at, image) = bitblt_timed(source_bounds)?;
+                        (captured_at, Arc::new(image))
                     }
                 }
             } else {
-                bitblt_timed(source_bounds)?
+                let (captured_at, image) = bitblt_timed(source_bounds)?;
+                (captured_at, Arc::new(image))
             };
             // A composed desktop frame is dated by its newest contributing monitor.
             timestamp = timestamp.max(captured_at);
             if is_window {
                 let image = match self.source {
                     CaptureSource::Window { roi: Some(roi), .. } => frame.crop(roi)?,
-                    _ => frame,
+                    _ => Arc::unwrap_or_clone(frame),
                 };
                 return Ok((captured_at, image));
             }
+            if single_entry
+                && source_bounds == bounds
+                && frame.width == target_width
+                && frame.height == target_height
+            {
+                return Ok((captured_at, Arc::unwrap_or_clone(frame)));
+            }
             if let Some(region) = source_bounds.intersection(bounds) {
+                let output = output.get_or_insert_with(|| CapturedImage {
+                    width: target_width,
+                    height: target_height,
+                    pixels: vec![0; target_width as usize * target_height as usize * 4],
+                });
                 let x = (region.x - source_bounds.x) as usize;
                 let y = (region.y - source_bounds.y) as usize;
+                let dst_x = (region.x - bounds.x) as usize;
+                let dst_y = (region.y - bounds.y) as usize;
+                let count = region.width as usize * 4;
                 for row in 0..region.height as usize {
                     let src = ((y + row) * frame.width as usize + x) * 4;
-                    let dst = (((region.y - bounds.y) as usize + row) * output.width as usize
-                        + (region.x - bounds.x) as usize)
-                        * 4;
-                    let count = region.width as usize * 4;
-                    if src + count <= frame.pixels.len() {
+                    let dst = ((dst_y + row) * output.width as usize + dst_x) * 4;
+                    if src + count <= frame.pixels.len() && dst + count <= output.pixels.len() {
                         output.pixels[dst..dst + count]
                             .copy_from_slice(&frame.pixels[src..src + count]);
                     }
                 }
             }
         }
+        let output = output.unwrap_or_else(|| CapturedImage {
+            width: target_width,
+            height: target_height,
+            pixels: vec![0; target_width as usize * target_height as usize * 4],
+        });
         Ok((timestamp, output))
     }
 }
 
 pub fn capture_rect(rect: Rect) -> Result<CapturedImage> {
-    rect.validate()?;
-    thread::Builder::new()
-        .name("orbment-capture".into())
-        .spawn(move || {
-            let _apartment = Apartment::new()?;
-            CapturePipeline::new(CaptureSource::Desktop(rect), false)?.next()
-        })?
-        .join()
-        .map_err(|_| anyhow!("Capture worker panicked"))?
+    capture_source(CaptureSource::Desktop(rect))
+}
+
+struct RecorderWake {
+    thread: thread::Thread,
+    paused: Arc<AtomicBool>,
+}
+
+pub(crate) struct StreamPublisher {
+    frame: Arc<Mutex<Option<(i64, CapturedImage)>>>,
+    changed: Arc<AtomicBool>,
+    error: Arc<Mutex<Option<String>>>,
+    wake: Arc<Mutex<Option<isize>>>,
+    recorder_wake: Option<RecorderWake>,
+}
+impl StreamPublisher {
+    pub(crate) fn publish_frame(&self, image: (i64, CapturedImage)) {
+        *self.frame.lock().unwrap() = Some(image);
+        self.changed.store(true, Ordering::Release);
+        if let Some(recorder) = &self.recorder_wake
+            && !recorder.paused.load(Ordering::Acquire)
+        {
+            recorder.thread.unpark();
+        }
+        self.post_window_wake();
+    }
+    pub(crate) fn publish_error(&self, message: String) {
+        *self.error.lock().unwrap() = Some(message);
+        if let Some(recorder) = &self.recorder_wake {
+            recorder.thread.unpark();
+        }
+        self.post_window_wake();
+    }
+    fn post_window_wake(&self) {
+        if let Some(hwnd) = *self.wake.lock().unwrap() {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd as *mut _)),
+                    FRAME_MESSAGE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
 }
 
 /// The worker owns its capture device. Only CPU bytes cross to the UI device.
@@ -881,6 +953,31 @@ impl CaptureStream {
         fps: u32,
         include_cursor: bool,
     ) -> Result<Self> {
+        Self::start_inner(source, fps, include_cursor, None)
+    }
+    pub(crate) fn start_for_recorder(
+        source: CaptureSource,
+        fps: u32,
+        include_cursor: bool,
+        wake_thread: thread::Thread,
+        paused: Arc<AtomicBool>,
+    ) -> Result<Self> {
+        Self::start_inner(
+            source,
+            fps,
+            include_cursor,
+            Some(RecorderWake {
+                thread: wake_thread,
+                paused,
+            }),
+        )
+    }
+    fn start_inner(
+        source: CaptureSource,
+        fps: u32,
+        include_cursor: bool,
+        recorder_wake: Option<RecorderWake>,
+    ) -> Result<Self> {
         ensure!(
             (1..=240).contains(&fps),
             "Capture frame rate must be 1–240 FPS"
@@ -891,13 +988,14 @@ impl CaptureStream {
         let stop = Arc::new(AtomicBool::new(false));
         let error = Arc::new(Mutex::new(None));
         let wake = Arc::new(Mutex::new(None));
-        let (f, c, s, e, w) = (
-            frame.clone(),
-            changed.clone(),
-            stop.clone(),
-            error.clone(),
-            wake.clone(),
-        );
+        let stop_flag = stop.clone();
+        let publisher = StreamPublisher {
+            frame: frame.clone(),
+            changed: changed.clone(),
+            error: error.clone(),
+            wake: wake.clone(),
+            recorder_wake,
+        };
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
             .name("orbment-window-capture".into())
@@ -917,36 +1015,13 @@ impl CaptureStream {
                         return;
                     }
                 };
-                while !s.load(Ordering::Acquire) {
+                while !stop_flag.load(Ordering::Acquire) {
                     let start = Instant::now();
                     match pipeline.next_timed() {
-                        Ok(image) => {
-                            *f.lock().unwrap() = Some(image);
-                            c.store(true, Ordering::Release);
-                        }
+                        Ok(image) => publisher.publish_frame(image),
                         Err(err) => {
-                            *e.lock().unwrap() = Some(err.to_string());
-                            if let Some(hwnd) = *w.lock().unwrap() {
-                                unsafe {
-                                    let _ = PostMessageW(
-                                        Some(HWND(hwnd as *mut _)),
-                                        FRAME_MESSAGE,
-                                        WPARAM(0),
-                                        LPARAM(0),
-                                    );
-                                }
-                            }
+                            publisher.publish_error(err.to_string());
                             break;
-                        }
-                    }
-                    if let Some(hwnd) = *w.lock().unwrap() {
-                        unsafe {
-                            let _ = PostMessageW(
-                                Some(HWND(hwnd as *mut _)),
-                                FRAME_MESSAGE,
-                                WPARAM(0),
-                                LPARAM(0),
-                            );
                         }
                     }
                     if let Some(delay) = interval.checked_sub(start.elapsed()) {
@@ -966,6 +1041,36 @@ impl CaptureStream {
             error,
             wake,
         })
+    }
+    #[cfg(test)]
+    pub(crate) fn synthetic_for_recorder(
+        wake_thread: thread::Thread,
+        paused: Arc<AtomicBool>,
+    ) -> (Self, StreamPublisher) {
+        let frame = Arc::new(Mutex::new(None));
+        let changed = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let error = Arc::new(Mutex::new(None));
+        let wake = Arc::new(Mutex::new(None));
+        let publisher = StreamPublisher {
+            frame: frame.clone(),
+            changed: changed.clone(),
+            error: error.clone(),
+            wake: wake.clone(),
+            recorder_wake: Some(RecorderWake {
+                thread: wake_thread,
+                paused,
+            }),
+        };
+        let stream = Self {
+            frame,
+            changed,
+            stop,
+            worker: None,
+            error,
+            wake,
+        };
+        (stream, publisher)
     }
     pub fn latest(&self) -> Option<CapturedImage> {
         self.latest_timed().map(|(_, image)| image)
@@ -1726,6 +1831,7 @@ impl ToolbarIcon {
         }
     }
 }
+#[cfg(test)]
 const CAPTURE_TOOLS: [ToolbarIcon; 17] = [
     ToolbarIcon::Rectangle,
     ToolbarIcon::Circle,
@@ -1745,6 +1851,368 @@ const CAPTURE_TOOLS: [ToolbarIcon; 17] = [
     ToolbarIcon::Cancel,
     ToolbarIcon::Copy,
 ];
+const CAPTURE_PANEL_BG: u32 = 0xfffdfcf9;
+const CAPTURE_SIDEBAR_BG: u32 = 0xfff5f3ec;
+const CAPTURE_MID_BG: u32 = 0xffeeebe2;
+const CAPTURE_PRESSED_BG: u32 = 0xffe3e4dd;
+const CAPTURE_TEXT_PRIMARY: u32 = 0xff1d2421;
+const CAPTURE_TEXT_SECONDARY: u32 = 0xff64706b;
+const CAPTURE_ACCENT: u32 = 0xff186a5b;
+const CAPTURE_ACCENT_HOVER: u32 = 0xff14594c;
+const CAPTURE_ACCENT_PRESSED: u32 = 0xff0f473d;
+const CAPTURE_SELECTED_BG: u32 = 0xffe6ede6;
+const CAPTURE_SELECTED_HOVER: u32 = 0xffdbe7dd;
+const CAPTURE_SELECTED_PRESSED: u32 = 0xffcfe0d2;
+const CAPTURE_BORDER: u32 = 0xffe3e4dd;
+const CAPTURE_SWATCH_BORDER: u32 = 0xffcbd0c8;
+const CAPTURE_DANGER: u32 = 0xffc63d38;
+const CAPTURE_DANGER_HOVER: u32 = 0xfff9e8e7;
+const CAPTURE_DANGER_PRESSED: u32 = 0xfff2d5d3;
+const CAPTURE_SHADOW_RGB: u32 = 0x001d2421;
+const CAPTURE_CONTROL_RADIUS: f64 = 8.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptureBarItem {
+    Tool(ToolbarIcon),
+    More,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CaptureDivider {
+    x: f64,
+    y0: f64,
+    y1: f64,
+}
+
+#[derive(Clone, Debug)]
+struct CaptureToolbarLayout {
+    scale: f64,
+    bar: Rect,
+    bar_items: Vec<(CaptureBarItem, Rect)>,
+    bar_dividers: Vec<CaptureDivider>,
+    more: Option<Rect>,
+    more_items: Vec<(ToolbarIcon, Rect)>,
+    more_dividers: Vec<CaptureDivider>,
+    properties: Rect,
+    style_items: Vec<(usize, Rect)>,
+    style_dividers: Vec<CaptureDivider>,
+}
+
+impl CaptureToolbarLayout {
+    fn more_toggle_rect(&self) -> Option<Rect> {
+        self.bar_items
+            .iter()
+            .find_map(|&(item, rect)| (item == CaptureBarItem::More).then_some(rect))
+    }
+    #[cfg(test)]
+    fn tool_rect(&self, tool: ToolbarIcon) -> Option<Rect> {
+        self.more_items
+            .iter()
+            .find_map(|&(item, rect)| (item == tool).then_some(rect))
+            .or_else(|| {
+                self.bar_items
+                    .iter()
+                    .find_map(|&(item, rect)| (item == CaptureBarItem::Tool(tool)).then_some(rect))
+            })
+    }
+    fn tool_at(&self, point: Point) -> Option<ToolbarIcon> {
+        self.more_items
+            .iter()
+            .find_map(|&(tool, rect)| rect.contains(point).then_some(tool))
+            .or_else(|| {
+                self.bar_items.iter().find_map(|&(item, rect)| match item {
+                    CaptureBarItem::Tool(tool) if rect.contains(point) => Some(tool),
+                    _ => None,
+                })
+            })
+    }
+    fn style_at(&self, point: Point) -> Option<usize> {
+        self.style_items
+            .iter()
+            .find_map(|&(index, rect)| rect.contains(point).then_some(index))
+    }
+    fn hovered_item(&self, point: Point) -> Option<(CaptureBarItem, Rect)> {
+        self.more_items
+            .iter()
+            .find_map(|&(tool, rect)| {
+                rect.contains(point)
+                    .then_some((CaptureBarItem::Tool(tool), rect))
+            })
+            .or_else(|| {
+                self.bar_items
+                    .iter()
+                    .copied()
+                    .find(|&(_, rect)| rect.contains(point))
+            })
+    }
+}
+
+const CAPTURE_GROUP_DRAW: [CaptureBarItem; 6] = [
+    CaptureBarItem::Tool(ToolbarIcon::Rectangle),
+    CaptureBarItem::Tool(ToolbarIcon::Pen),
+    CaptureBarItem::Tool(ToolbarIcon::Arrow),
+    CaptureBarItem::Tool(ToolbarIcon::Text),
+    CaptureBarItem::Tool(ToolbarIcon::Mosaic),
+    CaptureBarItem::More,
+];
+const CAPTURE_GROUP_UNDO: [CaptureBarItem; 1] = [CaptureBarItem::Tool(ToolbarIcon::Undo)];
+const CAPTURE_GROUP_SMART: [CaptureBarItem; 3] = [
+    CaptureBarItem::Tool(ToolbarIcon::Longshot),
+    CaptureBarItem::Tool(ToolbarIcon::Ocr),
+    CaptureBarItem::Tool(ToolbarIcon::QuickAsk),
+];
+const CAPTURE_GROUP_FINISH: [CaptureBarItem; 4] = [
+    CaptureBarItem::Tool(ToolbarIcon::Pin),
+    CaptureBarItem::Tool(ToolbarIcon::Save),
+    CaptureBarItem::Tool(ToolbarIcon::Copy),
+    CaptureBarItem::Tool(ToolbarIcon::Cancel),
+];
+const CAPTURE_MORE_DRAW: [ToolbarIcon; 3] = [
+    ToolbarIcon::Circle,
+    ToolbarIcon::Serial,
+    ToolbarIcon::Eraser,
+];
+const CAPTURE_MORE_EXTRA: [ToolbarIcon; 1] = [ToolbarIcon::Record];
+
+fn is_more_annotation(tool: ToolbarIcon) -> bool {
+    CAPTURE_MORE_DRAW.contains(&tool)
+}
+
+fn more_tool_label(tool: ToolbarIcon) -> &'static str {
+    match tool {
+        ToolbarIcon::Circle => "椭圆",
+        ToolbarIcon::Serial => "序号",
+        ToolbarIcon::Eraser => "橡皮擦",
+        ToolbarIcon::Record => "录屏",
+        _ => tool.title(),
+    }
+}
+
+fn capture_bar_item_width(item: CaptureBarItem, scale: f64) -> f64 {
+    match item {
+        CaptureBarItem::Tool(ToolbarIcon::Longshot) => 106. * scale,
+        CaptureBarItem::Tool(ToolbarIcon::Copy) => 38. * scale,
+        _ => 32. * scale,
+    }
+}
+
+fn capture_bar_item_gap(prev: CaptureBarItem, next: CaptureBarItem, scale: f64) -> f64 {
+    if matches!(
+        prev,
+        CaptureBarItem::Tool(ToolbarIcon::Longshot | ToolbarIcon::Copy)
+    ) || matches!(
+        next,
+        CaptureBarItem::Tool(ToolbarIcon::Copy | ToolbarIcon::Cancel)
+    ) {
+        4. * scale
+    } else {
+        2. * scale
+    }
+}
+
+fn layout_bar_items(
+    scale: f64,
+    max_width: f64,
+) -> (f64, f64, Vec<(CaptureBarItem, Rect)>, Vec<CaptureDivider>) {
+    let groups: [&[CaptureBarItem]; 4] = [
+        &CAPTURE_GROUP_DRAW,
+        &CAPTURE_GROUP_UNDO,
+        &CAPTURE_GROUP_SMART,
+        &CAPTURE_GROUP_FINISH,
+    ];
+    let pad_x = 7. * scale;
+    let pad_y = 6. * scale;
+    let item_h = 32. * scale;
+    let row_gap = 6. * scale;
+    let divider_span = 11. * scale;
+    let mut items = Vec::with_capacity(14);
+    let mut dividers = Vec::with_capacity(3);
+    let mut row = 0usize;
+    let mut cursor_x = pad_x;
+    let mut row_has_items = false;
+    let mut max_right = pad_x;
+
+    for group in groups {
+        let mut group_w = 0.;
+        for (idx, &item) in group.iter().enumerate() {
+            if idx > 0 {
+                group_w += capture_bar_item_gap(group[idx - 1], item, scale);
+            }
+            group_w += capture_bar_item_width(item, scale);
+        }
+        if row_has_items {
+            if cursor_x + divider_span + group_w + pad_x <= max_width {
+                let row_y = pad_y + row as f64 * (item_h + row_gap);
+                dividers.push(CaptureDivider {
+                    x: cursor_x + divider_span / 2.,
+                    y0: row_y + 7. * scale,
+                    y1: row_y + item_h - 7. * scale,
+                });
+                cursor_x += divider_span;
+            } else {
+                row += 1;
+                cursor_x = pad_x;
+                row_has_items = false;
+            }
+        }
+        let mut prev_in_group: Option<CaptureBarItem> = None;
+        for &item in group {
+            let width = capture_bar_item_width(item, scale);
+            let mut gap = prev_in_group.map_or(0., |prev| capture_bar_item_gap(prev, item, scale));
+            if row_has_items && cursor_x + gap + width + pad_x > max_width {
+                row += 1;
+                cursor_x = pad_x;
+                gap = 0.;
+            }
+            let row_y = pad_y + row as f64 * (item_h + row_gap);
+            items.push((item, ui_rect(cursor_x + gap, row_y, width, item_h)));
+            cursor_x += gap + width;
+            max_right = max_right.max(cursor_x);
+            row_has_items = true;
+            prev_in_group = Some(item);
+        }
+    }
+    let width = max_right + pad_x;
+    let height = pad_y * 2. + (row + 1) as f64 * item_h + row as f64 * row_gap;
+    (width, height, items, dividers)
+}
+
+fn layout_more_items(
+    scale: f64,
+    max_width: f64,
+) -> (f64, f64, Vec<(ToolbarIcon, Rect)>, Vec<CaptureDivider>) {
+    let groups: [&[ToolbarIcon]; 2] = [&CAPTURE_MORE_DRAW, &CAPTURE_MORE_EXTRA];
+    let pad_x = 7. * scale;
+    let pad_y = 6. * scale;
+    let item_h = 32. * scale;
+    let item_gap = 2. * scale;
+    let row_gap = 6. * scale;
+    let divider_span = 11. * scale;
+    let item_width = |tool: ToolbarIcon| match tool {
+        ToolbarIcon::Eraser => 78. * scale,
+        _ => 68. * scale,
+    };
+    let mut items = Vec::with_capacity(4);
+    let mut dividers = Vec::with_capacity(1);
+    let mut row = 0usize;
+    let mut cursor_x = pad_x;
+    let mut row_has_items = false;
+    let mut max_right = pad_x;
+
+    for group in groups {
+        let mut group_w = 0.;
+        for (idx, &tool) in group.iter().enumerate() {
+            if idx > 0 {
+                group_w += item_gap;
+            }
+            group_w += item_width(tool);
+        }
+        if row_has_items {
+            if cursor_x + divider_span + group_w + pad_x <= max_width {
+                let row_y = pad_y + row as f64 * (item_h + row_gap);
+                dividers.push(CaptureDivider {
+                    x: cursor_x + divider_span / 2.,
+                    y0: row_y + 7. * scale,
+                    y1: row_y + item_h - 7. * scale,
+                });
+                cursor_x += divider_span;
+            } else {
+                row += 1;
+                cursor_x = pad_x;
+                row_has_items = false;
+            }
+        }
+        let mut first_in_group = true;
+        for &tool in group {
+            let width = item_width(tool);
+            let mut gap = if first_in_group { 0. } else { item_gap };
+            if row_has_items && cursor_x + gap + width + pad_x > max_width {
+                row += 1;
+                cursor_x = pad_x;
+                gap = 0.;
+            }
+            let row_y = pad_y + row as f64 * (item_h + row_gap);
+            items.push((tool, ui_rect(cursor_x + gap, row_y, width, item_h)));
+            cursor_x += gap + width;
+            max_right = max_right.max(cursor_x);
+            row_has_items = true;
+            first_in_group = false;
+        }
+    }
+    let width = max_right + pad_x;
+    let height = pad_y * 2. + (row + 1) as f64 * item_h + row as f64 * row_gap;
+    (width, height, items, dividers)
+}
+
+fn layout_style_items(
+    scale: f64,
+    max_width: f64,
+) -> (f64, f64, Vec<(usize, Rect)>, Vec<CaptureDivider>) {
+    let groups: [&[usize]; 3] = [
+        &[0, 1, 2, 3],
+        &[4, 5, 6, 7, 8],
+        &[9, 10, 11, 12, 13, 14, 15],
+    ];
+    let pad_x = 7. * scale;
+    let pad_y = 6. * scale;
+    let item_h = 28. * scale;
+    let item_gap = 2. * scale;
+    let row_gap = 6. * scale;
+    let divider_span = 9. * scale;
+    let item_width = |index: usize| {
+        if index < 9 { 28. * scale } else { 26. * scale }
+    };
+    let mut items = Vec::with_capacity(16);
+    let mut dividers = Vec::with_capacity(2);
+    let mut row = 0usize;
+    let mut cursor_x = pad_x;
+    let mut row_has_items = false;
+    let mut max_right = pad_x;
+
+    for group in groups {
+        let mut group_w = 0.;
+        for (idx, &index) in group.iter().enumerate() {
+            if idx > 0 {
+                group_w += item_gap;
+            }
+            group_w += item_width(index);
+        }
+        if row_has_items {
+            if cursor_x + divider_span + group_w + pad_x <= max_width {
+                let row_y = pad_y + row as f64 * (item_h + row_gap);
+                dividers.push(CaptureDivider {
+                    x: cursor_x + divider_span / 2.,
+                    y0: row_y + 6. * scale,
+                    y1: row_y + item_h - 6. * scale,
+                });
+                cursor_x += divider_span;
+            } else {
+                row += 1;
+                cursor_x = pad_x;
+                row_has_items = false;
+            }
+        }
+        let mut first_in_group = true;
+        for &index in group {
+            let width = item_width(index);
+            let mut gap = if first_in_group { 0. } else { item_gap };
+            if row_has_items && cursor_x + gap + width + pad_x > max_width {
+                row += 1;
+                cursor_x = pad_x;
+                gap = 0.;
+            }
+            let row_y = pad_y + row as f64 * (item_h + row_gap);
+            items.push((index, ui_rect(cursor_x + gap, row_y, width, item_h)));
+            cursor_x += gap + width;
+            max_right = max_right.max(cursor_x);
+            row_has_items = true;
+            first_in_group = false;
+        }
+    }
+    let width = max_right + pad_x;
+    let height = pad_y * 2. + (row + 1) as f64 * item_h + row as f64 * row_gap;
+    (width, height, items, dividers)
+}
 const COLORS: [u32; 7] = [
     0xff1677ff, 0xfff5222d, 0xfffaad14, 0xff52c41a, 0xff13c2c2, 0xff262626, 0xffffffff,
 ];
@@ -1846,9 +2314,6 @@ impl UiCanvas {
             self.path(path, color, Some(width));
         }
     }
-    pub(crate) fn panel(&mut self, rect: Rect) {
-        self.panel_scaled(rect, 9., 1.);
-    }
     fn panel_scaled(&mut self, rect: Rect, radius: f64, scale: f64) {
         for (spread, alpha) in [(3.0, 8), (2.0, 12), (1.0, 18)] {
             let spread = spread * scale;
@@ -1866,6 +2331,86 @@ impl UiCanvas {
         }
         self.rounded(rect, radius, 0xfff8fafc, None);
         self.rounded(rect, radius, 0xffcbd5e1, Some(scale as f32));
+    }
+    fn capture_panel(&mut self, rect: Rect, scale: f64) {
+        let radius = CAPTURE_CONTROL_RADIUS * scale;
+        for (spread, alpha) in [(3.0, 5), (2.0, 9), (1.0, 14)] {
+            let spread = spread * scale;
+            self.rounded(
+                ui_rect(
+                    rect.x - spread,
+                    rect.y + 2. * scale - spread,
+                    rect.width + spread * 2.,
+                    rect.height + spread * 2.,
+                ),
+                radius + 2. * scale,
+                (alpha << 24) | CAPTURE_SHADOW_RGB,
+                None,
+            );
+        }
+        self.rounded(rect, radius, CAPTURE_PANEL_BG, None);
+        let inset = 0.5 * scale;
+        self.rounded(
+            ui_rect(
+                rect.x + inset,
+                rect.y + inset,
+                (rect.width - inset * 2.).max(0.),
+                (rect.height - inset * 2.).max(0.),
+            ),
+            (radius - inset).max(0.),
+            CAPTURE_BORDER,
+            Some(scale as f32),
+        );
+    }
+    fn capture_badge(&mut self, rect: Rect, scale: f64, border_color: u32, border_width: f64) {
+        let radius = CAPTURE_CONTROL_RADIUS * scale;
+        for (spread, alpha) in [(2.0, 6), (1.0, 12)] {
+            let spread = spread * scale;
+            self.rounded(
+                ui_rect(
+                    rect.x - spread,
+                    rect.y + 1.5 * scale - spread,
+                    rect.width + spread * 2.,
+                    rect.height + spread * 2.,
+                ),
+                radius + 1.5 * scale,
+                (alpha << 24) | CAPTURE_SHADOW_RGB,
+                None,
+            );
+        }
+        self.rounded(rect, radius, CAPTURE_PANEL_BG, None);
+        let inset = 0.5 * border_width * scale;
+        self.rounded(
+            ui_rect(
+                rect.x + inset,
+                rect.y + inset,
+                (rect.width - inset * 2.).max(0.),
+                (rect.height - inset * 2.).max(0.),
+            ),
+            (radius - inset).max(0.),
+            border_color,
+            Some((border_width * scale) as f32),
+        );
+    }
+    fn capture_tooltip_box(&mut self, text: &tiny_skia::Pixmap, rect: Rect, scale: f64) {
+        self.capture_badge(rect, scale, CAPTURE_BORDER, 1.0);
+        self.centered(text, rect);
+    }
+    fn capture_divider(&mut self, divider: CaptureDivider, scale: f64) {
+        self.line(
+            &[(divider.x, divider.y0), (divider.x, divider.y1)],
+            CAPTURE_BORDER,
+            scale as f32,
+        );
+    }
+    fn more_dots_icon(&mut self, rect: Rect, scale: f64, color: u32) {
+        let cx = rect.x + rect.width / 2.;
+        let cy = rect.y + rect.height / 2.;
+        let spacing = 5.5 * scale;
+        let radius = 1.75 * scale;
+        for dx in [-spacing, 0., spacing] {
+            self.circle(cx + dx, cy, radius, color, None);
+        }
     }
     pub(crate) fn icon_scaled(
         &mut self,
@@ -2085,22 +2630,6 @@ impl UiCanvas {
             rect.y + (rect.height - f64::from(pixmap.height())) / 2.,
         );
     }
-    pub(crate) fn tooltip(&mut self, text: &str, anchor: Point, scale: f64) -> Result<()> {
-        let text = render_ui_text(text, 16. * scale, true, 0xffffffff)?;
-        let rect = tooltip_bounds(
-            &text,
-            anchor,
-            scale,
-            ui_rect(
-                0.,
-                0.,
-                f64::from(self.0.width()),
-                f64::from(self.0.height()),
-            ),
-        );
-        self.tooltip_box(&text, rect, scale);
-        Ok(())
-    }
     fn tooltip_box(&mut self, text: &tiny_skia::Pixmap, rect: Rect, scale: f64) {
         self.rounded(rect, 8. * scale, 0xf218191c, None);
         self.rounded(rect, 8. * scale, 0xff383c47, Some(scale as f32));
@@ -2191,6 +2720,33 @@ fn tooltip_bounds(text: &tiny_skia::Pixmap, anchor: Point, scale: f64, viewport:
     ui_rect(x, y, width, height)
 }
 
+fn capture_tooltip_bounds(
+    text: &tiny_skia::Pixmap,
+    button: Rect,
+    stack_top: f64,
+    stack_bottom: f64,
+    scale: f64,
+    viewport: Rect,
+) -> Rect {
+    let width = f64::from(text.width()) + 20. * scale;
+    let height = (f64::from(text.height()) + 12. * scale).max(30. * scale);
+    let margin = 4. * scale;
+    let x = (button.x + button.width / 2. - width / 2.).clamp(
+        viewport.x + margin,
+        (viewport.x + viewport.width - width - margin).max(viewport.x + margin),
+    );
+    let above = stack_top - height - 6. * scale;
+    let below = stack_bottom + 6. * scale;
+    let y = if above >= viewport.y + margin {
+        above
+    } else if below + height + margin <= viewport.y + viewport.height {
+        below
+    } else {
+        (viewport.y + viewport.height - height - margin).max(viewport.y + margin)
+    };
+    ui_rect(x, y, width, height)
+}
+
 fn local_canvas_bounds(rectangles: &[Rect], viewport: Rect, padding: f64) -> Option<Rect> {
     let first = *rectangles.first()?;
     let (mut left, mut top) = (first.x, first.y);
@@ -2261,6 +2817,8 @@ struct CaptureEditor {
     probe_window: Option<isize>,
     pressed_tool: Option<ToolbarIcon>,
     pressed_style: Option<usize>,
+    pressed_more: bool,
+    more_open: bool,
     pressing_controls: bool,
 }
 impl Default for CaptureEditor {
@@ -2282,6 +2840,8 @@ impl Default for CaptureEditor {
             probe_window: None,
             pressed_tool: None,
             pressed_style: None,
+            pressed_more: false,
+            more_open: false,
             pressing_controls: false,
         }
     }
@@ -2331,6 +2891,20 @@ enum CaptureKey {
     Text(CaptureTextKind),
 }
 
+#[derive(Clone, Copy, Default)]
+struct KeyFlags {
+    control: bool,
+    shift: bool,
+    alt: bool,
+    repeat: bool,
+}
+
+const LONGSHOT_SELECT_HINT: &str = "长截图：框选后松手开始，Esc 退出";
+
+fn is_key_repeat(lparam: LPARAM) -> bool {
+    (lparam.0 & (1 << 30)) != 0
+}
+
 struct OverlayState {
     windows: Vec<isize>,
     snapshots: Vec<WindowSnapshot>,
@@ -2345,6 +2919,7 @@ struct OverlayState {
     probe: UiaProbe,
     events: Vec<CaptureEvent>,
     finished: bool,
+    longshot_on_release: bool,
     had_menu: bool,
     wake: Option<isize>,
     passive: bool,
@@ -2395,6 +2970,7 @@ impl CaptureAndPinWindows {
             probe,
             events: Vec::new(),
             finished: false,
+            longshot_on_release: false,
             had_menu,
             wake: None,
             passive,
@@ -2491,6 +3067,11 @@ impl CaptureAndPinWindows {
     }
     pub fn set_shape(&mut self, shape: SelectionShape) {
         self.state.borrow_mut().shape = shape;
+    }
+    pub(crate) fn select_for_longshot(&mut self) {
+        let mut state = self.state.borrow_mut();
+        state.shape = SelectionShape::Rectangle;
+        state.longshot_on_release = true;
     }
     pub fn set_wake_hwnd(&mut self, hwnd: isize) {
         self.state.borrow_mut().wake = Some(hwnd);
@@ -2621,14 +3202,23 @@ impl OverlayState {
                 }
             }
         }
-        let mut scene = self.editing.scene.clone();
-        if preview {
-            self.add_pending_mark(&mut scene);
-        }
-        let mut image = if scene.marks().is_empty() {
+        let scene = &self.editing.scene;
+        let pending = if preview {
+            self.pending_mark()
+                .map(|(kind, style)| scene.pending_mark(kind, style))
+        } else {
+            None
+        };
+        let mut image = if scene.marks().is_empty() && pending.is_none() {
             image
         } else if preview {
-            scene.render_with_selection(&image, self.editing.text.as_ref())?
+            let selected = pending.as_ref().map(|mark| mark.id).or(scene.selected());
+            scene.render_scene(
+                &image,
+                self.editing.text.as_ref(),
+                pending.as_ref(),
+                selected,
+            )?
         } else {
             scene.render(&image)?
         };
@@ -2653,6 +3243,7 @@ impl OverlayState {
         self.commit_mark_drag();
         self.commit_text();
         self.commit_mark();
+        self.editing.more_open = false;
         self.cancel_pointer();
         let (image, rect) = self.selection_image(false)?;
         let event = CaptureEvent::Selected {
@@ -2721,6 +3312,29 @@ impl OverlayState {
         self.enter_editing(desktop);
         true
     }
+    fn release_selection(&mut self, desktop: Rect) -> Option<CaptureAction> {
+        let origin = self.origin.take()?;
+        if (origin.x - self.cursor.x).hypot(origin.y - self.cursor.y) > 3. {
+            self.selection = Some(self.shape.constrain(origin, self.cursor));
+        }
+        if let SelectionShape::Polygon(points) = &self.shape
+            && let Some(first) = points.first().copied()
+            && points.len() > 2
+        {
+            let (mut min, mut max) = (first, first);
+            for p in points {
+                min.x = min.x.min(p.x);
+                min.y = min.y.min(p.y);
+                max.x = max.x.max(p.x);
+                max.y = max.y.max(p.y);
+            }
+            self.selection = Some(Rect::from_points(min, max));
+        }
+        self.enter_editing(desktop);
+        (self.longshot_on_release && self.editing.phase == CapturePhase::Editing)
+            .then_some(CaptureAction::Longshot)
+    }
+    #[cfg(test)]
     fn key_down(
         &mut self,
         key: u16,
@@ -2729,9 +3343,29 @@ impl OverlayState {
         desktop: Rect,
         history: &SelectionHistory,
     ) -> Option<CaptureKey> {
+        self.handle_key_down(
+            key,
+            KeyFlags {
+                control,
+                shift,
+                ..Default::default()
+            },
+            desktop,
+            history,
+        )
+    }
+    fn handle_key_down(
+        &mut self,
+        key: u16,
+        flags: KeyFlags,
+        desktop: Rect,
+        history: &SelectionHistory,
+    ) -> Option<CaptureKey> {
         if self.editing.text.is_some() {
             return None;
         }
+        let control = flags.control;
+        let shift = flags.shift;
         let selecting = self.editing.phase == CapturePhase::Selecting;
         if matches!(key, 0x25..=0x28) {
             if self.editing.mark_drag.is_some() {
@@ -2797,8 +3431,16 @@ impl OverlayState {
                 }
             }
             key if key == VK_F2.0 => return Some(CaptureKey::Image(CaptureAction::Pin)),
-            0x4c if !selecting && !control && !shift => {
-                return Some(CaptureKey::Image(CaptureAction::Longshot));
+            0x4c if !control && !shift && !flags.alt => {
+                if flags.repeat {
+                    return None;
+                }
+                if selecting {
+                    self.shape = SelectionShape::Rectangle;
+                    self.longshot_on_release = true;
+                } else {
+                    return Some(CaptureKey::Image(CaptureAction::Longshot));
+                }
             }
             0x43 if control => return Some(CaptureKey::Image(CaptureAction::Copy)),
             0x53 if control => {
@@ -2866,18 +3508,17 @@ impl OverlayState {
         self.editing.text = Some(editor);
         true
     }
-    fn add_pending_mark(&self, scene: &mut Scene) {
-        let Some(first) = self.editing.points.first().copied() else {
-            return;
-        };
+    fn pending_mark(&self) -> Option<(MarkKind, MarkStyle)> {
+        let first = self.editing.points.first().copied()?;
         let last = self.editing.points.last().copied().unwrap_or(first);
         let bounds = Rect::from_points(first, last);
-        let style = self.editing.style.clone();
-        let points = self.editing.points.clone();
+        let mut style = self.editing.style.clone();
         let kind = match self.editing.tool {
             Some(ToolbarIcon::Rectangle) => MarkKind::Rectangle { bounds },
             Some(ToolbarIcon::Circle) => MarkKind::Ellipse { bounds },
-            Some(ToolbarIcon::Pen) => MarkKind::Brush { points },
+            Some(ToolbarIcon::Pen) => MarkKind::Brush {
+                points: self.editing.points.clone(),
+            },
             Some(ToolbarIcon::Arrow) => MarkKind::Arrow {
                 points: vec![first, last],
                 comment: None,
@@ -2888,28 +3529,26 @@ impl OverlayState {
                 strength: style.width.max(4.),
             },
             Some(ToolbarIcon::Eraser) => {
-                let mut style = style;
                 style.width = style.width.max(12.);
-                scene.add(MarkKind::Eraser { points }, style);
-                return;
+                MarkKind::Eraser {
+                    points: self.editing.points.clone(),
+                }
             }
             Some(ToolbarIcon::Rounded) => MarkKind::RoundedRectangle {
                 bounds,
                 radius: 12f64.min(bounds.width / 2.).min(bounds.height / 2.),
             },
-            _ => return,
+            _ => return None,
         };
-        scene.add(kind, style);
+        Some((kind, style))
     }
     fn commit_mark(&mut self) {
-        if !self.editing.points.is_empty() {
-            let mut scene = std::mem::take(&mut self.editing.scene);
-            scene.begin_edit();
-            self.add_pending_mark(&mut scene);
-            scene.commit_edit();
-            self.editing.scene = scene;
-            self.editing.points.clear();
+        if let Some((kind, style)) = self.pending_mark() {
+            self.editing.scene.begin_edit();
+            self.editing.scene.add(kind, style);
+            self.editing.scene.commit_edit();
         }
+        self.editing.points.clear();
     }
     fn mark_point(&self, point: Point) -> Point {
         let rect = self.selection.unwrap_or_default();
@@ -3064,81 +3703,294 @@ impl OverlayState {
     fn styles_visible(&self) -> bool {
         self.editing.tool.is_some() || self.editing.scene.selected_mark().is_some()
     }
-    fn toolbar(&self) -> Option<(Rect, Rect)> {
+    fn toolbar_layout(&self) -> Option<CaptureToolbarLayout> {
         if self.editing.phase != CapturePhase::Editing {
             return None;
         }
         let rect = self.selection?;
         let monitor = self.toolbar_monitor()?.bounds;
-        let scale = self.ui_scale();
-        let columns = ((monitor.width / scale - 24.) / 44.).floor().clamp(1., 17.) as usize;
-        let style_columns = ((monitor.width / scale - 28.) / 34.).floor().clamp(1., 16.) as usize;
-        let width = (columns as f64 * 44. + 16.) * scale;
-        let bar_height = CAPTURE_TOOLS.len().div_ceil(columns) as f64 * 52. * scale;
-        let style_width = (style_columns as f64 * 34. + 20.) * scale;
-        let style_height = 16_usize.div_ceil(style_columns) as f64 * 46. * scale;
-        let height = bar_height
-            + if self.styles_visible() {
-                6. * scale + style_height
+        if monitor.width <= 0. || monitor.height <= 0. {
+            return None;
+        }
+        let dpi_scale = self.ui_scale();
+        let mut s = dpi_scale.min((monitor.width - 8.).max(1.) / 132.).max(0.25);
+        let styles_visible = self.styles_visible();
+        let more_open = self.editing.more_open;
+
+        let (
+            bar_w,
+            bar_h,
+            mut bar_items,
+            mut bar_dividers,
+            more_w,
+            more_h,
+            mut more_items,
+            mut more_dividers,
+            style_w,
+            style_h,
+            mut style_items,
+            mut style_dividers,
+        ) = {
+            let mut attempt = 0;
+            loop {
+                let max_w = (monitor.width - 8. * s).max(1.);
+                let (bar_w, bar_h, bar_items, bar_dividers) = layout_bar_items(s, max_w);
+                let (more_w, more_h, more_items, more_dividers) = if more_open {
+                    layout_more_items(s, max_w)
+                } else {
+                    (0., 0., Vec::new(), Vec::new())
+                };
+                let (style_w, style_h, style_items, style_dividers) = layout_style_items(s, max_w);
+                let sub_gap = 6. * s;
+                let total_h = bar_h
+                    + if more_open { sub_gap + more_h } else { 0. }
+                    + if styles_visible {
+                        sub_gap + style_h
+                    } else {
+                        0.
+                    };
+                if total_h + 8. * s <= monitor.height || s <= 0.25 || attempt >= 4 {
+                    break (
+                        bar_w,
+                        bar_h,
+                        bar_items,
+                        bar_dividers,
+                        more_w,
+                        more_h,
+                        more_items,
+                        more_dividers,
+                        style_w,
+                        style_h,
+                        style_items,
+                        style_dividers,
+                    );
+                }
+                s = (s * 0.95 * (monitor.height - 8. * s).max(1.) / total_h).max(0.25);
+                attempt += 1;
+            }
+        };
+
+        let gap = 8. * s;
+        let sub_gap = 6. * s;
+        let margin = 4. * s;
+        let extra_h = (if more_open { sub_gap + more_h } else { 0. })
+            + if styles_visible {
+                sub_gap + style_h
             } else {
                 0.
             };
-        let x = (rect.x + rect.width - width).clamp(
-            monitor.x + 4. * scale,
-            (monitor.x + monitor.width - width - 4. * scale).max(monitor.x + 4. * scale),
-        );
-        let below = rect.y + rect.height + 8. * scale;
-        let y = if below + height + 4. * scale <= monitor.y + monitor.height {
-            below
-        } else if rect.y - height - 8. * scale >= monitor.y {
-            rect.y - height - 8. * scale
+        let total_h = bar_h + extra_h;
+        let max_stack_w = bar_w
+            .max(if more_open { more_w } else { 0. })
+            .max(if styles_visible { style_w } else { 0. });
+
+        #[derive(Clone, Copy)]
+        enum Placement {
+            Below,
+            Above,
+            Right,
+            Left,
+            Inside,
+        }
+
+        let placement = if rect.y + rect.height + gap + total_h + margin
+            <= monitor.y + monitor.height
+        {
+            Placement::Below
+        } else if rect.y - gap - total_h >= monitor.y + margin {
+            Placement::Above
+        } else if rect.x + rect.width + gap + max_stack_w + margin <= monitor.x + monitor.width {
+            Placement::Right
+        } else if rect.x - gap - max_stack_w >= monitor.x + margin {
+            Placement::Left
         } else {
-            (monitor.y + monitor.height - height - 4. * scale).max(monitor.y + 4. * scale)
+            Placement::Inside
         };
-        let style_x = x.min((monitor.x + monitor.width - style_width - 4. * scale).max(monitor.x));
-        Some((
-            ui_rect(x, y, width, bar_height),
-            ui_rect(
-                style_x,
-                y + bar_height + 6. * scale,
-                style_width,
-                style_height,
+
+        let clamp_x = |preferred: f64, width: f64| {
+            preferred.clamp(
+                monitor.x + margin,
+                (monitor.x + monitor.width - width - margin).max(monitor.x + margin),
+            )
+        };
+        let clamp_y = |preferred: f64, height: f64| {
+            preferred.clamp(
+                monitor.y + margin,
+                (monitor.y + monitor.height - height - margin).max(monitor.y + margin),
+            )
+        };
+
+        let (bar_x, bar_y, stack_downward) = match placement {
+            Placement::Below => (
+                clamp_x(rect.x + rect.width - bar_w, bar_w),
+                rect.y + rect.height + gap,
+                true,
             ),
-        ))
+            Placement::Above => (
+                clamp_x(rect.x + rect.width - bar_w, bar_w),
+                rect.y - gap - bar_h,
+                false,
+            ),
+            Placement::Right => (
+                rect.x + rect.width + gap,
+                clamp_y(rect.y + rect.height - total_h, total_h),
+                true,
+            ),
+            Placement::Left => (
+                rect.x - gap - bar_w,
+                clamp_y(rect.y + rect.height - total_h, total_h),
+                true,
+            ),
+            Placement::Inside => (
+                clamp_x(rect.x + rect.width - bar_w, bar_w),
+                clamp_y(monitor.y + monitor.height - total_h - margin, total_h),
+                true,
+            ),
+        };
+
+        let bar = ui_rect(bar_x, bar_y, bar_w, bar_h);
+        for (_, item_rect) in &mut bar_items {
+            item_rect.x += bar.x;
+            item_rect.y += bar.y;
+        }
+        for divider in &mut bar_dividers {
+            divider.x += bar.x;
+            divider.y0 += bar.y;
+            divider.y1 += bar.y;
+        }
+
+        let mut next_y = if stack_downward {
+            bar.y + bar.height + sub_gap
+        } else {
+            bar.y - sub_gap
+        };
+
+        let more = if more_open {
+            let more_x = match placement {
+                Placement::Right => bar.x,
+                Placement::Left => rect.x - gap - more_w,
+                _ => {
+                    let anchor = bar_items
+                        .iter()
+                        .find_map(|&(item, r)| {
+                            (item == CaptureBarItem::More).then_some(r.x + r.width / 2.)
+                        })
+                        .unwrap_or(bar.x + bar.width / 2.);
+                    clamp_x(anchor - more_w / 2., more_w)
+                }
+            };
+            let more_y = if stack_downward {
+                let y = next_y;
+                next_y += more_h + sub_gap;
+                y
+            } else {
+                let y = next_y - more_h;
+                next_y = y - sub_gap;
+                y
+            };
+            let more_rect = ui_rect(more_x, more_y, more_w, more_h);
+            for (_, item_rect) in &mut more_items {
+                item_rect.x += more_rect.x;
+                item_rect.y += more_rect.y;
+            }
+            for divider in &mut more_dividers {
+                divider.x += more_rect.x;
+                divider.y0 += more_rect.y;
+                divider.y1 += more_rect.y;
+            }
+            Some(more_rect)
+        } else {
+            None
+        };
+
+        let style_x = match placement {
+            Placement::Right => bar.x,
+            Placement::Left => rect.x - gap - style_w,
+            _ => clamp_x(bar.x, style_w),
+        };
+        let style_y = if stack_downward {
+            next_y
+        } else {
+            next_y - style_h
+        };
+        let properties = ui_rect(style_x, style_y, style_w, style_h);
+        for (_, item_rect) in &mut style_items {
+            item_rect.x += properties.x;
+            item_rect.y += properties.y;
+        }
+        for divider in &mut style_dividers {
+            divider.x += properties.x;
+            divider.y0 += properties.y;
+            divider.y1 += properties.y;
+        }
+
+        Some(CaptureToolbarLayout {
+            scale: s,
+            bar,
+            bar_items,
+            bar_dividers,
+            more,
+            more_items,
+            more_dividers,
+            properties,
+            style_items,
+            style_dividers,
+        })
     }
-    fn tool_rect(&self, bar: Rect, index: usize) -> Rect {
-        let scale = self.ui_scale();
-        let columns = ((bar.width / scale - 16.) / 44.).round().max(1.) as usize;
-        ui_rect(
-            bar.x + (10. + (index % columns) as f64 * 44.) * scale,
-            bar.y + (6. + (index / columns) as f64 * 52.) * scale,
-            40. * scale,
-            40. * scale,
-        )
+    #[cfg(test)]
+    fn toolbar(&self) -> Option<(Rect, Rect)> {
+        let layout = self.toolbar_layout()?;
+        Some((layout.bar, layout.properties))
     }
-    fn style_rect(&self, bar: Rect, index: usize) -> Rect {
-        let scale = self.ui_scale();
-        let columns = ((bar.width / scale - 20.) / 34.).round().max(1.) as usize;
-        ui_rect(
-            bar.x + (10. + (index % columns) as f64 * 34.) * scale,
-            bar.y + (7. + (index / columns) as f64 * 46.) * scale,
-            32. * scale,
-            32. * scale,
-        )
+    #[cfg(test)]
+    fn tool_rect_for(&self, tool: ToolbarIcon) -> Option<Rect> {
+        self.toolbar_layout()?.tool_rect(tool)
+    }
+    #[cfg(test)]
+    fn more_toggle_rect(&self) -> Option<Rect> {
+        self.toolbar_layout()?.more_toggle_rect()
+    }
+    #[cfg(test)]
+    fn style_rect(&self, _bar: Rect, index: usize) -> Rect {
+        self.toolbar_layout()
+            .and_then(|layout| {
+                layout
+                    .style_items
+                    .iter()
+                    .find_map(|&(i, rect)| (i == index).then_some(rect))
+            })
+            .unwrap_or_default()
     }
     fn tool_at(&self, point: Point) -> Option<ToolbarIcon> {
-        let (bar, _) = self.toolbar()?;
-        CAPTURE_TOOLS
-            .iter()
-            .enumerate()
-            .find_map(|(i, tool)| self.tool_rect(bar, i).contains(point).then_some(*tool))
+        self.toolbar_layout()?.tool_at(point)
+    }
+    fn more_toggle_at(&self, point: Point) -> bool {
+        self.toolbar_layout()
+            .and_then(|layout| layout.more_toggle_rect())
+            .is_some_and(|rect| rect.contains(point))
     }
     fn style_at(&self, point: Point) -> Option<usize> {
-        let (_, bar) = self.toolbar()?;
         if !self.styles_visible() {
             return None;
         }
-        (0..16).find(|i| self.style_rect(bar, *i).contains(point))
+        self.toolbar_layout()?.style_at(point)
+    }
+    fn capture_item_tooltip(&self, item: CaptureBarItem) -> String {
+        match item {
+            CaptureBarItem::More => {
+                if let Some(tool) = self.editing.tool.filter(|t| is_more_annotation(*t)) {
+                    format!("更多工具 · 当前：{}", more_tool_label(tool))
+                } else {
+                    "更多工具 (椭圆 / 序号 / 橡皮擦 / 录屏)".into()
+                }
+            }
+            CaptureBarItem::Tool(tool) => match tool {
+                ToolbarIcon::Ocr => "文字识别 (OCR)".into(),
+                ToolbarIcon::Copy => "复制并完成 (Enter / Ctrl+C)".into(),
+                ToolbarIcon::Cancel => "取消 (Esc)".into(),
+                _ => tool.title().into(),
+            },
+        }
     }
     fn apply_style(&mut self, index: usize) {
         match index {
@@ -3167,25 +4019,43 @@ impl OverlayState {
         }
     }
     fn press_control(&mut self, point: Point) -> bool {
-        let Some((bar, style)) = self.toolbar() else {
+        let Some(layout) = self.toolbar_layout() else {
             return false;
         };
-        if !(bar.contains(point) || self.styles_visible() && style.contains(point)) {
+        let inside_bar = layout.bar.contains(point);
+        let inside_more = layout.more.is_some_and(|rect| rect.contains(point));
+        let inside_style = self.styles_visible() && layout.properties.contains(point);
+        if !(inside_bar || inside_more || inside_style) {
+            self.editing.more_open = false;
             return false;
         }
-        self.editing.pressed_tool = self.tool_at(point);
-        self.editing.pressed_style = self.style_at(point);
+        self.editing.pressed_more = layout
+            .more_toggle_rect()
+            .is_some_and(|rect| rect.contains(point));
+        self.editing.pressed_tool = layout.tool_at(point);
+        self.editing.pressed_style = self
+            .styles_visible()
+            .then(|| layout.style_at(point))
+            .flatten();
         self.editing.pressing_controls = true;
         true
     }
     fn release_control(&mut self, point: Point) -> (bool, Option<ToolbarIcon>) {
         let pressed = std::mem::take(&mut self.editing.pressing_controls);
+        let pressed_more = std::mem::take(&mut self.editing.pressed_more);
         let tool = self.editing.pressed_tool.take();
         let style = self.editing.pressed_style.take();
         if !pressed {
             return (false, None);
         }
+        if pressed_more {
+            if self.more_toggle_at(point) {
+                self.editing.more_open = !self.editing.more_open;
+            }
+            return (true, None);
+        }
         if let Some(tool) = tool.filter(|tool| self.tool_at(point) == Some(*tool)) {
+            self.editing.more_open = false;
             if tool.annotation() {
                 self.editing.tool = (self.editing.tool != Some(tool)).then_some(tool);
             } else if tool == ToolbarIcon::Undo {
@@ -3195,6 +4065,7 @@ impl OverlayState {
                 return (true, Some(tool));
             }
         } else if let Some(index) = style.filter(|index| self.style_at(point) == Some(*index)) {
+            self.editing.more_open = false;
             self.apply_style(index);
         }
         (true, None)
@@ -3208,6 +4079,7 @@ impl OverlayState {
         self.editing.points.clear();
         self.editing.pressed_tool = None;
         self.editing.pressed_style = None;
+        self.editing.pressed_more = false;
         self.editing.pressing_controls = false;
     }
     fn smart_hover(&mut self, hwnd: HWND) -> bool {
@@ -3292,258 +4164,650 @@ impl OverlayState {
         self.level = 0;
         self.selection = self.hierarchy.first().copied();
     }
-    fn paint_controls(&self, image: &mut CapturedImage, monitor: Rect) -> Result<()> {
-        let Some(rect) = self.selection else {
+    fn longshot_hint_text(&self) -> Option<&'static str> {
+        (!self.passive && self.editing.phase == CapturePhase::Selecting && self.longshot_on_release)
+            .then_some(LONGSHOT_SELECT_HINT)
+    }
+    fn paint_longshot_hint(
+        &self,
+        image: &mut CapturedImage,
+        monitor: Rect,
+        scale: f64,
+    ) -> Result<()> {
+        let Some(label) = self.longshot_hint_text() else {
             return Ok(());
         };
+        let text = render_ui_text(label, 14. * scale, true, CAPTURE_TEXT_PRIMARY)?;
+        let icon_scale = 0.68 * scale;
+        let icon_w = 24. * icon_scale;
+        let icon_gap = 6. * scale;
+        let pad_x = 12. * scale;
+        let width = pad_x * 2. + icon_w + icon_gap + f64::from(text.width());
+        let height = (f64::from(text.height()) + 14. * scale).max(34. * scale);
+        let x = ((monitor.width - width) / 2.).clamp(
+            4. * scale,
+            (monitor.width - width - 4. * scale).max(4. * scale),
+        );
+        let y = 16. * scale;
+        if let Some(bounds) = local_canvas_bounds(
+            &[ui_rect(x, y, width, height)],
+            ui_rect(0., 0., monitor.width, monitor.height),
+            4. * scale,
+        ) {
+            let mut badge = UiCanvas::new(bounds.width as u32, bounds.height as u32)?;
+            let capsule = ui_rect(x - bounds.x, y - bounds.y, width, height);
+            badge.capture_badge(capsule, scale, CAPTURE_ACCENT, 1.25);
+            badge.icon_scaled(
+                ToolbarIcon::Longshot,
+                capsule.x + pad_x,
+                capsule.y + (capsule.height - icon_w) / 2.,
+                icon_scale,
+                CAPTURE_ACCENT,
+            );
+            badge.pixmap(
+                &text,
+                capsule.x + pad_x + icon_w + icon_gap,
+                capsule.y + (capsule.height - f64::from(text.height())) / 2.,
+            );
+            composite_image(image, &badge.image(), bounds.x as i32, bounds.y as i32);
+        }
+        Ok(())
+    }
+    fn paint_controls(&self, image: &mut CapturedImage, monitor: Rect) -> Result<()> {
         let scale = self.scale_at(Point {
             x: monitor.x,
             y: monitor.y,
         });
-        let local = ui_rect(
-            rect.x - monitor.x,
-            rect.y - monitor.y,
-            rect.width,
-            rect.height,
-        );
-        let editing = self.editing.phase == CapturePhase::Editing;
-        let stroke = (if editing { 2.5 } else { 3. }) * scale;
-        let half = stroke / 2.;
-        for edge in [
-            ui_rect(local.x - half, local.y - half, local.width + stroke, stroke),
-            ui_rect(
-                local.x - half,
-                local.y + local.height - half,
-                local.width + stroke,
-                stroke,
-            ),
-            ui_rect(
-                local.x - half,
-                local.y + half,
-                stroke,
-                (local.height - stroke).max(0.),
-            ),
-            ui_rect(
-                local.x + local.width - half,
-                local.y + half,
-                stroke,
-                (local.height - stroke).max(0.),
-            ),
-        ] {
-            fill_ui_rect(image, edge, 0xff1677ff);
-        }
-        if editing {
-            let diameter = (14. * scale).ceil() as u32;
-            let center = f64::from(diameter) / 2.;
-            let mut handle = UiCanvas::new(diameter, diameter)?;
-            handle.circle(center, center, 5. * scale, 0xff1677ff, None);
-            handle.circle(
-                center,
-                center,
-                5. * scale,
-                0xffffffff,
-                Some(1.5 * scale as f32),
+        if let Some(rect) = self.selection {
+            let local = ui_rect(
+                rect.x - monitor.x,
+                rect.y - monitor.y,
+                rect.width,
+                rect.height,
             );
-            let handle = handle.image();
-            for point in self.handles() {
-                composite_image(
-                    image,
-                    &handle,
-                    (point.x - monitor.x - center).round() as i32,
-                    (point.y - monitor.y - center).round() as i32,
+            let editing = self.editing.phase == CapturePhase::Editing;
+            let stroke = (if editing { 2.0 } else { 2.5 }) * scale;
+            let half = stroke / 2.;
+            for edge in [
+                ui_rect(local.x - half, local.y - half, local.width + stroke, stroke),
+                ui_rect(
+                    local.x - half,
+                    local.y + local.height - half,
+                    local.width + stroke,
+                    stroke,
+                ),
+                ui_rect(
+                    local.x - half,
+                    local.y + half,
+                    stroke,
+                    (local.height - stroke).max(0.),
+                ),
+                ui_rect(
+                    local.x + local.width - half,
+                    local.y + half,
+                    stroke,
+                    (local.height - stroke).max(0.),
+                ),
+            ] {
+                fill_ui_rect(image, edge, CAPTURE_ACCENT);
+            }
+            if editing {
+                let diameter = (14. * scale).ceil() as u32;
+                let center = f64::from(diameter) / 2.;
+                let mut handle = UiCanvas::new(diameter, diameter)?;
+                handle.circle(center, center, 4.8 * scale, CAPTURE_ACCENT, None);
+                handle.circle(
+                    center,
+                    center,
+                    4.8 * scale,
+                    CAPTURE_PANEL_BG,
+                    Some((1.6 * scale) as f32),
                 );
-            }
-        }
-        if let Some(editor) = &self.editing.text
-            && let Some(mark) = self.editing.scene.mark(editor.mark_id)
-            && let MarkKind::Text { position, .. } = &mark.kind
-        {
-            let x = local.x + position.x + 3.;
-            let y = local.y + position.y + 3.;
-            fill_ui_rect(image, ui_rect(x, y, 1.5, mark.style.font.size), 0xff1677ff);
-        }
-        let label = format!(
-            "{},{}  {} × {} px",
-            rect.x as i32, rect.y as i32, rect.width as u32, rect.height as u32
-        );
-        let text = render_ui_text(&label, 15.5 * scale, true, 0xffffffff)?;
-        let width = f64::from(text.width()) + 24. * scale;
-        let height = (f64::from(text.height()) + 14. * scale).max(36. * scale);
-        let x = local.x.clamp(
-            4. * scale,
-            (monitor.width - width - 4. * scale).max(4. * scale),
-        );
-        let y = if local.y >= height + 8. * scale {
-            local.y - height - 6. * scale
-        } else {
-            local.y + 10. * scale
-        };
-        if rect.intersection(monitor).is_some()
-            && let Some(bounds) = local_canvas_bounds(
-                &[ui_rect(x, y, width, height)],
-                ui_rect(0., 0., monitor.width, monitor.height),
-                scale,
-            )
-        {
-            let mut badge = UiCanvas::new(bounds.width as u32, bounds.height as u32)?;
-            let capsule = ui_rect(x - bounds.x, y - bounds.y, width, height);
-            badge.rounded(capsule, height / 2., 0xf218191c, None);
-            badge.rounded(capsule, height / 2., 0xff383c47, Some(scale as f32));
-            badge.centered(&text, capsule);
-            composite_image(image, &badge.image(), bounds.x as i32, bounds.y as i32);
-        }
-        if !self.passive
-            && let Some((bar, properties)) = self.toolbar()
-            && bar.intersection(monitor).is_some()
-        {
-            let scale = self.ui_scale();
-            let tooltip = if let Some(tool) = self.tool_at(self.cursor) {
-                let text = render_ui_text(tool.title(), 16. * scale, true, 0xffffffff)?;
-                let bounds = tooltip_bounds(
-                    &text,
-                    Point {
-                        x: self.cursor.x,
-                        y: bar.y,
-                    },
-                    scale,
-                    monitor,
-                );
-                Some((text, bounds))
-            } else {
-                None
-            };
-            let mut parts = vec![bar];
-            if self.styles_visible() {
-                parts.push(properties);
-            }
-            if let Some((_, bounds)) = &tooltip {
-                parts.push(*bounds);
-            }
-            let bounds = local_canvas_bounds(&parts, monitor, 6. * scale)
-                .context("Capture toolbar is outside its monitor")?;
-            let mut ui = UiCanvas::new(bounds.width as u32, bounds.height as u32)?;
-            let offset = |r: Rect| ui_rect(r.x - bounds.x, r.y - bounds.y, r.width, r.height);
-            ui.panel(offset(bar));
-            for (index, tool) in CAPTURE_TOOLS.iter().enumerate() {
-                let cell = self.tool_rect(bar, index);
-                let selected = self.editing.tool == Some(*tool)
-                    || (*tool == ToolbarIcon::Rectangle
-                        && self.editing.tool == Some(ToolbarIcon::Rounded));
-                let pressed =
-                    self.editing.pressed_tool == Some(*tool) && cell.contains(self.cursor);
-                if selected || cell.contains(self.cursor) {
-                    ui.rounded(
-                        offset(cell),
-                        6. * scale,
-                        if pressed {
-                            0xffcbd5e1
-                        } else if selected {
-                            0xffdbeafe
-                        } else {
-                            0xffe2e8f0
-                        },
-                        None,
+                let handle = handle.image();
+                for point in self.handles() {
+                    composite_image(
+                        image,
+                        &handle,
+                        (point.x - monitor.x - center).round() as i32,
+                        (point.y - monitor.y - center).round() as i32,
                     );
                 }
-                ui.icon_scaled(
-                    *tool,
-                    cell.x - bounds.x + 8. * scale,
-                    cell.y - bounds.y + 8. * scale,
-                    scale,
-                    if selected || *tool == ToolbarIcon::Copy {
-                        0xff1677ff
-                    } else {
-                        0xff334155
-                    },
+            }
+            if let Some(editor) = &self.editing.text
+                && let Some(mark) = self.editing.scene.mark(editor.mark_id)
+                && let MarkKind::Text { position, .. } = &mark.kind
+            {
+                let x = local.x + position.x + 3.;
+                let y = local.y + position.y + 3.;
+                fill_ui_rect(
+                    image,
+                    ui_rect(x, y, 1.5, mark.style.font.size),
+                    CAPTURE_ACCENT,
                 );
             }
-            if self.styles_visible() {
-                ui.panel(offset(properties));
-                for index in 0..16 {
-                    let cell = offset(self.style_rect(properties, index));
-                    let (x, y) = (cell.x, cell.y);
-                    let pressed = self.editing.pressed_style == Some(index)
-                        && self.style_at(self.cursor) == Some(index);
-                    if self.style_at(self.cursor) == Some(index) {
-                        ui.rounded(
-                            cell,
-                            5. * scale,
-                            if self.editing.pressed_style == Some(index) {
-                                0xffcbd5e1
-                            } else {
-                                0xffe2e8f0
-                            },
-                            None,
-                        );
+            let toolbar_layout = (!self.passive)
+                .then(|| self.toolbar_layout())
+                .flatten()
+                .filter(|layout| layout.bar.intersection(monitor).is_some());
+
+            let size_label = format!("{} × {} px", rect.width as u32, rect.height as u32);
+            let coord_label = format!("({}, {})", rect.x as i32, rect.y as i32);
+            let size_text = render_ui_text(&size_label, 13.5 * scale, true, CAPTURE_TEXT_PRIMARY)?;
+            let coord_text =
+                render_ui_text(&coord_label, 12.5 * scale, false, CAPTURE_TEXT_SECONDARY)?;
+            let dot_area = 12. * scale;
+            let text_gap = 7. * scale;
+            let pad_x = 10. * scale;
+            let width = pad_x * 2.
+                + dot_area
+                + f64::from(size_text.width())
+                + text_gap
+                + f64::from(coord_text.width());
+            let height = (f64::from(size_text.height().max(coord_text.height())) + 12. * scale)
+                .max(30. * scale);
+            let x = local.x.clamp(
+                4. * scale,
+                (monitor.width - width - 4. * scale).max(4. * scale),
+            );
+            let above_y = local.y - height - 6. * scale;
+            let inside_y = local.y + 8. * scale;
+            let mut y = if above_y >= 4. * scale {
+                above_y
+            } else {
+                inside_y
+            };
+            if let Some(layout) = &toolbar_layout {
+                let badge_global = ui_rect(monitor.x + x, monitor.y + y, width, height);
+                let collides = |candidate: Rect| {
+                    candidate.intersection(layout.bar).is_some()
+                        || layout
+                            .more
+                            .is_some_and(|m| candidate.intersection(m).is_some())
+                        || (self.styles_visible()
+                            && candidate.intersection(layout.properties).is_some())
+                };
+                if collides(badge_global) {
+                    let alt_inside = ui_rect(monitor.x + x, monitor.y + inside_y, width, height);
+                    let below_y = local.y + local.height + 6. * scale;
+                    let alt_below = ui_rect(monitor.x + x, monitor.y + below_y, width, height);
+                    if inside_y + height + 4. * scale <= monitor.height && !collides(alt_inside) {
+                        y = inside_y;
+                    } else if below_y + height + 4. * scale <= monitor.height
+                        && !collides(alt_below)
+                    {
+                        y = below_y;
                     }
-                    if index < 4 {
-                        let tool = [
-                            ToolbarIcon::Rectangle,
-                            ToolbarIcon::Rounded,
-                            ToolbarIcon::Circle,
-                            ToolbarIcon::Fill,
-                        ][index];
-                        let active = if index == 3 {
-                            self.editing.style.fill
-                        } else {
-                            self.editing.tool == Some(tool)
-                        };
-                        if active && !pressed {
-                            ui.rounded(cell, 5. * scale, 0xffdbeafe, None);
+                }
+            }
+            if rect.intersection(monitor).is_some()
+                && let Some(bounds) = local_canvas_bounds(
+                    &[ui_rect(x, y, width, height)],
+                    ui_rect(0., 0., monitor.width, monitor.height),
+                    4. * scale,
+                )
+            {
+                let mut badge = UiCanvas::new(bounds.width as u32, bounds.height as u32)?;
+                let capsule = ui_rect(x - bounds.x, y - bounds.y, width, height);
+                badge.capture_badge(capsule, scale, CAPTURE_BORDER, 1.0);
+                badge.circle(
+                    capsule.x + pad_x + 3. * scale,
+                    capsule.y + capsule.height / 2.,
+                    3. * scale,
+                    CAPTURE_ACCENT,
+                    None,
+                );
+                let size_x = capsule.x + pad_x + dot_area;
+                badge.pixmap(
+                    &size_text,
+                    size_x,
+                    capsule.y + (capsule.height - f64::from(size_text.height())) / 2.,
+                );
+                badge.pixmap(
+                    &coord_text,
+                    size_x + f64::from(size_text.width()) + text_gap,
+                    capsule.y + (capsule.height - f64::from(coord_text.height())) / 2.,
+                );
+                composite_image(image, &badge.image(), bounds.x as i32, bounds.y as i32);
+            }
+            if let Some(layout) = toolbar_layout {
+                let scale = layout.scale;
+                let mut stack_top = layout.bar.y;
+                let mut stack_bottom = layout.bar.y + layout.bar.height;
+                if let Some(more) = layout.more {
+                    stack_top = stack_top.min(more.y);
+                    stack_bottom = stack_bottom.max(more.y + more.height);
+                }
+                if self.styles_visible() {
+                    stack_top = stack_top.min(layout.properties.y);
+                    stack_bottom = stack_bottom.max(layout.properties.y + layout.properties.height);
+                }
+                let tooltip = if let Some((item, button_rect)) = layout.hovered_item(self.cursor) {
+                    let text = render_ui_text(
+                        &self.capture_item_tooltip(item),
+                        13.5 * scale,
+                        true,
+                        CAPTURE_TEXT_PRIMARY,
+                    )?;
+                    let bounds = capture_tooltip_bounds(
+                        &text,
+                        button_rect,
+                        stack_top,
+                        stack_bottom,
+                        scale,
+                        monitor,
+                    );
+                    Some((text, bounds))
+                } else {
+                    None
+                };
+                let mut parts = vec![layout.bar];
+                if let Some(more) = layout.more {
+                    parts.push(more);
+                }
+                if self.styles_visible() {
+                    parts.push(layout.properties);
+                }
+                if let Some((_, bounds)) = &tooltip {
+                    parts.push(*bounds);
+                }
+                let bounds = local_canvas_bounds(&parts, monitor, 6. * scale)
+                    .context("Capture toolbar is outside its monitor")?;
+                let mut ui = UiCanvas::new(bounds.width as u32, bounds.height as u32)?;
+                let offset = |r: Rect| ui_rect(r.x - bounds.x, r.y - bounds.y, r.width, r.height);
+                let offset_divider = |d: CaptureDivider| CaptureDivider {
+                    x: d.x - bounds.x,
+                    y0: d.y0 - bounds.y,
+                    y1: d.y1 - bounds.y,
+                };
+                let btn_radius = CAPTURE_CONTROL_RADIUS * scale;
+
+                ui.capture_panel(offset(layout.bar), scale);
+                for &divider in &layout.bar_dividers {
+                    ui.capture_divider(offset_divider(divider), scale);
+                }
+                let more_tool_active = self.editing.tool.is_some_and(is_more_annotation);
+                for &(item, raw_cell) in &layout.bar_items {
+                    let cell = offset(raw_cell);
+                    let hovered = raw_cell.contains(self.cursor);
+                    match item {
+                        CaptureBarItem::More => {
+                            let selected = self.editing.more_open || more_tool_active;
+                            let pressed = self.editing.pressed_more && hovered;
+                            let bg = if selected {
+                                Some(if pressed {
+                                    CAPTURE_SELECTED_PRESSED
+                                } else if hovered {
+                                    CAPTURE_SELECTED_HOVER
+                                } else {
+                                    CAPTURE_SELECTED_BG
+                                })
+                            } else if pressed {
+                                Some(CAPTURE_PRESSED_BG)
+                            } else if hovered {
+                                Some(CAPTURE_MID_BG)
+                            } else {
+                                None
+                            };
+                            if let Some(color) = bg {
+                                ui.rounded(cell, btn_radius, color, None);
+                            }
+                            ui.more_dots_icon(
+                                cell,
+                                scale,
+                                if selected {
+                                    CAPTURE_ACCENT
+                                } else {
+                                    CAPTURE_TEXT_PRIMARY
+                                },
+                            );
                         }
-                        ui.icon_scaled(
-                            tool,
-                            x + 4. * scale,
-                            y + 4. * scale,
-                            scale,
-                            if active { 0xff1677ff } else { 0xff334155 },
-                        );
-                    } else if index < 9 {
-                        let width = WIDTHS[index - 4];
-                        if width == self.editing.style.width && !pressed {
-                            ui.rounded(cell, 5. * scale, 0xffdbeafe, None);
-                        }
-                        ui.centered(
-                            &render_ui_text(
-                                &format!("{}", width as u32),
-                                15. * scale,
+                        CaptureBarItem::Tool(ToolbarIcon::Longshot) => {
+                            let pressed =
+                                self.editing.pressed_tool == Some(ToolbarIcon::Longshot) && hovered;
+                            let bg = if pressed {
+                                CAPTURE_SELECTED_PRESSED
+                            } else if hovered {
+                                CAPTURE_SELECTED_BG
+                            } else {
+                                CAPTURE_SIDEBAR_BG
+                            };
+                            let border = if hovered || pressed {
+                                CAPTURE_ACCENT
+                            } else {
+                                CAPTURE_BORDER
+                            };
+                            ui.rounded(cell, btn_radius, bg, None);
+                            let inset = 0.5 * scale;
+                            ui.rounded(
+                                ui_rect(
+                                    cell.x + inset,
+                                    cell.y + inset,
+                                    (cell.width - inset * 2.).max(0.),
+                                    (cell.height - inset * 2.).max(0.),
+                                ),
+                                (btn_radius - inset).max(0.),
+                                border,
+                                Some(scale as f32),
+                            );
+                            let icon_scale = 0.68 * scale;
+                            let icon_w = 24. * icon_scale;
+                            let label_pix =
+                                render_ui_text("长截图", 13. * scale, true, CAPTURE_TEXT_PRIMARY)?;
+                            let key_pix = render_ui_text(
+                                "L",
+                                11. * scale,
                                 true,
-                                0xff334155,
-                            )?,
-                            cell,
-                        );
-                    } else {
-                        let color = COLORS[index - 9];
-                        ui.circle(x + 16. * scale, y + 16. * scale, 10. * scale, color, None);
-                        ui.circle(
-                            x + 16. * scale,
-                            y + 16. * scale,
-                            10. * scale,
-                            0xff94a3b8,
-                            Some(0.8 * scale as f32),
-                        );
-                        if color == self.editing.style.argb {
-                            ui.circle(
-                                x + 16. * scale,
-                                y + 16. * scale,
-                                13.5 * scale,
-                                0xff1677ff,
-                                Some(2. * scale as f32),
+                                if hovered || pressed {
+                                    CAPTURE_ACCENT
+                                } else {
+                                    CAPTURE_TEXT_SECONDARY
+                                },
+                            )?;
+                            let gap_icon = 4. * scale;
+                            let gap_key = 5. * scale;
+                            let key_w = (f64::from(key_pix.width()) + 10. * scale).max(18. * scale);
+                            let key_h = (f64::from(key_pix.height()) + 5. * scale).max(18. * scale);
+                            let content_w =
+                                icon_w + gap_icon + f64::from(label_pix.width()) + gap_key + key_w;
+                            let start_x = cell.x + ((cell.width - content_w) / 2.).max(4. * scale);
+                            ui.icon_scaled(
+                                ToolbarIcon::Longshot,
+                                start_x,
+                                cell.y + (cell.height - icon_w) / 2.,
+                                icon_scale,
+                                CAPTURE_ACCENT,
+                            );
+                            let label_x = start_x + icon_w + gap_icon;
+                            ui.pixmap(
+                                &label_pix,
+                                label_x,
+                                cell.y + (cell.height - f64::from(label_pix.height())) / 2.,
+                            );
+                            let key_rect = ui_rect(
+                                label_x + f64::from(label_pix.width()) + gap_key,
+                                cell.y + (cell.height - key_h) / 2.,
+                                key_w,
+                                key_h,
+                            );
+                            ui.rounded(
+                                key_rect,
+                                4. * scale,
+                                if hovered || pressed {
+                                    CAPTURE_SELECTED_HOVER
+                                } else {
+                                    CAPTURE_MID_BG
+                                },
+                                None,
+                            );
+                            ui.rounded(
+                                key_rect,
+                                4. * scale,
+                                CAPTURE_BORDER,
+                                Some((0.9 * scale) as f32),
+                            );
+                            ui.centered(&key_pix, key_rect);
+                        }
+                        CaptureBarItem::Tool(ToolbarIcon::Copy) => {
+                            let pressed =
+                                self.editing.pressed_tool == Some(ToolbarIcon::Copy) && hovered;
+                            let bg = if pressed {
+                                CAPTURE_ACCENT_PRESSED
+                            } else if hovered {
+                                CAPTURE_ACCENT_HOVER
+                            } else {
+                                CAPTURE_ACCENT
+                            };
+                            ui.rounded(cell, btn_radius, bg, None);
+                            let icon_scale = 0.78 * scale;
+                            let icon_size = 24. * icon_scale;
+                            ui.icon_scaled(
+                                ToolbarIcon::Copy,
+                                cell.x + (cell.width - icon_size) / 2.,
+                                cell.y + (cell.height - icon_size) / 2.,
+                                icon_scale,
+                                CAPTURE_PANEL_BG,
+                            );
+                        }
+                        CaptureBarItem::Tool(ToolbarIcon::Cancel) => {
+                            let pressed =
+                                self.editing.pressed_tool == Some(ToolbarIcon::Cancel) && hovered;
+                            if pressed {
+                                ui.rounded(cell, btn_radius, CAPTURE_DANGER_PRESSED, None);
+                            } else if hovered {
+                                ui.rounded(cell, btn_radius, CAPTURE_DANGER_HOVER, None);
+                            }
+                            let icon_scale = 0.78 * scale;
+                            let icon_size = 24. * icon_scale;
+                            ui.icon_scaled(
+                                ToolbarIcon::Cancel,
+                                cell.x + (cell.width - icon_size) / 2.,
+                                cell.y + (cell.height - icon_size) / 2.,
+                                icon_scale,
+                                CAPTURE_DANGER,
+                            );
+                        }
+                        CaptureBarItem::Tool(tool) => {
+                            let selected = self.editing.tool == Some(tool)
+                                || (tool == ToolbarIcon::Rectangle
+                                    && self.editing.tool == Some(ToolbarIcon::Rounded));
+                            let pressed = self.editing.pressed_tool == Some(tool) && hovered;
+                            let bg = if selected {
+                                Some(if pressed {
+                                    CAPTURE_SELECTED_PRESSED
+                                } else if hovered {
+                                    CAPTURE_SELECTED_HOVER
+                                } else {
+                                    CAPTURE_SELECTED_BG
+                                })
+                            } else if pressed {
+                                Some(CAPTURE_PRESSED_BG)
+                            } else if hovered {
+                                Some(CAPTURE_MID_BG)
+                            } else {
+                                None
+                            };
+                            if let Some(color) = bg {
+                                ui.rounded(cell, btn_radius, color, None);
+                            }
+                            let icon_scale = 0.78 * scale;
+                            let icon_size = 24. * icon_scale;
+                            ui.icon_scaled(
+                                tool,
+                                cell.x + (cell.width - icon_size) / 2.,
+                                cell.y + (cell.height - icon_size) / 2.,
+                                icon_scale,
+                                if selected {
+                                    CAPTURE_ACCENT
+                                } else {
+                                    CAPTURE_TEXT_PRIMARY
+                                },
                             );
                         }
                     }
                 }
+
+                if let Some(more_rect) = layout.more {
+                    ui.capture_panel(offset(more_rect), scale);
+                    for &divider in &layout.more_dividers {
+                        ui.capture_divider(offset_divider(divider), scale);
+                    }
+                    for &(tool, raw_cell) in &layout.more_items {
+                        let cell = offset(raw_cell);
+                        let hovered = raw_cell.contains(self.cursor);
+                        let selected = self.editing.tool == Some(tool);
+                        let pressed = self.editing.pressed_tool == Some(tool) && hovered;
+                        let bg = if selected {
+                            Some(if pressed {
+                                CAPTURE_SELECTED_PRESSED
+                            } else if hovered {
+                                CAPTURE_SELECTED_HOVER
+                            } else {
+                                CAPTURE_SELECTED_BG
+                            })
+                        } else if pressed {
+                            Some(CAPTURE_PRESSED_BG)
+                        } else if hovered {
+                            Some(CAPTURE_MID_BG)
+                        } else {
+                            None
+                        };
+                        if let Some(color) = bg {
+                            ui.rounded(cell, btn_radius, color, None);
+                        }
+                        let fg = if selected {
+                            CAPTURE_ACCENT
+                        } else {
+                            CAPTURE_TEXT_PRIMARY
+                        };
+                        let icon_scale = 0.68 * scale;
+                        let icon_w = 24. * icon_scale;
+                        let label_pix =
+                            render_ui_text(more_tool_label(tool), 12.5 * scale, true, fg)?;
+                        let gap = 4. * scale;
+                        let content_w = icon_w + gap + f64::from(label_pix.width());
+                        let start_x = cell.x + ((cell.width - content_w) / 2.).max(4. * scale);
+                        ui.icon_scaled(
+                            tool,
+                            start_x,
+                            cell.y + (cell.height - icon_w) / 2.,
+                            icon_scale,
+                            fg,
+                        );
+                        ui.pixmap(
+                            &label_pix,
+                            start_x + icon_w + gap,
+                            cell.y + (cell.height - f64::from(label_pix.height())) / 2.,
+                        );
+                    }
+                }
+
+                if self.styles_visible() {
+                    ui.capture_panel(offset(layout.properties), scale);
+                    for &divider in &layout.style_dividers {
+                        ui.capture_divider(offset_divider(divider), scale);
+                    }
+                    for &(index, raw_cell) in &layout.style_items {
+                        let cell = offset(raw_cell);
+                        let hovered = raw_cell.contains(self.cursor);
+                        let pressed = self.editing.pressed_style == Some(index) && hovered;
+                        if index < 4 {
+                            let tool = [
+                                ToolbarIcon::Rectangle,
+                                ToolbarIcon::Rounded,
+                                ToolbarIcon::Circle,
+                                ToolbarIcon::Fill,
+                            ][index];
+                            let active = if index == 3 {
+                                self.editing.style.fill
+                            } else {
+                                self.editing.tool == Some(tool)
+                            };
+                            let bg = if active {
+                                Some(if pressed {
+                                    CAPTURE_SELECTED_PRESSED
+                                } else if hovered {
+                                    CAPTURE_SELECTED_HOVER
+                                } else {
+                                    CAPTURE_SELECTED_BG
+                                })
+                            } else if pressed {
+                                Some(CAPTURE_PRESSED_BG)
+                            } else if hovered {
+                                Some(CAPTURE_MID_BG)
+                            } else {
+                                None
+                            };
+                            if let Some(color) = bg {
+                                ui.rounded(cell, btn_radius, color, None);
+                            }
+                            let icon_scale = 0.68 * scale;
+                            let icon_size = 24. * icon_scale;
+                            ui.icon_scaled(
+                                tool,
+                                cell.x + (cell.width - icon_size) / 2.,
+                                cell.y + (cell.height - icon_size) / 2.,
+                                icon_scale,
+                                if active {
+                                    CAPTURE_ACCENT
+                                } else {
+                                    CAPTURE_TEXT_PRIMARY
+                                },
+                            );
+                        } else if index < 9 {
+                            let width = WIDTHS[index - 4];
+                            let active = width == self.editing.style.width;
+                            let bg = if active {
+                                Some(if pressed {
+                                    CAPTURE_SELECTED_PRESSED
+                                } else if hovered {
+                                    CAPTURE_SELECTED_HOVER
+                                } else {
+                                    CAPTURE_SELECTED_BG
+                                })
+                            } else if pressed {
+                                Some(CAPTURE_PRESSED_BG)
+                            } else if hovered {
+                                Some(CAPTURE_MID_BG)
+                            } else {
+                                None
+                            };
+                            if let Some(color) = bg {
+                                ui.rounded(cell, btn_radius, color, None);
+                            }
+                            ui.centered(
+                                &render_ui_text(
+                                    &format!("{}", width as u32),
+                                    13. * scale,
+                                    true,
+                                    if active {
+                                        CAPTURE_ACCENT
+                                    } else {
+                                        CAPTURE_TEXT_PRIMARY
+                                    },
+                                )?,
+                                cell,
+                            );
+                        } else {
+                            if pressed {
+                                ui.rounded(cell, btn_radius, CAPTURE_PRESSED_BG, None);
+                            } else if hovered {
+                                ui.rounded(cell, btn_radius, CAPTURE_MID_BG, None);
+                            }
+                            let color = COLORS[index - 9];
+                            let cx = cell.x + cell.width / 2.;
+                            let cy = cell.y + cell.height / 2.;
+                            ui.circle(cx, cy, 8.2 * scale, color, None);
+                            ui.circle(
+                                cx,
+                                cy,
+                                8.2 * scale,
+                                CAPTURE_SWATCH_BORDER,
+                                Some((0.9 * scale) as f32),
+                            );
+                            if color == self.editing.style.argb {
+                                ui.circle(
+                                    cx,
+                                    cy,
+                                    11. * scale,
+                                    CAPTURE_ACCENT,
+                                    Some((1.8 * scale) as f32),
+                                );
+                            }
+                        }
+                    }
+                }
+                if let Some((text, rect)) = tooltip {
+                    ui.capture_tooltip_box(&text, offset(rect), scale);
+                }
+                composite_image(
+                    image,
+                    &ui.image(),
+                    (bounds.x - monitor.x) as i32,
+                    (bounds.y - monitor.y) as i32,
+                );
             }
-            if let Some((text, rect)) = tooltip {
-                ui.tooltip_box(&text, offset(rect), scale);
-            }
-            composite_image(
-                image,
-                &ui.image(),
-                (bounds.x - monitor.x) as i32,
-                (bounds.y - monitor.y) as i32,
-            );
         }
+        self.paint_longshot_hint(image, monitor, scale)?;
         Ok(())
     }
 }
@@ -3849,6 +5113,7 @@ unsafe extern "system" fn overlay_proc(
                     let cursor = if state.editing.phase == CapturePhase::Selecting {
                         IDC_CROSS
                     } else if state.tool_at(state.cursor).is_some()
+                        || state.more_toggle_at(state.cursor)
                         || state.style_at(state.cursor).is_some()
                     {
                         IDC_HAND
@@ -4029,25 +5294,7 @@ unsafe extern "system" fn overlay_proc(
                         return Ok(true);
                     }
                     if state.editing.phase == CapturePhase::Selecting {
-                        if let Some(origin) = state.origin.take() {
-                            if (origin.x - state.cursor.x).hypot(origin.y - state.cursor.y) > 3. {
-                                state.selection = Some(state.shape.constrain(origin, state.cursor));
-                            }
-                            if let SelectionShape::Polygon(points) = &state.shape
-                                && let Some(first) = points.first().copied()
-                                && points.len() > 2
-                            {
-                                let (mut min, mut max) = (first, first);
-                                for p in points {
-                                    min.x = min.x.min(p.x);
-                                    min.y = min.y.min(p.y);
-                                    max.x = max.x.max(p.x);
-                                    max.y = max.y.max(p.y);
-                                }
-                                state.selection = Some(Rect::from_points(min, max));
-                            }
-                            state.enter_editing(virtual_desktop());
-                        }
+                        complete = state.release_selection(virtual_desktop());
                     } else {
                         state.drag_mark(point);
                         state.commit_mark_drag();
@@ -4103,12 +5350,15 @@ unsafe extern "system" fn overlay_proc(
                     }
                 }
                 WM_KEYDOWN => {
-                    let control = GetKeyState(VK_CONTROL.0 as i32) < 0;
-                    let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
-                    match state.key_down(
+                    let flags = KeyFlags {
+                        control: GetKeyState(VK_CONTROL.0 as i32) < 0,
+                        shift: GetKeyState(VK_SHIFT.0 as i32) < 0,
+                        alt: GetKeyState(VK_MENU.0 as i32) < 0,
+                        repeat: is_key_repeat(lparam),
+                    };
+                    match state.handle_key_down(
                         wparam.0 as u16,
-                        control,
-                        shift,
+                        flags,
                         virtual_desktop(),
                         &SELECTION_HISTORY,
                     ) {
@@ -4138,6 +5388,7 @@ unsafe extern "system" fn overlay_proc(
                         release_capture = true;
                         state.editing.scene.clear_selection();
                         state.editing.tool = None;
+                        state.editing.more_open = false;
                         state.redraw();
                     }
                 }
@@ -4216,22 +5467,17 @@ fn draw_pixel_label(
     top: i32,
     scale: f64,
 ) -> Result<()> {
-    let text = render_ui_text(label, 15.5 * scale, true, 0xffffffff)?;
-    let width = (f64::from(text.width()) + 24. * scale).ceil() as u32;
-    let height = (f64::from(text.height()) + 14. * scale)
-        .max(36. * scale)
-        .ceil() as u32;
-    let left = left.clamp(0, image.width.saturating_sub(width) as i32);
-    let top = top.clamp(0, image.height.saturating_sub(height) as i32);
+    let text = render_ui_text(label, 13.5 * scale, true, CAPTURE_TEXT_PRIMARY)?;
+    let pad = (3. * scale).ceil();
+    let card_w = f64::from(text.width()) + 20. * scale;
+    let card_h = (f64::from(text.height()) + 12. * scale).max(30. * scale);
+    let width = (card_w + pad * 2.).ceil() as u32;
+    let height = (card_h + pad * 2. + 2. * scale).ceil() as u32;
+    let left = (left - pad as i32).clamp(0, image.width.saturating_sub(width) as i32);
+    let top = (top - pad as i32).clamp(0, image.height.saturating_sub(height) as i32);
     let mut ui = UiCanvas::new(width, height)?;
-    let rect = ui_rect(
-        0.5 * scale,
-        0.5 * scale,
-        f64::from(width) - scale,
-        f64::from(height) - scale,
-    );
-    ui.rounded(rect, 8. * scale, 0xf218191c, None);
-    ui.rounded(rect, 8. * scale, 0xff383c47, Some(scale as f32));
+    let rect = ui_rect(pad, pad, card_w, card_h);
+    ui.capture_badge(rect, scale, CAPTURE_BORDER, 1.0);
     ui.centered(&text, rect);
     composite_image(image, &ui.image(), left, top);
     Ok(())
@@ -4546,6 +5792,7 @@ mod tests {
             },
             events: Vec::new(),
             finished: false,
+            longshot_on_release: false,
             had_menu: false,
             wake: None,
             passive: false,
@@ -4737,27 +5984,59 @@ mod tests {
     }
 
     #[test]
-    fn longshot_shortcut_requires_editing_without_modifiers_or_text_input() {
+    fn longshot_shortcut_supports_select_then_l_and_l_then_select_without_repeat_or_modifiers()
+    -> Result<()> {
         let desktop = ui_rect(0., 0., 1000., 700.);
-        let mut state = test_state(desktop);
         let history = SelectionHistory::default();
-        assert!(
-            state
-                .key_down(0x4c, false, false, desktop, &history)
-                .is_none()
+        let previous = ui_rect(10., 10., 120., 80.);
+        history.remember(&selected_event(previous, CaptureAction::Copy));
+
+        // Sequence 1: Ctrl+1 -> drag & release -> press L
+        let mut state = test_state(desktop);
+        state.selection = None;
+        state.origin = Some(Point { x: 100., y: 100. });
+        state.cursor = Point { x: 360., y: 260. };
+        assert_eq!(state.release_selection(desktop), None);
+        assert_eq!(state.editing.phase, CapturePhase::Editing);
+        assert_eq!(state.selection, Some(ui_rect(100., 100., 260., 160.)));
+        assert_eq!(state.longshot_hint_text(), None);
+        assert_eq!(
+            state.handle_key_down(
+                0x4c,
+                KeyFlags {
+                    repeat: true,
+                    ..Default::default()
+                },
+                desktop,
+                &history,
+            ),
+            None
         );
-        state.enter_editing(desktop);
-        assert!(matches!(
+        for flags in [
+            KeyFlags {
+                control: true,
+                ..Default::default()
+            },
+            KeyFlags {
+                shift: true,
+                ..Default::default()
+            },
+            KeyFlags {
+                control: true,
+                shift: true,
+                ..Default::default()
+            },
+            KeyFlags {
+                alt: true,
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(state.handle_key_down(0x4c, flags, desktop, &history), None);
+        }
+        assert_eq!(
             state.key_down(0x4c, false, false, desktop, &history),
             Some(CaptureKey::Image(CaptureAction::Longshot))
-        ));
-        for (control, shift) in [(true, false), (false, true), (true, true)] {
-            assert!(
-                state
-                    .key_down(0x4c, control, shift, desktop, &history)
-                    .is_none()
-            );
-        }
+        );
         state.editing.scene.add(
             MarkKind::Text {
                 position: Point { x: 20., y: 20. },
@@ -4766,12 +6045,110 @@ mod tests {
             },
             MarkStyle::default(),
         );
-        assert!(state.edit_text_at(Point { x: 20., y: 20. }));
-        assert!(
-            state
-                .key_down(0x4c, false, false, desktop, &history)
-                .is_none()
+        // The mark is relative to the selection, while clicks use desktop coordinates.
+        assert!(state.edit_text_at(Point { x: 120., y: 120. }));
+        assert_eq!(state.key_down(0x4c, false, false, desktop, &history), None);
+
+        // Sequence 2: Ctrl+1 -> press L -> drag & release enters longshot directly
+        let hovered = ui_rect(500., 200., 240., 180.);
+        let mut armed = test_state(desktop);
+        armed.selection = Some(hovered);
+        armed.shape = SelectionShape::Rounded { radius: 12. };
+        assert!(!is_key_repeat(LPARAM(0)));
+        assert!(is_key_repeat(LPARAM(1 << 30)));
+        for flags in [
+            KeyFlags {
+                control: true,
+                ..Default::default()
+            },
+            KeyFlags {
+                shift: true,
+                ..Default::default()
+            },
+            KeyFlags {
+                control: true,
+                shift: true,
+                ..Default::default()
+            },
+            KeyFlags {
+                alt: true,
+                ..Default::default()
+            },
+            KeyFlags {
+                repeat: true,
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(armed.handle_key_down(0x4c, flags, desktop, &history), None);
+            assert!(!armed.longshot_on_release);
+            assert!(matches!(armed.shape, SelectionShape::Rounded { .. }));
+        }
+        assert_eq!(
+            armed.key_down(0x4c, false, false, desktop, &history),
+            Some(CaptureKey::Handled)
         );
+        assert!(armed.longshot_on_release);
+        assert!(matches!(armed.shape, SelectionShape::Rectangle));
+        assert_eq!(armed.editing.phase, CapturePhase::Selecting);
+        assert_eq!(armed.selection, Some(hovered));
+        assert!(armed.events.is_empty());
+        assert!(!armed.finished);
+        assert_eq!(armed.longshot_hint_text(), Some(LONGSHOT_SELECT_HINT));
+        // Auto-repeat L while selecting must never confirm.
+        assert_eq!(
+            armed.handle_key_down(
+                0x4c,
+                KeyFlags {
+                    repeat: true,
+                    ..Default::default()
+                },
+                desktop,
+                &history,
+            ),
+            None
+        );
+        assert_eq!(armed.editing.phase, CapturePhase::Selecting);
+        assert!(armed.events.is_empty());
+        // Esc still cancels after arming longshot.
+        assert_eq!(
+            armed.key_down(VK_ESCAPE.0, false, false, desktop, &history),
+            Some(CaptureKey::Cancel)
+        );
+
+        armed.origin = Some(Point { x: 40., y: 50. });
+        armed.cursor = Point { x: 240., y: 200. };
+        assert_eq!(
+            armed.release_selection(desktop),
+            Some(CaptureAction::Longshot)
+        );
+        assert_eq!(armed.editing.phase, CapturePhase::Editing);
+        assert_eq!(armed.selection, Some(ui_rect(40., 50., 200., 150.)));
+        assert_eq!(armed.longshot_hint_text(), None);
+
+        // Status hint paints onto the overlay frame without polluting the captured image.
+        let virtual_bounds = virtual_desktop();
+        let monitor_rect = ui_rect(
+            virtual_bounds.x,
+            virtual_bounds.y,
+            virtual_bounds.width.clamp(1., 600.),
+            virtual_bounds.height.clamp(1., 400.),
+        );
+        let mut paint_state = test_state(monitor_rect);
+        paint_state.selection = None;
+        paint_state.longshot_on_release = true;
+        let mut frame = CapturedImage {
+            width: monitor_rect.width as u32,
+            height: monitor_rect.height as u32,
+            pixels: vec![0; (monitor_rect.width * monitor_rect.height) as usize * 4],
+        };
+        paint_state.paint_controls(&mut frame, monitor_rect)?;
+        if monitor_rect.width >= 320. && monitor_rect.height >= 80. {
+            assert!(frame.pixels.iter().any(|&channel| channel != 0));
+        }
+        paint_state.selection = Some(monitor_rect);
+        let (captured, _) = paint_state.selection_image(false)?;
+        assert!(captured.pixels.iter().all(|&channel| channel == 17));
+        Ok(())
     }
 
     #[test]
@@ -5386,9 +6763,8 @@ mod tests {
         let mut state = test_state(ui_rect(-1600., -200., 1600., 1000.));
         state.selection = Some(ui_rect(-1200., 100., 500., 200.));
         state.editing.phase = CapturePhase::Editing;
-        let (bar, _) = state.toolbar().unwrap();
-        let pen = center(state.tool_rect(bar, 2));
-        let save = center(state.tool_rect(bar, 14));
+        let pen = center(state.tool_rect_for(ToolbarIcon::Pen).unwrap());
+        let save = center(state.tool_rect_for(ToolbarIcon::Save).unwrap());
         assert!(state.press_control(pen));
         assert_eq!(state.editing.tool, None);
         assert!(state.events.is_empty());
@@ -5411,7 +6787,7 @@ mod tests {
         assert_eq!(state.editing.style.argb, COLORS[0]);
         assert_eq!(state.release_control(color), (true, None));
         assert_eq!(state.editing.style.argb, COLORS[1]);
-        let save = center(state.tool_rect(bar, 14));
+        let save = center(state.tool_rect_for(ToolbarIcon::Save).unwrap());
         assert!(state.press_control(save));
         state.cancel_pointer();
         assert_eq!(state.release_control(save), (false, None));
@@ -5483,8 +6859,7 @@ mod tests {
         std::mem::forget(window);
         let save = {
             let state = state.borrow();
-            let (bar, _) = state.toolbar().unwrap();
-            center(state.tool_rect(bar, 14))
+            center(state.tool_rect_for(ToolbarIcon::Save).unwrap())
         };
         let mut client = POINT {
             x: save.x.round() as i32,
@@ -6134,6 +7509,388 @@ mod tests {
         composite_image(&mut image, &overlay, 0, 0);
         assert_eq!(&image.pixels[..4], &[10, 20, 30, 255]);
         assert_eq!(&image.pixels[4..], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn capture_toolbar_groups_promote_longshot_and_keep_all_tools_reachable() {
+        let monitor = ui_rect(0., 0., 1920., 1080.);
+        let mut state = test_state(monitor);
+        state.selection = Some(ui_rect(260., 180., 760., 360.));
+        state.enter_editing(monitor);
+
+        let layout = state.toolbar_layout().unwrap();
+        assert_eq!(layout.bar_dividers.len(), 3);
+        assert!(layout.bar.width / layout.scale < 620.);
+        assert!(layout.bar.intersection(state.selection.unwrap()).is_none());
+
+        let pen_rect = layout.tool_rect(ToolbarIcon::Pen).unwrap();
+        let longshot_rect = layout.tool_rect(ToolbarIcon::Longshot).unwrap();
+        let copy_rect = layout.tool_rect(ToolbarIcon::Copy).unwrap();
+        assert!(longshot_rect.width > pen_rect.width * 2.5);
+        assert!(copy_rect.width > pen_rect.width);
+        assert!(
+            state
+                .capture_item_tooltip(CaptureBarItem::Tool(ToolbarIcon::Longshot))
+                .contains("(L)")
+        );
+        assert!(
+            state
+                .capture_item_tooltip(CaptureBarItem::Tool(ToolbarIcon::Copy))
+                .contains("Enter")
+        );
+        assert!(
+            state
+                .capture_item_tooltip(CaptureBarItem::Tool(ToolbarIcon::Cancel))
+                .contains("Esc")
+        );
+
+        for (index, &(_, a)) in layout.bar_items.iter().enumerate() {
+            assert_eq!(layout.bar.intersection(a), Some(a));
+            for &(_, b) in &layout.bar_items[index + 1..] {
+                assert!(a.intersection(b).is_none());
+            }
+        }
+
+        let mut reachable = Vec::new();
+        for &(item, rect) in &layout.bar_items {
+            if let CaptureBarItem::Tool(tool) = item {
+                assert_eq!(state.tool_at(center(rect)), Some(tool));
+                reachable.push(tool);
+            }
+        }
+        let more_btn = center(state.more_toggle_rect().unwrap());
+        assert!(state.more_toggle_at(more_btn));
+        assert!(state.press_control(more_btn));
+        assert_eq!(state.release_control(more_btn), (true, None));
+        assert!(state.editing.more_open);
+
+        let opened = state.toolbar_layout().unwrap();
+        let more_panel = opened.more.unwrap();
+        assert_eq!(opened.more_dividers.len(), 1);
+        assert!(more_panel.intersection(opened.bar).is_none());
+        assert!(more_panel.intersection(state.selection.unwrap()).is_none());
+        for (index, &(tool, rect)) in opened.more_items.iter().enumerate() {
+            assert_eq!(more_panel.intersection(rect), Some(rect));
+            assert_eq!(state.tool_at(center(rect)), Some(tool));
+            for &(_, other) in &opened.more_items[index + 1..] {
+                assert!(rect.intersection(other).is_none());
+            }
+            reachable.push(tool);
+        }
+        for tool in CAPTURE_TOOLS {
+            assert!(
+                reachable.contains(&tool),
+                "Missing reachable toolbar path for {tool:?}"
+            );
+        }
+
+        let eraser_pt = center(state.tool_rect_for(ToolbarIcon::Eraser).unwrap());
+        assert!(state.press_control(eraser_pt));
+        assert_eq!(state.release_control(eraser_pt), (true, None));
+        assert_eq!(state.editing.tool, Some(ToolbarIcon::Eraser));
+        assert!(!state.editing.more_open);
+        assert!(
+            state
+                .capture_item_tooltip(CaptureBarItem::More)
+                .contains("橡皮擦")
+        );
+
+        assert!(state.press_control(more_btn));
+        assert_eq!(state.release_control(more_btn), (true, None));
+        assert!(state.editing.more_open);
+        let record_pt = center(state.tool_rect_for(ToolbarIcon::Record).unwrap());
+        assert!(state.press_control(record_pt));
+        assert_eq!(
+            state.release_control(record_pt),
+            (true, Some(ToolbarIcon::Record))
+        );
+        assert!(!state.editing.more_open);
+
+        assert!(state.press_control(more_btn));
+        assert_eq!(state.release_control(more_btn), (true, None));
+        assert!(state.editing.more_open);
+        assert!(!state.press_control(Point { x: 10., y: 10. }));
+        assert!(!state.editing.more_open);
+    }
+
+    #[test]
+    fn capture_toolbar_stays_outside_selection_across_dpi_narrow_negative_and_multi_monitor() {
+        let cases = [
+            // Standard 1080p at 125%, 150%, 200% DPI: below, above, tall-right, tall-left
+            (
+                ui_rect(0., 0., 1920., 1080.),
+                96u32,
+                ui_rect(300., 200., 600., 300.),
+                true,
+                true,
+            ),
+            (
+                ui_rect(0., 0., 1920., 1080.),
+                144,
+                ui_rect(300., 760., 700., 300.),
+                true,
+                true,
+            ),
+            (
+                ui_rect(0., 0., 1920., 1080.),
+                192,
+                ui_rect(100., 0., 400., 1080.),
+                true,
+                true,
+            ),
+            (
+                ui_rect(0., 0., 1920., 1080.),
+                144,
+                ui_rect(1300., 0., 620., 1080.),
+                true,
+                true,
+            ),
+            // Narrow and small high-DPI monitors
+            (
+                ui_rect(0., 0., 640., 480.),
+                96,
+                ui_rect(80., 40., 320., 120.),
+                true,
+                true,
+            ),
+            (
+                ui_rect(0., 0., 640., 480.),
+                144,
+                ui_rect(80., 60., 320., 140.),
+                false,
+                true,
+            ),
+            (
+                ui_rect(0., 0., 480., 360.),
+                192,
+                ui_rect(40., 30., 200., 100.),
+                true,
+                false,
+            ),
+            // Negative-coordinate secondary monitor
+            (
+                ui_rect(-1920., -200., 1920., 1080.),
+                144,
+                ui_rect(-1500., -80., 640., 320.),
+                true,
+                true,
+            ),
+            // Fullscreen selection fallback keeps everything inside monitor bounds
+            (
+                ui_rect(-1920., -200., 1920., 1080.),
+                144,
+                ui_rect(-1920., -200., 1920., 1080.),
+                true,
+                false,
+            ),
+        ];
+
+        for (monitor_rect, dpi, selection, more_open, must_avoid_selection) in cases {
+            let mut state = test_state(monitor_rect);
+            state.monitors[0].0.dpi = dpi;
+            state.selection = Some(selection);
+            state.enter_editing(monitor_rect);
+            state.editing.tool = Some(ToolbarIcon::Pen);
+            state.editing.more_open = more_open;
+
+            let layout = state.toolbar_layout().unwrap();
+            let mut surfaces = vec![layout.bar, layout.properties];
+            if let Some(more) = layout.more {
+                surfaces.push(more);
+            }
+            for surface in &surfaces {
+                assert!(surface.x >= monitor_rect.x - 0.001);
+                assert!(surface.y >= monitor_rect.y - 0.001);
+                assert!(surface.x + surface.width <= monitor_rect.x + monitor_rect.width + 0.001);
+                assert!(surface.y + surface.height <= monitor_rect.y + monitor_rect.height + 0.001);
+                if must_avoid_selection {
+                    assert!(
+                        surface.intersection(selection).is_none(),
+                        "Surface {surface:?} overlapped selection {selection:?} on {monitor_rect:?} @ {dpi} DPI"
+                    );
+                }
+            }
+            for (index, &a) in surfaces.iter().enumerate() {
+                for &b in &surfaces[index + 1..] {
+                    assert!(a.intersection(b).is_none());
+                }
+            }
+
+            let assert_inside = |container: Rect, item: Rect| {
+                // Compare edges, avoiding precision loss when subtracting fractional DPI offsets.
+                assert!(
+                    item.x >= container.x - 1e-7
+                        && item.y >= container.y - 1e-7
+                        && item.x + item.width <= container.x + container.width + 1e-7
+                        && item.y + item.height <= container.y + container.height + 1e-7,
+                    "{item:?} is outside {container:?}"
+                );
+            };
+            for &(item, rect) in &layout.bar_items {
+                assert_inside(layout.bar, rect);
+                match item {
+                    CaptureBarItem::Tool(tool) => {
+                        assert_eq!(state.tool_at(center(rect)), Some(tool))
+                    }
+                    CaptureBarItem::More => assert!(state.more_toggle_at(center(rect))),
+                }
+            }
+            if let Some(more) = layout.more {
+                for &(tool, rect) in &layout.more_items {
+                    assert_inside(more, rect);
+                    assert_eq!(state.tool_at(center(rect)), Some(tool));
+                }
+            }
+            for &(index, rect) in &layout.style_items {
+                assert_inside(layout.properties, rect);
+                assert_eq!(state.style_at(center(rect)), Some(index));
+            }
+        }
+
+        // Multi-monitor: selection on negative-coordinate monitor uses its own DPI and bounds
+        let left = ui_rect(-1920., -120., 1920., 1080.);
+        let right = ui_rect(0., 0., 1920., 1080.);
+        let mut state = test_state(left);
+        state.monitors[0].0.dpi = 144;
+        state.monitors.push((
+            Monitor {
+                handle: 1,
+                bounds: right,
+                dpi: 96,
+                name: "Right".into(),
+                hdr: false,
+            },
+            Arc::new(CapturedImage {
+                width: 1,
+                height: 1,
+                pixels: vec![0; 4],
+            }),
+        ));
+        let sel = ui_rect(-1400., 80., 600., 280.);
+        state.selection = Some(sel);
+        state.enter_editing(ui_rect(-1920., -120., 3840., 1200.));
+        let layout = state.toolbar_layout().unwrap();
+        assert_eq!(layout.scale, 1.5);
+        assert_eq!(left.intersection(layout.bar), Some(layout.bar));
+        assert!(right.intersection(layout.bar).is_none());
+        assert!(layout.bar.intersection(sel).is_none());
+    }
+
+    #[test]
+    fn capture_warm_white_theme_renders_selection_toolbar_badge_and_longshot_hint() -> Result<()> {
+        let monitor = ui_rect(-1200., -100., 1200., 800.);
+        let mut state = test_state(monitor);
+        state.monitors[0].0.dpi = 144;
+        state.selection = None;
+        state.longshot_on_release = true;
+
+        let mut frame = CapturedImage {
+            width: monitor.width as u32,
+            height: monitor.height as u32,
+            pixels: vec![0; (monitor.width * monitor.height) as usize * 4],
+        };
+        state.paint_controls(&mut frame, monitor)?;
+        let expected_panel_bgra = CAPTURE_PANEL_BG.to_le_bytes();
+        let expected_accent_bgra = CAPTURE_ACCENT.to_le_bytes();
+        let expected_selected_bgra = CAPTURE_SELECTED_BG.to_le_bytes();
+        assert!(
+            frame
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[0..3] == expected_panel_bgra[0..3] && p[3] >= 245)
+        );
+        assert!(
+            frame
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[0..3] == expected_accent_bgra[0..3] && p[3] > 0)
+        );
+
+        let selection = ui_rect(-960., 120., 560., 260.);
+        state.longshot_on_release = false;
+        state.selection = Some(selection);
+        state.enter_editing(monitor);
+        state.editing.tool = Some(ToolbarIcon::Pen);
+        state.editing.more_open = true;
+        let longshot_center = center(state.tool_rect_for(ToolbarIcon::Longshot).unwrap());
+        state.cursor = longshot_center;
+
+        frame.pixels.fill(0);
+        state.paint_controls(&mut frame, monitor)?;
+
+        let pixel_at = |image: &CapturedImage, x: f64, y: f64| -> [u8; 4] {
+            let lx = (x - monitor.x).round() as usize;
+            let ly = (y - monitor.y).round() as usize;
+            let idx = (ly * image.width as usize + lx) * 4;
+            image.pixels[idx..idx + 4].try_into().unwrap()
+        };
+        // Selection border uses warm-white teal accent (#186a5b)
+        assert_eq!(
+            pixel_at(&frame, selection.x + 120., selection.y),
+            expected_accent_bgra
+        );
+        // Toolbar panel background uses warm white (#fdfcf9)
+        let layout = state.toolbar_layout().unwrap();
+        assert_eq!(
+            pixel_at(
+                &frame,
+                layout.bar.x + layout.bar.width / 2.,
+                layout.bar.y + 3. * layout.scale
+            ),
+            expected_panel_bgra
+        );
+        // Selected Pen button uses light green (#e6ede6)
+        let pen_rect = layout.tool_rect(ToolbarIcon::Pen).unwrap();
+        assert_eq!(
+            pixel_at(
+                &frame,
+                pen_rect.x + pen_rect.width / 2.,
+                pen_rect.y + 3. * layout.scale
+            ),
+            expected_selected_bgra
+        );
+        // Copy primary button uses solid emerald accent (#186a5b)
+        let copy_rect = layout.tool_rect(ToolbarIcon::Copy).unwrap();
+        assert_eq!(
+            pixel_at(
+                &frame,
+                copy_rect.x + copy_rect.width / 2.,
+                copy_rect.y + 3. * layout.scale
+            ),
+            expected_accent_bgra
+        );
+        // Hover tooltip fits inside monitor without colliding with toolbar surfaces
+        let tip_text = render_ui_text(
+            &state.capture_item_tooltip(CaptureBarItem::Tool(ToolbarIcon::Longshot)),
+            13.5 * layout.scale,
+            true,
+            CAPTURE_TEXT_PRIMARY,
+        )?;
+        let stack_top = layout
+            .bar
+            .y
+            .min(layout.more.unwrap().y)
+            .min(layout.properties.y);
+        let stack_bottom = (layout.bar.y + layout.bar.height)
+            .max(layout.more.unwrap().y + layout.more.unwrap().height)
+            .max(layout.properties.y + layout.properties.height);
+        let tip_rect = capture_tooltip_bounds(
+            &tip_text,
+            layout.tool_rect(ToolbarIcon::Longshot).unwrap(),
+            stack_top,
+            stack_bottom,
+            layout.scale,
+            monitor,
+        );
+        assert_eq!(monitor.intersection(tip_rect), Some(tip_rect));
+        assert!(tip_rect.intersection(layout.bar).is_none());
+        assert!(tip_rect.intersection(layout.more.unwrap()).is_none());
+        assert!(tip_rect.intersection(layout.properties).is_none());
+        Ok(())
     }
 }
 

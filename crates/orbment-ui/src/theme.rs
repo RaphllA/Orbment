@@ -5,41 +5,45 @@ use egui::{
     Widget, WidgetText, pos2, vec2,
 };
 
-pub const BG: Color32 = Color32::from_rgb(255, 255, 255);
-pub const NAV_BG: Color32 = Color32::from_rgb(247, 246, 243);
-pub const NAV_DIVIDER: Color32 = Color32::from_rgb(233, 231, 226);
-pub const NAV_HOVER: Color32 = Color32::from_rgb(237, 236, 232);
-pub const CARD: Color32 = Color32::from_rgb(250, 249, 247);
-pub const CARD_BORDER: Color32 = Color32::from_rgb(229, 227, 221);
-pub const CARD_HOVER: Color32 = Color32::from_rgb(243, 242, 238);
-pub const CARD_HOVER_BORDER: Color32 = Color32::from_rgb(212, 209, 202);
-pub const CARD_SELECTED: Color32 = Color32::from_rgb(238, 236, 230);
-pub const ROW_DIVIDER: Color32 = Color32::from_rgb(238, 237, 233);
-pub const CONTROL: Color32 = Color32::from_rgb(255, 255, 255);
-pub const CONTROL_BORDER: Color32 = Color32::from_rgb(214, 211, 204);
-pub const CONTROL_HOVER: Color32 = Color32::from_rgb(245, 244, 240);
-pub const CONTROL_HOVER_BORDER: Color32 = Color32::from_rgb(190, 187, 179);
-pub const ACCENT: Color32 = Color32::from_rgb(20, 20, 19);
-pub const ACCENT_HOVER: Color32 = Color32::from_rgb(45, 45, 42);
-pub const ACCENT_SOFT: Color32 = Color32::from_rgb(230, 229, 224);
-pub const ACCENT_LIGHT: Color32 = Color32::from_rgb(20, 20, 19);
-pub const TOOL_CHIP: Color32 = Color32::from_rgb(240, 239, 234);
-pub const TEXT: Color32 = Color32::from_rgb(20, 20, 19);
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(115, 114, 108);
-pub const TEXT_FAINT: Color32 = Color32::from_rgb(148, 146, 139);
-pub const WARNING: Color32 = Color32::from_rgb(180, 83, 9);
-pub const WARNING_BG: Color32 = Color32::from_rgb(254, 243, 199);
-pub const DANGER: Color32 = Color32::from_rgb(220, 38, 38);
-pub const DANGER_BG: Color32 = Color32::from_rgb(254, 226, 226);
-pub const SUCCESS: Color32 = Color32::from_rgb(5, 150, 105);
-pub const SUCCESS_BG: Color32 = Color32::from_rgb(209, 250, 229);
-pub const PURPLE: Color32 = Color32::from_rgb(109, 40, 217);
-pub const PURPLE_BG: Color32 = Color32::from_rgb(237, 233, 254);
-pub const ORANGE: Color32 = Color32::from_rgb(217, 119, 6);
-pub const ORANGE_BG: Color32 = Color32::from_rgb(255, 237, 213);
-pub const GREEN: Color32 = Color32::from_rgb(21, 128, 61);
-pub const GREEN_BG: Color32 = Color32::from_rgb(220, 252, 231);
+pub const BG: Color32 = Color32::from_rgb(0xfd, 0xfc, 0xf9);
+pub const NAV_BG: Color32 = Color32::from_rgb(0xf5, 0xf3, 0xec);
+pub const SURFACE_MID: Color32 = Color32::from_rgb(0xee, 0xeb, 0xe2);
+pub const NAV_DIVIDER: Color32 = Color32::from_rgb(0xe3, 0xe4, 0xdd);
+pub const NAV_HOVER: Color32 = SURFACE_MID;
+pub const CARD: Color32 = Color32::from_rgb(0xf5, 0xf3, 0xec);
+pub const CARD_BORDER: Color32 = Color32::from_rgb(0xe3, 0xe4, 0xdd);
+pub const CARD_HOVER: Color32 = SURFACE_MID;
+pub const CARD_HOVER_BORDER: Color32 = Color32::from_rgb(0xcf, 0xd3, 0xca);
+pub const CARD_SELECTED: Color32 = Color32::from_rgb(0xe6, 0xed, 0xe6);
+pub const ROW_DIVIDER: Color32 = Color32::from_rgb(0xe3, 0xe4, 0xdd);
+pub const CONTROL: Color32 = Color32::from_rgb(0xfd, 0xfc, 0xf9);
+pub const CONTROL_BORDER: Color32 = Color32::from_rgb(0xcf, 0xd2, 0xc9);
+pub const CONTROL_HOVER: Color32 = SURFACE_MID;
+pub const CONTROL_HOVER_BORDER: Color32 = Color32::from_rgb(0xb5, 0xbb, 0xb3);
+pub const ACCENT: Color32 = Color32::from_rgb(0x18, 0x6a, 0x5b);
+pub const ACCENT_HOVER: Color32 = Color32::from_rgb(0x13, 0x58, 0x4b);
+pub const ACCENT_SOFT: Color32 = Color32::from_rgb(0xe6, 0xed, 0xe6);
+pub const ACCENT_BORDER: Color32 = Color32::from_rgb(0xb2, 0xce, 0xc4);
+pub const ACCENT_LIGHT: Color32 = ACCENT;
+pub const TOOL_CHIP: Color32 = SURFACE_MID;
+pub const TEXT: Color32 = Color32::from_rgb(0x1d, 0x24, 0x21);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x64, 0x70, 0x6b);
+pub const TEXT_FAINT: Color32 = Color32::from_rgb(0x6f, 0x7a, 0x75);
+pub const WARNING: Color32 = Color32::from_rgb(154, 72, 8);
+pub const WARNING_BG: Color32 = Color32::from_rgb(251, 240, 212);
+pub const DANGER: Color32 = Color32::from_rgb(185, 28, 28);
+pub const DANGER_BG: Color32 = Color32::from_rgb(252, 232, 230);
+pub const SUCCESS: Color32 = Color32::from_rgb(20, 108, 84);
+pub const SUCCESS_BG: Color32 = Color32::from_rgb(226, 242, 234);
+pub const PURPLE: Color32 = Color32::from_rgb(98, 41, 184);
+pub const PURPLE_BG: Color32 = Color32::from_rgb(239, 234, 254);
+pub const ORANGE: Color32 = Color32::from_rgb(154, 75, 6);
+pub const ORANGE_BG: Color32 = Color32::from_rgb(253, 239, 219);
+pub const GREEN: Color32 = Color32::from_rgb(22, 101, 52);
+pub const GREEN_BG: Color32 = Color32::from_rgb(228, 242, 232);
 
+pub const CONTROL_RADIUS: u8 = 8;
+pub const INNER_RADIUS: u8 = 6;
 pub const ROW_HEIGHT: f32 = 44.0;
 pub const COMBO_WIDTH: f32 = 180.0;
 pub const NUMBER_WIDTH: f32 = 110.0;
@@ -48,6 +52,8 @@ pub const TEXT_WIDTH: f32 = 220.0;
 /// Installed by `SharedFonts`; surfaces without it (unit tests) fall back to the regular face.
 pub const BOLD_FAMILY: &str = "orbment-bold";
 const CARD_ROWS: &str = "orbment.theme.card_rows";
+const IN_SETTING_BLOCK: &str = "orbment.theme.in_setting_block";
+const NEXT_ROW_HIGHLIGHT: &str = "orbment.theme.next_row_highlight";
 
 pub const fn stroke(width: f32, color: Color32) -> Stroke {
     Stroke { width, color }
@@ -55,7 +61,7 @@ pub const fn stroke(width: f32, color: Color32) -> Stroke {
 
 /// Outline of every colour swatch, so near-background colours stay visible.
 pub const SWATCH_BORDER: Color32 = CONTROL_BORDER;
-pub const CODE_BG: Color32 = BG;
+pub const CODE_BG: Color32 = SURFACE_MID;
 
 /// Hand-drawn line icons; Unicode pictographs render as blurry blobs in Microsoft YaHei.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -556,28 +562,28 @@ pub fn apply_fluent_dark(context: &Context) {
         visuals.window_fill = BG;
         visuals.window_stroke = stroke(1.0, CARD_BORDER);
         visuals.window_corner_radius = CornerRadius::same(10);
-        visuals.menu_corner_radius = CornerRadius::same(8);
+        visuals.menu_corner_radius = CornerRadius::same(CONTROL_RADIUS);
         visuals.window_shadow = Shadow {
             offset: [0, 8],
             blur: 24,
             spread: 0,
-            color: Color32::from_black_alpha(28),
+            color: Color32::from_black_alpha(24),
         };
         visuals.popup_shadow = Shadow {
             offset: [0, 4],
             blur: 14,
             spread: 0,
-            color: Color32::from_black_alpha(28),
+            color: Color32::from_black_alpha(24),
         };
         visuals.extreme_bg_color = CONTROL;
         visuals.faint_bg_color = CARD;
-        visuals.code_bg_color = CONTROL;
-        visuals.hyperlink_color = ACCENT_LIGHT;
+        visuals.code_bg_color = CODE_BG;
+        visuals.hyperlink_color = ACCENT;
         visuals.warn_fg_color = WARNING;
         visuals.error_fg_color = DANGER;
         visuals.selection.bg_fill = ACCENT_SOFT;
-        visuals.selection.stroke = stroke(1.0, ACCENT_LIGHT);
-        visuals.text_cursor.stroke = stroke(2.0, ACCENT_LIGHT);
+        visuals.selection.stroke = stroke(1.0, ACCENT);
+        visuals.text_cursor.stroke = stroke(2.0, ACCENT);
         visuals.slider_trailing_fill = true;
         visuals.collapsing_header_frame = false;
         visuals.indent_has_left_vline = false;
@@ -588,7 +594,7 @@ pub fn apply_fluent_dark(context: &Context) {
         widgets.noninteractive.weak_bg_fill = CARD;
         widgets.noninteractive.bg_stroke = stroke(1.0, NAV_DIVIDER);
         widgets.noninteractive.fg_stroke = stroke(1.0, TEXT);
-        widgets.noninteractive.corner_radius = CornerRadius::same(6);
+        widgets.noninteractive.corner_radius = CornerRadius::same(CONTROL_RADIUS);
         for (state, fill, border, text) in [
             (&mut widgets.inactive, CONTROL, CONTROL_BORDER, TEXT),
             (
@@ -597,14 +603,14 @@ pub fn apply_fluent_dark(context: &Context) {
                 CONTROL_HOVER_BORDER,
                 TEXT,
             ),
-            (&mut widgets.active, ACCENT_SOFT, ACCENT_LIGHT, TEXT),
-            (&mut widgets.open, CONTROL_HOVER, CONTROL_HOVER_BORDER, TEXT),
+            (&mut widgets.active, ACCENT_SOFT, ACCENT, TEXT),
+            (&mut widgets.open, ACCENT_SOFT, ACCENT, TEXT),
         ] {
             state.bg_fill = fill;
             state.weak_bg_fill = fill;
             state.bg_stroke = stroke(1.0, border);
             state.fg_stroke = stroke(1.5, text);
-            state.corner_radius = CornerRadius::same(6);
+            state.corner_radius = CornerRadius::same(CONTROL_RADIUS);
             state.expansion = 0.0;
         }
     });
@@ -660,20 +666,44 @@ pub fn list_row_frame() -> Frame {
         .inner_margin(Margin::symmetric(14, 10))
 }
 
-/// Open section with a heading and hairline dividers between its rows.
+/// Marks the next setting row or block for a subtle accent highlight (e.g. search jump target).
+pub(crate) fn highlight_next_row(ui: &mut Ui) {
+    ui.data_mut(|data| data.insert_temp(Id::new(NEXT_ROW_HIGHLIGHT), true));
+}
+
+fn take_next_row_highlight(ui: &mut Ui) -> bool {
+    let id = Id::new(NEXT_ROW_HIGHLIGHT);
+    ui.data_mut(|data| {
+        let highlighted = data.get_temp::<bool>(id).unwrap_or(false);
+        if highlighted {
+            data.remove::<bool>(id);
+        }
+        highlighted
+    })
+}
+
+/// Open section with a subtle group title and rounded light setting rows.
 pub fn section_card<R>(ui: &mut Ui, title: Option<&str>, add: impl FnOnce(&mut Ui) -> R) -> R {
     if let Some(title) = title {
-        ui.add_space(10.0);
-        ui.label(strong(ui, title, 15.5));
         ui.add_space(6.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(title)
+                    .font(bold(ui.ctx(), 13.0))
+                    .color(TEXT_MUTED),
+            )
+            .selectable(false),
+        );
+        ui.add_space(4.0);
     }
     let key = Id::new(CARD_ROWS);
     let outer = ui.data(|data| data.get_temp::<usize>(key));
     ui.data_mut(|data| data.insert_temp(key, 0usize));
     let result = Frame::new()
-        .inner_margin(Margin::symmetric(2, 4))
+        .inner_margin(Margin::symmetric(0, 2))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = ui.spacing().item_spacing.y.min(6.0);
             add(ui)
         })
         .inner;
@@ -681,7 +711,7 @@ pub fn section_card<R>(ui: &mut Ui, title: Option<&str>, add: impl FnOnce(&mut U
         Some(count) => data.insert_temp(key, count),
         None => data.remove::<usize>(key),
     });
-    ui.add_space(14.0);
+    ui.add_space(10.0);
     result
 }
 
@@ -701,13 +731,13 @@ pub fn setting_row_sub<R>(
     subtitle: impl Into<String>,
     add_controls: impl FnOnce(&mut Ui) -> R,
 ) -> R {
-    let label_width = (ui.available_width() * 0.36).clamp(180.0, 320.0);
     let label_height =
         ui.text_style_height(&TextStyle::Body) + ui.text_style_height(&TextStyle::Small) + 2.0;
     let subtitle = subtitle.into();
     setting_row_with_label(
         ui,
         |ui| {
+            let label_width = (ui.available_width() * 0.36).clamp(160.0, 300.0);
             ui.allocate_ui_with_layout(
                 vec2(label_width, label_height),
                 Layout::top_down(Align::Min),
@@ -749,6 +779,42 @@ fn setting_row_with_label<R>(
 ) -> R {
     let key = Id::new(CARD_ROWS);
     let index = ui.data(|data| data.get_temp::<usize>(key));
+    let in_block = ui.data(|data| {
+        data.get_temp::<bool>(Id::new(IN_SETTING_BLOCK))
+            .unwrap_or(false)
+    });
+    let highlighted = take_next_row_highlight(ui);
+    if !in_block {
+        let (fill, border) = if highlighted {
+            (ACCENT_SOFT, ACCENT)
+        } else {
+            (CARD, CARD_BORDER)
+        };
+        let result = Frame::new()
+            .fill(fill)
+            .stroke(stroke(1.0, border))
+            .corner_radius(CONTROL_RADIUS)
+            .inner_margin(Margin::symmetric(12, 0))
+            .show(ui, |ui| {
+                let width = ui.available_width();
+                ui.allocate_ui_with_layout(
+                    vec2(width, ROW_HEIGHT),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_min_size(vec2(width, ROW_HEIGHT));
+                        add_label(ui);
+                        ui.with_layout(Layout::right_to_left(Align::Center), add_controls)
+                            .inner
+                    },
+                )
+                .inner
+            })
+            .inner;
+        if let Some(index) = index {
+            ui.data_mut(|data| data.insert_temp(key, index + 1));
+        }
+        return result;
+    }
     let width = ui.available_width();
     let gap = ui.spacing().item_spacing.y;
     let inner = ui.allocate_ui_with_layout(
@@ -773,10 +839,42 @@ fn setting_row_with_label<R>(
     inner.inner
 }
 
-/// Free-form section content that participates in the row divider sequence.
+/// Free-form section content that renders as a rounded light row at top level and nests cleanly.
 pub fn setting_block<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     let key = Id::new(CARD_ROWS);
+    let block_key = Id::new(IN_SETTING_BLOCK);
     let index = ui.data(|data| data.get_temp::<usize>(key));
+    let outer_in_block = ui.data(|data| data.get_temp::<bool>(block_key).unwrap_or(false));
+    let highlighted = take_next_row_highlight(ui);
+    if !outer_in_block {
+        let (fill, border) = if highlighted {
+            (ACCENT_SOFT, ACCENT)
+        } else {
+            (CARD, CARD_BORDER)
+        };
+        ui.data_mut(|data| {
+            data.insert_temp(block_key, true);
+            data.insert_temp(key, 0usize);
+        });
+        let result = Frame::new()
+            .fill(fill)
+            .stroke(stroke(1.0, border))
+            .corner_radius(CONTROL_RADIUS)
+            .inner_margin(Margin::symmetric(12, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                add(ui)
+            })
+            .inner;
+        ui.data_mut(|data| {
+            data.remove::<bool>(block_key);
+            match index {
+                Some(count) => data.insert_temp(key, count + 1),
+                None => data.remove::<usize>(key),
+            }
+        });
+        return result;
+    }
     let gap = ui.spacing().item_spacing.y;
     let inner = ui.vertical(|ui| {
         ui.add_space(4.0);
@@ -808,29 +906,35 @@ pub fn toggle_switch(ui: &mut Ui, on: &mut bool) -> Response {
 
 /// Rounded capsule switch; replaces raw checkboxes for every boolean.
 pub fn toggle_switch_sized(ui: &mut Ui, on: &mut bool, size: Vec2) -> Response {
+    let enabled = ui.is_enabled();
     let (rect, mut response) = ui.allocate_exact_size(size, Sense::click());
-    if response.clicked() {
+    if enabled && response.clicked() {
         *on = !*on;
         response.mark_changed();
     }
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *on, "")
-    });
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, *on, ""));
     if ui.is_rect_visible(rect) {
         let t = ui.ctx().animate_bool_responsive(response.id, *on);
-        let hovered = response.hovered();
-        let off_fill = if hovered {
-            Color32::from_rgb(214, 211, 203)
+        let hovered = enabled && response.hovered();
+        let (off_fill, off_border, on_fill, knob_fill) = if enabled {
+            let off = if hovered {
+                Color32::from_rgb(0xcf, 0xcd, 0xc2)
+            } else {
+                Color32::from_rgb(0xdc, 0xda, 0xd0)
+            };
+            let on = if hovered { ACCENT_HOVER } else { ACCENT };
+            (off, CONTROL_BORDER, on, Color32::WHITE)
         } else {
-            Color32::from_rgb(225, 222, 215)
-        };
-        let on_fill = if hovered {
-            Color32::from_rgb(100, 138, 180)
-        } else {
-            Color32::from_rgb(116, 152, 192)
+            (
+                SURFACE_MID,
+                CARD_BORDER,
+                lerp_color(ACCENT, SURFACE_MID, 0.55),
+                BG,
+            )
         };
         let fill = lerp_color(off_fill, on_fill, t);
-        let border = lerp_color(Color32::from_rgb(208, 204, 196), on_fill, t);
+        let border = lerp_color(off_border, on_fill, t);
         let radius = rect.height() * 0.5;
         ui.painter().rect(
             rect,
@@ -847,12 +951,12 @@ pub fn toggle_switch_sized(ui: &mut Ui, on: &mut bool, size: Vec2) -> Response {
             Color32::from_black_alpha(18),
         );
         ui.painter()
-            .circle_filled(egui::pos2(x, rect.center().y), knob, Color32::WHITE);
-        if response.has_focus() {
+            .circle_filled(egui::pos2(x, rect.center().y), knob, knob_fill);
+        if enabled && response.has_focus() {
             ui.painter().rect_stroke(
                 rect.expand(2.0),
                 CornerRadius::same(radius as u8 + 2),
-                stroke(1.0, ACCENT_LIGHT),
+                stroke(1.0, ACCENT),
                 StrokeKind::Outside,
             );
         }
@@ -968,6 +1072,125 @@ pub fn icon_chip(ui: &mut Ui, icon: IconKind, text: impl Into<String>, selected:
     )
 }
 
+/// Splits a hotkey chord (e.g. `"Ctrl+1"`, `"Ctrl+Alt+F11"`, `"DoubleCtrl"`) into keycap tokens.
+pub fn hotkey_tokens(chord: &str) -> Vec<String> {
+    let trimmed = chord.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.eq_ignore_ascii_case("DoubleCtrl") {
+        return vec!["Ctrl".into(), "Ctrl".into()];
+    }
+    trimmed
+        .split('+')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Thin-bordered capsule keycap (e.g. `Ctrl`, `Alt`, `1`).
+pub fn keycap(ui: &mut Ui, label: impl Into<String>) -> Response {
+    let enabled = ui.is_enabled();
+    let fg = if enabled { TEXT } else { TEXT_FAINT };
+    let fill = if enabled { BG } else { SURFACE_MID };
+    let border = if enabled { CONTROL_BORDER } else { CARD_BORDER };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.into(), FontId::monospace(11.5), fg);
+    let padding = vec2(7.0, 2.5);
+    let size = vec2(
+        (galley.size().x + padding.x * 2.0).max(22.0),
+        (galley.size().y + padding.y * 2.0).max(21.0),
+    );
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let radius = CornerRadius::same((rect.height() * 0.5).round() as u8);
+        ui.painter()
+            .rect(rect, radius, fill, stroke(1.0, border), StrokeKind::Inside);
+        ui.painter().galley(
+            pos2(
+                rect.center().x - galley.size().x * 0.5,
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            fg,
+        );
+    }
+    response
+}
+
+/// Renders a hotkey chord as thin-bordered capsule keycaps joined by `+` (e.g. `Ctrl + 1`),
+/// always laid out left-to-right regardless of the parent layout direction.
+pub fn hotkey_caps(ui: &mut Ui, chord: &str) -> Response {
+    let tokens = hotkey_tokens(chord);
+    if tokens.is_empty() {
+        return ui.allocate_exact_size(Vec2::ZERO, Sense::hover()).1;
+    }
+    let enabled = ui.is_enabled();
+    let fg = if enabled { TEXT } else { TEXT_FAINT };
+    let plus_fg = if enabled { TEXT_MUTED } else { TEXT_FAINT };
+    let fill = if enabled { BG } else { SURFACE_MID };
+    let border = if enabled { CONTROL_BORDER } else { CARD_BORDER };
+    let padding = vec2(7.0, 2.5);
+    let plus_gap = 4.0;
+    let caps: Vec<_> = tokens
+        .into_iter()
+        .map(|token| {
+            let galley = ui
+                .painter()
+                .layout_no_wrap(token, FontId::monospace(11.5), fg);
+            let width = (galley.size().x + padding.x * 2.0).max(22.0);
+            let height = (galley.size().y + padding.y * 2.0).max(21.0);
+            (galley, width, height)
+        })
+        .collect();
+    let plus_galley = ui
+        .painter()
+        .layout_no_wrap("+".into(), FontId::proportional(11.5), plus_fg);
+    let total_width = caps.iter().map(|(_, width, _)| *width).sum::<f32>()
+        + caps.len().saturating_sub(1) as f32 * (plus_galley.size().x + plus_gap * 2.0);
+    let total_height = caps
+        .iter()
+        .map(|(_, _, height)| *height)
+        .fold(21.0_f32, f32::max);
+    let (rect, response) = ui.allocate_exact_size(vec2(total_width, total_height), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let mut x = rect.left();
+        for (index, (galley, width, height)) in caps.into_iter().enumerate() {
+            if index > 0 {
+                x += plus_gap;
+                ui.painter().galley(
+                    pos2(x, rect.center().y - plus_galley.size().y * 0.5),
+                    plus_galley.clone(),
+                    plus_fg,
+                );
+                x += plus_galley.size().x + plus_gap;
+            }
+            let cap_rect =
+                Rect::from_min_size(pos2(x, rect.center().y - height * 0.5), vec2(width, height));
+            let radius = CornerRadius::same((height * 0.5).round() as u8);
+            ui.painter().rect(
+                cap_rect,
+                radius,
+                fill,
+                stroke(1.0, border),
+                StrokeKind::Inside,
+            );
+            ui.painter().galley(
+                pos2(
+                    cap_rect.center().x - galley.size().x * 0.5,
+                    cap_rect.center().y - galley.size().y * 0.5,
+                ),
+                galley,
+                fg,
+            );
+            x += width;
+        }
+    }
+    response
+}
+
 /// Segmented capsule tab strip; returns the newly selected key.
 pub fn segmented_tabs(
     ui: &mut Ui,
@@ -976,9 +1199,9 @@ pub fn segmented_tabs(
 ) -> Option<String> {
     let mut clicked = None;
     Frame::new()
-        .fill(Color32::from_rgb(239, 238, 233))
-        .stroke(Stroke::NONE)
-        .corner_radius(8)
+        .fill(SURFACE_MID)
+        .stroke(stroke(1.0, CARD_BORDER))
+        .corner_radius(CONTROL_RADIUS)
         .inner_margin(Margin::same(3))
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -1041,7 +1264,7 @@ fn button_style(kind: ButtonKind) -> ButtonStyle {
         font_size: 14.0,
         height: 30.0,
         padding: 12.0,
-        radius: 6,
+        radius: CONTROL_RADIUS,
     };
     match kind {
         ButtonKind::Primary => ButtonStyle {
@@ -1056,8 +1279,8 @@ fn button_style(kind: ButtonKind) -> ButtonStyle {
         ButtonKind::Secondary => base,
         ButtonKind::Danger => ButtonStyle {
             fill: DANGER_BG,
-            hover_fill: Color32::from_rgb(254, 202, 202),
-            border: Color32::from_rgb(252, 165, 165),
+            hover_fill: Color32::from_rgb(249, 213, 210),
+            border: Color32::from_rgb(233, 176, 170),
             hover_border: DANGER,
             text: DANGER,
             icon: DANGER,
@@ -1068,6 +1291,7 @@ fn button_style(kind: ButtonKind) -> ButtonStyle {
             font_size: 12.0,
             height: 24.0,
             padding: 8.0,
+            radius: INNER_RADIUS,
             ..base
         },
         ButtonKind::Chip => ButtonStyle {
@@ -1083,11 +1307,11 @@ fn button_style(kind: ButtonKind) -> ButtonStyle {
         },
         ButtonKind::ChipSelected => ButtonStyle {
             fill: ACCENT_SOFT,
-            hover_fill: CARD_SELECTED,
-            border: CARD_HOVER_BORDER,
-            hover_border: CONTROL_HOVER_BORDER,
-            text: TEXT,
-            icon: ACCENT_LIGHT,
+            hover_fill: lerp_color(ACCENT_SOFT, ACCENT, 0.08),
+            border: ACCENT_BORDER,
+            hover_border: ACCENT,
+            text: ACCENT,
+            icon: ACCENT,
             font_size: 13.0,
             height: 28.0,
             radius: 14,
@@ -1095,23 +1319,23 @@ fn button_style(kind: ButtonKind) -> ButtonStyle {
         },
         ButtonKind::Tab => ButtonStyle {
             fill: Color32::TRANSPARENT,
-            hover_fill: NAV_HOVER,
+            hover_fill: Color32::from_rgb(0xe5, 0xe2, 0xd8),
             border: Color32::TRANSPARENT,
             hover_border: Color32::TRANSPARENT,
             text: TEXT_MUTED,
             font_size: 13.5,
-            radius: 6,
+            radius: INNER_RADIUS,
             ..base
         },
         ButtonKind::TabSelected => ButtonStyle {
-            fill: Color32::WHITE,
-            hover_fill: Color32::WHITE,
-            border: Color32::from_rgb(218, 216, 210),
+            fill: BG,
+            hover_fill: BG,
+            border: CARD_BORDER,
             hover_border: CONTROL_HOVER_BORDER,
             text: TEXT,
-            icon: ACCENT_LIGHT,
+            icon: ACCENT,
             font_size: 13.5,
-            radius: 6,
+            radius: INNER_RADIUS,
             ..base
         },
     }
@@ -1177,7 +1401,11 @@ impl Widget for IconButton {
         if ui.is_rect_visible(rect) {
             let hot = enabled && response.hovered();
             let mut fill = if !enabled {
-                Color32::from_rgb(236, 234, 228)
+                if style.fill == Color32::TRANSPARENT {
+                    Color32::TRANSPARENT
+                } else {
+                    SURFACE_MID
+                }
             } else if hot {
                 style.hover_fill
             } else {
@@ -1187,7 +1415,11 @@ impl Widget for IconButton {
                 fill = lerp_color(fill, Color32::BLACK, 0.12);
             }
             let border = if !enabled {
-                CARD_BORDER
+                if style.border == Color32::TRANSPARENT {
+                    Color32::TRANSPARENT
+                } else {
+                    CARD_BORDER
+                }
             } else if hot {
                 style.hover_border
             } else {
@@ -1297,13 +1529,13 @@ pub enum Tone {
 pub fn callout(ui: &mut Ui, tone: Tone, text: impl Into<String>) {
     let (fill, border, color) = match tone {
         Tone::Info => (CARD, CARD_BORDER, TEXT_MUTED),
-        Tone::Warning => (WARNING_BG, Color32::from_rgb(253, 230, 138), WARNING),
-        Tone::Danger => (DANGER_BG, Color32::from_rgb(252, 165, 165), DANGER),
+        Tone::Warning => (WARNING_BG, Color32::from_rgb(235, 208, 146), WARNING),
+        Tone::Danger => (DANGER_BG, Color32::from_rgb(233, 176, 170), DANGER),
     };
     Frame::new()
         .fill(fill)
         .stroke(stroke(1.0, border))
-        .corner_radius(6)
+        .corner_radius(CONTROL_RADIUS)
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1516,6 +1748,25 @@ pub fn icon_button(ui: &mut Ui, icon: IconKind, color: Color32, active: bool) ->
 mod tests {
     use super::*;
 
+    fn relative_luminance(color: Color32) -> f32 {
+        let linear = |channel: u8| {
+            let s = f32::from(channel) / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(color.r()) + 0.7152 * linear(color.g()) + 0.0722 * linear(color.b())
+    }
+
+    fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+        let la = relative_luminance(a);
+        let lb = relative_luminance(b);
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
     #[test]
     fn disabled_primary_button_lays_out_readable_text() {
         let context = egui::Context::default();
@@ -1539,6 +1790,126 @@ mod tests {
                 .sections
                 .iter()
                 .all(|section| section.format.color == TEXT_FAINT)
+        );
+    }
+
+    #[test]
+    fn warm_white_palette_meets_contrast_targets() {
+        assert_eq!(BG, Color32::from_rgb(0xfd, 0xfc, 0xf9));
+        assert_eq!(NAV_BG, Color32::from_rgb(0xf5, 0xf3, 0xec));
+        assert_eq!(SURFACE_MID, Color32::from_rgb(0xee, 0xeb, 0xe2));
+        assert_eq!(TEXT, Color32::from_rgb(0x1d, 0x24, 0x21));
+        assert_eq!(TEXT_MUTED, Color32::from_rgb(0x64, 0x70, 0x6b));
+        assert_eq!(ACCENT, Color32::from_rgb(0x18, 0x6a, 0x5b));
+        assert_eq!(ACCENT_SOFT, Color32::from_rgb(0xe6, 0xed, 0xe6));
+        assert_eq!(CARD_BORDER, Color32::from_rgb(0xe3, 0xe4, 0xdd));
+        assert_eq!(CONTROL_RADIUS, 8);
+
+        for surface in [BG, NAV_BG, CARD, SURFACE_MID, CODE_BG, ACCENT_SOFT] {
+            assert!(
+                contrast_ratio(TEXT, surface) >= 10.0,
+                "primary text must remain crisp on {surface:?}"
+            );
+        }
+        for surface in [BG, NAV_BG, CARD] {
+            assert!(
+                contrast_ratio(TEXT_MUTED, surface) >= 4.5,
+                "muted text must pass WCAG AA on {surface:?}"
+            );
+        }
+        assert!(contrast_ratio(Color32::WHITE, ACCENT) >= 4.5);
+        assert!(contrast_ratio(Color32::WHITE, ACCENT_HOVER) >= 4.5);
+        for surface in [BG, NAV_BG, ACCENT_SOFT] {
+            assert!(contrast_ratio(ACCENT_LIGHT, surface) >= 4.5);
+        }
+        assert!(contrast_ratio(TEXT_FAINT, BG) >= 3.5);
+        assert!(contrast_ratio(TEXT_FAINT, SURFACE_MID) >= 3.0);
+
+        for (fg, bg) in [
+            (WARNING, WARNING_BG),
+            (DANGER, DANGER_BG),
+            (SUCCESS, SUCCESS_BG),
+            (PURPLE, PURPLE_BG),
+            (ORANGE, ORANGE_BG),
+            (GREEN, GREEN_BG),
+        ] {
+            assert!(
+                contrast_ratio(fg, bg) >= 4.5,
+                "badge contrast failed for fg={fg:?} bg={bg:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_fluent_dark_configures_warm_white_visuals_and_control_radius() {
+        let context = egui::Context::default();
+        apply_fluent_dark(&context);
+        let style = context.style();
+        assert_eq!(style.visuals.panel_fill, BG);
+        assert_eq!(style.visuals.window_fill, BG);
+        assert_eq!(style.visuals.code_bg_color, CODE_BG);
+        assert_eq!(style.visuals.selection.bg_fill, ACCENT_SOFT);
+        assert_eq!(style.visuals.selection.stroke.color, ACCENT);
+        assert_eq!(
+            style.visuals.menu_corner_radius,
+            CornerRadius::same(CONTROL_RADIUS)
+        );
+        for widget in [
+            &style.visuals.widgets.noninteractive,
+            &style.visuals.widgets.inactive,
+            &style.visuals.widgets.hovered,
+            &style.visuals.widgets.active,
+            &style.visuals.widgets.open,
+        ] {
+            assert_eq!(widget.corner_radius, CornerRadius::same(CONTROL_RADIUS));
+        }
+    }
+
+    #[test]
+    fn hotkey_tokens_and_caps_render_thin_capsules() {
+        assert_eq!(hotkey_tokens("Ctrl+1"), vec!["Ctrl", "1"]);
+        assert_eq!(
+            hotkey_tokens("Ctrl + Alt + F11"),
+            vec!["Ctrl", "Alt", "F11"]
+        );
+        assert_eq!(hotkey_tokens("DoubleCtrl"), vec!["Ctrl", "Ctrl"]);
+        assert!(hotkey_tokens("  ").is_empty());
+
+        let context = egui::Context::default();
+        let output = context.run(egui::RawInput::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                hotkey_caps(ui, "Ctrl+1");
+            });
+        });
+        let texts: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, vec!["Ctrl", "+", "1"]);
+    }
+
+    #[test]
+    fn disabled_toggle_switch_preserves_state_and_renders() {
+        let context = egui::Context::default();
+        let mut on = true;
+        let output = context.run(egui::RawInput::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                ui.add_enabled_ui(false, |ui| {
+                    let response = toggle_switch(ui, &mut on);
+                    assert!(!response.enabled());
+                });
+            });
+        });
+        assert!(on);
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|shape| matches!(shape.shape, egui::Shape::Rect(_)))
         );
     }
 }

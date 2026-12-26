@@ -49,45 +49,116 @@ fn read_still(path: &Path) -> Result<CapturedImage> {
 }
 
 #[cfg(windows)]
-struct FrameDecoder<'a> {
-    session: &'a RecordedSession,
+trait SegmentSource {
+    type Reader;
+    fn open(&mut self, path: &Path, width: u32, height: u32) -> Result<Self::Reader>;
+    fn next(reader: &mut Self::Reader) -> Result<Option<(i64, CapturedImage)>>;
+}
+
+#[cfg(windows)]
+struct MediaSegmentSource {
     runtime: Option<std::rc::Rc<media::MediaRuntime>>,
-    reader: Option<media::VideoReader>,
+}
+#[cfg(windows)]
+impl MediaSegmentSource {
+    fn new() -> Self {
+        Self { runtime: None }
+    }
+}
+#[cfg(windows)]
+impl SegmentSource for MediaSegmentSource {
+    type Reader = media::VideoReader;
+    fn open(&mut self, path: &Path, width: u32, height: u32) -> Result<Self::Reader> {
+        let runtime = match &self.runtime {
+            Some(runtime) => runtime.clone(),
+            None => {
+                let loaded = media::MediaRuntime::load()?;
+                self.runtime = Some(loaded.clone());
+                loaded
+            }
+        };
+        media::VideoReader::new(runtime, path, width, height)
+    }
+    fn next(reader: &mut Self::Reader) -> Result<Option<(i64, CapturedImage)>> {
+        reader.next()
+    }
+}
+
+#[cfg(windows)]
+struct SegmentDecoder<S: SegmentSource> {
+    source: S,
+    session_dir: Option<PathBuf>,
+    reader: Option<S::Reader>,
     segment: Option<usize>,
     current: Option<(i64, CapturedImage)>,
     pending: Option<(i64, CapturedImage)>,
+    next_pts: Option<i64>,
+    at_first_frame: bool,
     ended: bool,
+    still: Option<(usize, CapturedImage)>,
 }
 #[cfg(windows)]
-impl<'a> FrameDecoder<'a> {
-    fn new(session: &'a RecordedSession) -> Result<Self> {
-        let runtime = if session.manifest.segments.is_empty() {
-            None
-        } else {
-            Some(media::MediaRuntime::load()?)
-        };
-        Ok(Self {
-            session,
-            runtime,
+impl<S: SegmentSource> SegmentDecoder<S> {
+    fn new(source: S) -> Self {
+        Self {
+            source,
+            session_dir: None,
             reader: None,
             segment: None,
             current: None,
             pending: None,
+            next_pts: None,
+            at_first_frame: false,
             ended: false,
-        })
+            still: None,
+        }
     }
-    fn at(&mut self, time: i64) -> Result<CapturedImage> {
-        let manifest = &self.session.manifest;
+    fn clear_state(&mut self) {
+        self.reader = None;
+        self.segment = None;
+        self.current = None;
+        self.pending = None;
+        self.next_pts = None;
+        self.at_first_frame = false;
+        self.ended = false;
+        self.still = None;
+    }
+    /// Close the active segment file handle while retaining the last decoded frame's validity range
+    /// so paused effect edits at the same frame do not reopen the video file.
+    fn release_handles(&mut self) {
+        self.reader = None;
+        if let Some((pts, _)) = self.pending.take() {
+            self.next_pts = Some(pts);
+        }
+    }
+    fn reset(&mut self) {
+        self.clear_state();
+        self.session_dir = None;
+    }
+    fn at(&mut self, session: &RecordedSession, time: i64) -> Result<CapturedImage> {
+        let dir = session.directory.path.as_path();
+        if self.session_dir.as_deref() != Some(dir) {
+            self.clear_state();
+            self.session_dir = Some(dir.to_path_buf());
+        }
+        let manifest = &session.manifest;
         if manifest.segments.is_empty() {
             let index = manifest
                 .still_frames
                 .partition_point(|frame| frame.time_100ns <= time)
                 .saturating_sub(1);
+            if let Some((cached, image)) = &self.still
+                && *cached == index
+            {
+                return Ok(image.clone());
+            }
             let frame = manifest
                 .still_frames
                 .get(index)
                 .context("recording contains no video frames")?;
-            return read_still(&self.session.directory.path.join(&frame.file));
+            let image = read_still(&session.directory.path.join(&frame.file))?;
+            self.still = Some((index, image.clone()));
+            return Ok(image);
         }
         let index = manifest
             .segments
@@ -95,53 +166,85 @@ impl<'a> FrameDecoder<'a> {
             .saturating_sub(1);
         let segment = &manifest.segments[index];
         let relative = time - segment.start_100ns;
-        if self.segment != Some(index)
-            || self.current.as_ref().is_some_and(|(at, _)| *at > relative)
+        if self.reader.is_none()
+            && self.segment == Some(index)
+            && let Some((at, image)) = &self.current
+            && (*at <= relative || self.at_first_frame)
+            && (self.ended || self.next_pts.is_some_and(|next| relative < next))
         {
-            self.reader = Some(media::VideoReader::new(
-                self.runtime
-                    .as_ref()
-                    .context("video decoder runtime missing")?
-                    .clone(),
-                &self.session.directory.path.join(&segment.file),
-                manifest.width,
-                manifest.height,
-            )?);
+            return Ok(image.clone());
+        }
+        let need_open = self.reader.is_none()
+            || self.segment != Some(index)
+            || self
+                .current
+                .as_ref()
+                .is_some_and(|(at, _)| *at > relative && !self.at_first_frame);
+        if need_open {
+            // Release any prior segment handle before opening the next one.
+            self.clear_state();
+            let path = session.directory.path.join(&segment.file);
+            self.reader = Some(self.source.open(&path, manifest.width, manifest.height)?);
             self.segment = Some(index);
-            self.current = None;
-            self.pending = None;
-            self.ended = false;
         }
         loop {
             if self.pending.is_none() && !self.ended {
-                self.pending = self
-                    .reader
-                    .as_ref()
-                    .context("video reader missing")?
-                    .next()?;
-                self.ended = self.pending.is_none();
+                let reader = self.reader.as_mut().context("video reader missing")?;
+                match S::next(reader) {
+                    Ok(next) => {
+                        self.ended = next.is_none();
+                        self.next_pts = next.as_ref().map(|(at, _)| *at);
+                        self.pending = next;
+                    }
+                    Err(error) => {
+                        self.clear_state();
+                        return Err(error);
+                    }
+                }
             }
             let accept = self
                 .pending
                 .as_ref()
                 .is_some_and(|(at, _)| self.current.is_none() || *at <= relative);
             if accept {
+                self.at_first_frame = self.current.is_none();
                 self.current = self.pending.take();
             } else {
                 break;
             }
         }
-        Ok(self
-            .current
-            .as_ref()
-            .context("video segment has no decodable frames")?
-            .1
-            .clone())
+        let Some((_, image)) = self.current.as_ref() else {
+            self.clear_state();
+            anyhow::bail!("video segment has no decodable frames");
+        };
+        Ok(image.clone())
+    }
+}
+
+#[cfg(windows)]
+pub(super) struct FrameDecoder {
+    inner: SegmentDecoder<MediaSegmentSource>,
+}
+#[cfg(windows)]
+impl FrameDecoder {
+    pub(super) fn new() -> Self {
+        Self {
+            inner: SegmentDecoder::new(MediaSegmentSource::new()),
+        }
+    }
+    pub(super) fn at(&mut self, session: &RecordedSession, time: i64) -> Result<CapturedImage> {
+        self.inner.at(session, time)
+    }
+    pub(super) fn release_handles(&mut self) {
+        self.inner.release_handles();
+    }
+    pub(super) fn reset(&mut self) {
+        self.inner.reset();
     }
 }
 #[cfg(windows)]
 pub fn read_frame(session: &RecordedSession, time: i64) -> Result<CapturedImage> {
-    FrameDecoder::new(session)?.at(time)
+    FrameDecoder::new().at(session, time)
 }
 
 /// Only a newly-created destination can be removed on error; user files are never overwritten.
@@ -198,7 +301,7 @@ pub fn export(
         // Spread the trimmed remainder across frames instead of ending with a <=10ms tail.
         (scaled / i128::from(TICKS_PER_SECOND)).max(1)
     };
-    let mut decoder = FrameDecoder::new(session)?;
+    let mut decoder = FrameDecoder::new();
     let mut mixer = audio::TrackMixer::open(
         &session.directory.path,
         options.system_audio_gain,
@@ -251,7 +354,7 @@ pub fn export(
             )
         };
         let time = trim.start_100ns + start;
-        let mut image = decoder.at(time)?;
+        let mut image = decoder.at(session, time)?;
         effects::compose(&mut image, &session.timeline.at(time, options), options)?;
         if let Some(writer) = &video {
             writer.frame(&image, start, end - start)?;
@@ -384,4 +487,309 @@ fn chunk(file: &mut File, name: &[u8; 4], payload: &[u8]) -> Result<()> {
         file.write_all(&[0])?;
     }
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::super::{Segment, SessionDirectory, SessionManifest, StillFrame, Timeline};
+    use super::*;
+    use std::{
+        cell::Cell,
+        collections::HashMap,
+        rc::Rc,
+        sync::Mutex,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    fn solid_bgra(bgra: [u8; 4]) -> CapturedImage {
+        CapturedImage {
+            width: 2,
+            height: 2,
+            pixels: bgra.repeat(4),
+        }
+    }
+
+    fn temp_root(prefix: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "{prefix}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    fn synthetic_manifest(
+        duration_100ns: i64,
+        segments: Vec<Segment>,
+        still_frames: Vec<StillFrame>,
+    ) -> SessionManifest {
+        SessionManifest {
+            width: 2,
+            height: 2,
+            fps: 2,
+            bitrate: 1_000_000,
+            origin: [0.0, 0.0],
+            duration_100ns,
+            quick: false,
+            qpc_epoch: 0,
+            qpc_frequency: 1,
+            audio_sample_rate: 48_000,
+            audio_channels: 2,
+            segments,
+            still_frames,
+            media_unavailable: None,
+        }
+    }
+
+    struct FakeReader {
+        frames: Vec<(i64, CapturedImage)>,
+        cursor: usize,
+        active: Rc<Cell<usize>>,
+    }
+    impl Drop for FakeReader {
+        fn drop(&mut self) {
+            self.active.set(self.active.get() - 1);
+        }
+    }
+
+    struct FakeSegmentSource {
+        segments: HashMap<PathBuf, Vec<(i64, CapturedImage)>>,
+        opens: Vec<PathBuf>,
+        active: Rc<Cell<usize>>,
+        max_concurrent: usize,
+    }
+    impl SegmentSource for FakeSegmentSource {
+        type Reader = FakeReader;
+        fn open(&mut self, path: &Path, _width: u32, _height: u32) -> Result<Self::Reader> {
+            let frames = self
+                .segments
+                .get(path)
+                .cloned()
+                .with_context(|| format!("missing synthetic segment {}", path.display()))?;
+            self.opens.push(path.to_path_buf());
+            let count = self.active.get() + 1;
+            self.active.set(count);
+            self.max_concurrent = self.max_concurrent.max(count);
+            Ok(FakeReader {
+                frames,
+                cursor: 0,
+                active: self.active.clone(),
+            })
+        }
+        fn next(reader: &mut Self::Reader) -> Result<Option<(i64, CapturedImage)>> {
+            let item = reader.frames.get(reader.cursor).cloned();
+            if item.is_some() {
+                reader.cursor += 1;
+            }
+            Ok(item)
+        }
+    }
+
+    #[test]
+    fn segment_decoder_reuses_reader_handles_cross_segment_backward_seek_and_release() -> Result<()>
+    {
+        let root = temp_root("orbment-segment-decoder");
+        let directory = SessionDirectory::create(&root)?;
+        let seg0_path = directory.path.join("video-000000.mp4");
+        let seg1_path = directory.path.join("video-000001.mp4");
+        let red = [0, 0, 255, 255];
+        let green = [0, 255, 0, 255];
+        let blue = [255, 0, 0, 255];
+        let white = [255, 255, 255, 255];
+
+        let mut segments = HashMap::new();
+        segments.insert(
+            seg0_path.clone(),
+            vec![(0, solid_bgra(red)), (5_000_000, solid_bgra(green))],
+        );
+        segments.insert(
+            seg1_path.clone(),
+            vec![(0, solid_bgra(blue)), (5_000_000, solid_bgra(white))],
+        );
+        let active = Rc::new(Cell::new(0));
+        let mut decoder = SegmentDecoder::new(FakeSegmentSource {
+            segments,
+            opens: Vec::new(),
+            active: active.clone(),
+            max_concurrent: 0,
+        });
+        let session = RecordedSession {
+            directory,
+            manifest: synthetic_manifest(
+                20_000_000,
+                vec![
+                    Segment {
+                        file: "video-000000.mp4".into(),
+                        start_100ns: 0,
+                        end_100ns: 10_000_000,
+                    },
+                    Segment {
+                        file: "video-000001.mp4".into(),
+                        start_100ns: 10_000_000,
+                        end_100ns: 20_000_000,
+                    },
+                ],
+                Vec::new(),
+            ),
+            timeline: Timeline::default(),
+            exported: false,
+        };
+
+        // Continuous forward playback in segment 0 opens once.
+        assert_eq!(&decoder.at(&session, 0)?.pixels[..4], &red[..]);
+        assert_eq!(&decoder.at(&session, 2_000_000)?.pixels[..4], &red[..]);
+        assert_eq!(&decoder.at(&session, 5_000_000)?.pixels[..4], &green[..]);
+        assert_eq!(&decoder.at(&session, 9_000_000)?.pixels[..4], &green[..]);
+        assert_eq!(decoder.source.opens.len(), 1);
+        assert_eq!(active.get(), 1);
+
+        // Cross into segment 1 without overlapping segment handles.
+        assert_eq!(&decoder.at(&session, 10_000_000)?.pixels[..4], &blue[..]);
+        assert_eq!(&decoder.at(&session, 15_000_000)?.pixels[..4], &white[..]);
+        assert_eq!(decoder.source.opens.len(), 2);
+        assert_eq!(decoder.source.max_concurrent, 1);
+        assert_eq!(active.get(), 1);
+
+        // Backward seek within segment 1 reopens segment 1.
+        assert_eq!(&decoder.at(&session, 12_000_000)?.pixels[..4], &blue[..]);
+        assert_eq!(decoder.source.opens.len(), 3);
+        assert_eq!(decoder.source.opens[2], seg1_path);
+
+        // Backward seek across segments reopens segment 0.
+        assert_eq!(&decoder.at(&session, 1_000_000)?.pixels[..4], &red[..]);
+        assert_eq!(decoder.source.opens.len(), 4);
+        assert_eq!(decoder.source.opens[3], seg0_path);
+
+        // Releasing handles on pause drops the reader while serving edits at the same frame.
+        decoder.release_handles();
+        assert_eq!(active.get(), 0);
+        assert_eq!(&decoder.at(&session, 2_000_000)?.pixels[..4], &red[..]);
+        assert_eq!(decoder.source.opens.len(), 4);
+        assert_eq!(active.get(), 0);
+
+        // Moving to another frame after pause reopens cleanly.
+        assert_eq!(&decoder.at(&session, 6_000_000)?.pixels[..4], &green[..]);
+        assert_eq!(decoder.source.opens.len(), 5);
+        assert_eq!(active.get(), 1);
+
+        // Full reset drops both reader and cached frame.
+        decoder.reset();
+        assert_eq!(active.get(), 0);
+        assert_eq!(&decoder.at(&session, 6_000_000)?.pixels[..4], &green[..]);
+        assert_eq!(decoder.source.opens.len(), 6);
+        assert_eq!(decoder.source.max_concurrent, 1);
+
+        drop(decoder);
+        assert_eq!(active.get(), 0);
+        drop(session);
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn session_preview_switches_gain_works_across_mutex_and_releases_handles_for_export_and_cancel()
+    -> Result<()> {
+        let root = temp_root("orbment-session-preview");
+        let make_session = || -> Result<(RecordedSession, PathBuf)> {
+            let directory = SessionDirectory::create(&root)?;
+            let dir_path = directory.path.clone();
+            write_still_webp(
+                &dir_path.join("still-0.webp"),
+                &solid_bgra([0, 0, 255, 255]),
+            )?;
+            write_still_webp(
+                &dir_path.join("still-1.webp"),
+                &solid_bgra([0, 255, 0, 255]),
+            )?;
+            let mut system = audio::AudioTrack::create(&dir_path.join("system.f32"))?;
+            let mut microphone = audio::AudioTrack::create(&dir_path.join("microphone.f32"))?;
+            system.packet(0, &[0.4, 0.2].repeat(64))?;
+            microphone.packet(0, &[0.2, 0.6].repeat(64))?;
+            system.finish(TICKS_PER_SECOND)?;
+            microphone.finish(TICKS_PER_SECOND)?;
+            let session = RecordedSession {
+                directory,
+                manifest: synthetic_manifest(
+                    TICKS_PER_SECOND,
+                    Vec::new(),
+                    vec![
+                        StillFrame {
+                            file: "still-0.webp".into(),
+                            time_100ns: 0,
+                            duration_100ns: 5_000_000,
+                        },
+                        StillFrame {
+                            file: "still-1.webp".into(),
+                            time_100ns: 5_000_000,
+                            duration_100ns: 5_000_000,
+                        },
+                    ],
+                ),
+                timeline: Timeline::default(),
+                exported: false,
+            };
+            Ok((session, dir_path))
+        };
+
+        // Preview through a Mutex<RecordedSession> without holding any reference across guards.
+        let (session, session_dir) = make_session()?;
+        let shared = Mutex::new(session);
+        let mut preview = shared.lock().unwrap().preview_session()?;
+        let mut options = EffectOptions {
+            show_pointer: false,
+            system_audio_gain: 1.0,
+            microphone_gain: 0.0,
+            ..Default::default()
+        };
+
+        let frame0 = preview.preview_frame(&shared.lock().unwrap(), 0, &options)?;
+        assert_eq!(&frame0.pixels[..4], &[0, 0, 255, 255][..]);
+        let frame1 = preview.preview_frame(&shared.lock().unwrap(), 5_000_000, &options)?;
+        assert_eq!(&frame1.pixels[..4], &[0, 255, 0, 255][..]);
+
+        let audio_sys = preview.preview_audio(&shared.lock().unwrap(), 0, 4, &options)?;
+        assert!((audio_sys[0] - 0.4).abs() < 1e-6);
+        assert!((audio_sys[1] - 0.2).abs() < 1e-6);
+
+        // Continuous gain switch on the reused mixer.
+        options.system_audio_gain = 0.0;
+        options.microphone_gain = 1.0;
+        let audio_mic = preview.preview_audio(&shared.lock().unwrap(), 1_000, 4, &options)?;
+        assert!((audio_mic[0] - 0.2).abs() < 1e-6);
+        assert!((audio_mic[1] - 0.6).abs() < 1e-6);
+
+        options.system_audio_gain = 0.5;
+        options.microphone_gain = 0.5;
+        let audio_mix = preview.preview_audio(&shared.lock().unwrap(), 0, 4, &options)?;
+        assert!((audio_mix[0] - 0.3).abs() < 1e-6);
+        assert!((audio_mix[1] - 0.4).abs() < 1e-6);
+
+        // Releasing preview handles must allow export and temp-dir cleanup without sharing errors.
+        preview.reset();
+        let export_path = root.join("preview-export.webp");
+        let cancel = AtomicBool::new(false);
+        let trim = shared.lock().unwrap().full_range();
+        shared.lock().unwrap().export_with_cancel(
+            &export_path,
+            ExportFormat::WebP,
+            trim,
+            &options,
+            &cancel,
+        )?;
+        assert!(export_path.exists());
+        assert!(!session_dir.exists());
+
+        // Cancel/close path also cleans up cleanly once preview handles are dropped.
+        let (mut session2, session2_dir) = make_session()?;
+        let _ = preview.preview_frame(&session2, 0, &options)?;
+        let _ = preview.preview_audio(&session2, 0, 4, &options)?;
+        drop(preview);
+        session2.cancel()?;
+        assert!(!session2_dir.exists());
+
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
 }

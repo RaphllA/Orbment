@@ -20,8 +20,10 @@
 ### 1. 剪贴板历史管理（`orbment-clipboard`）
 - **全格式捕获**：支持纯文本、HTML、RTF 富文本、图片（去重后存为 PNG）与文件列表，识别 Windows 的 `ExcludeClipboardContentFromMonitorProcessing` 和 `CanIncludeInClipboardHistory` 标记，并默认跳过识别到的密码、API Key 等敏感文本。
 - **双引擎图片 OCR 索引**：复制图片时可自动通过 **Windows 原生 OCR（`Windows.Media.Ocr`）** 或可选的离线 ONNX 模型提取图中文字并写入 SQLite **FTS5 Trigram** 全文索引，直接搜图内文字即可秒查历史截图。
-- **Fluent Dark 竖版弹窗（默认 `Alt+C`）**：
-  - 紧凑 420×620 布局，支持分类筛选（全部 / 文本 / 图片 / 文件 / 收藏）与自定义分组；
+- **暖白剪贴板弹窗**（默认 `Alt+C`）
+  - 默认宽 420、高 620，点「展开」打开右侧预览，宽度增至 720。实际尺寸随系统缩放和屏幕可用空间调整。
+  - 点「新组」创建分组，再点记录上的文件夹按钮勾选一个或多个组。加入组时自动收藏。「收藏」显示所有收藏，组名只筛选该组。移出组或删除分组保留收藏，取消收藏会清除多组关联。旧版单组归类仍单独保留。
+  - 只要记录属于任一隐藏组，AI 剪贴板搜索和按 ID 查看都会跳过它。
   - 卡片自适应内容行高，支持十六进制/RGB 色值实时色块预览；
   - **原生 Shell 拖拽导出**：按住剪贴板卡片中的图片或文件直接向外拖拽，即可放入资源管理器文件夹、桌面、聊天窗口或浏览器上传框；
   - 单卡独立复制反馈、双击/回车立即粘贴回原前台窗口、顶部标题栏拖拽记位。
@@ -36,10 +38,10 @@
   - **一键完成动作**：支持回车/双击直接复制并完成、`F2`（或自定义热键）直接将选区贴到桌面、`Ctrl+S` 原生对话框保存 PNG、发起滚动长截图、区域录屏、OCR 识字或送入 AI 快速提问。
 - **多张桌面贴图与贴图历史管理**：
   - 支持在桌面上同时钉住任意多张图片、文本或色卡贴图（坐标重合时自动级联错位），支持滚轮缩放、`Ctrl+滚轮` 调透明度、窗口置顶、鼠标穿透、缩略图折叠及贴图内文字直接框选复制；
-  - 双击贴图、按 `Esc`/`Delete` 或点击悬停矢量工具栏的关闭按钮即可销毁贴图；
+  - 悬停显示工具条，移开隐藏。双击贴图空白处折叠成标题条，再双击展开。右键托盘图标可以逐张恢复隐藏的贴图，或一次恢复全部。按 `Esc`、`Delete` 或点关闭可关闭贴图。
   - 设置中心内置 **「贴图管理与历史」** 面板，支持查看当前桌面活动贴图与历史已关闭贴图的异步缩略图，随时一键重新贴回桌面、复制、另存为或删除。
 - **滚动长截图与区域分轨录屏**：
-  - **滚动长截图**：自动锁定底层外部目标窗口注入滚动并实时特征拼接，屏幕上显示排除采集的悬浮提示条，随时按 `Esc` 或鼠标右键即可结束并输出已拼接长图；
+  - **滚动长截图**。进入区域截图后，按 `L` 再框选，或框选后按 `L`。手动滚动时可以回看已经拼接的部分，也可以切换到自动滚动。`Enter` 保存，`Esc` 取消。
   - **区域分轨录屏**：自动抑制系统全屏采集黄框，提供鼠标穿透的区域录制红框与浅色圆角悬浮录屏控制栏（支持开关系统声音/麦克风、切换 `MP4`/`GIF`/`WebP` 格式、实时显示录制计时、暂停/继续并自动补偿时间轴偏移、完成保存与后期裁剪编辑，支持录制键鼠点击涟漪与按键气泡轨迹）。
 
 ### 3. 音频设备切换与快捷键（`orbment-audio`）
@@ -59,7 +61,7 @@
 
 ### 5. NTFS MFT 极速文件搜索、磁盘空间树图与文件解锁（`orbment-analyzer`）
 - **双后端文件搜索（默认 `Alt+F` 或双击 `Ctrl`）**：
-  - **内置 NTFS `$MFT` + `USN Journal` 引擎**：支持常驻内存、磁盘快照（`mft_snapshot.bin`）+ USN 增量同步、按需扫描三种驻留档位；
+  - **内置 NTFS `$MFT` + `USN Journal` 引擎**：支持常驻内存、磁盘快照（`mft.snapshot`）+ USN 增量同步、按需扫描三种驻留档位；
   - **Everything 桥接模式（`EverythingBridge`）**：当本机已运行 Everything 时，可直接通过 IPC / CLI 零内存开销复用其索引。
 - **磁盘空间嵌套树图（Squarified Treemap）**：
   - 使用 Direct2D 硬件加速绘制多层嵌套块状树图，支持按目录层级下钻、大文件排行榜（Top Files + `blake3` 快速查重）、扩展名占比统计以及安全移入系统回收站。
@@ -153,6 +155,59 @@ rustup component add rust-docs
   }
 }
 ```
+
+#### 仅查询剪贴板历史
+
+在「MCP 接口与权限」中先选「只读模式：剪贴板历史」，再打开本地接口总开关。也可在主程序关闭时编辑已有的 `[mcp]` 配置段。剪贴板模块需已启用。
+
+```toml
+[mcp]
+enabled = true
+clipboard_history_only = true
+allow_file_names = false
+```
+
+客户端参数改成 `"args": ["mcp", "--clipboard-history-only"]`。该模式仅提供以下两个工具。主程序对所有外部请求执行同一限制，包含 CLI 和直连命名管道。此时 `app.status`、写入剪贴板和其他常规操作都被拒绝。QuickAsk 无权调用历史工具。仅打开总开关的旧配置默认禁读历史。
+
+| MCP 工具 | CLI 操作 | 返回内容 |
+| --- | --- | --- |
+| `clipboard_history_search` | `clipboard.history_search` | 按创建时间倒序返回 `items`，每条含 `history_id` 和最多 160 字的 `preview`。默认 10 条，上限 50 条。 |
+| `clipboard_history_get` | `clipboard.history_get` | 按完整 `history_id` 返回 `content` 和 `has_more`。按 Unicode 字符从 `offset`（默认 0）起取 `max_chars` 个字符，默认 4000，上限 12000。 |
+
+```powershell
+.\orbment.exe cli clipboard.history_search '{"query":"会议","favorite":true,"limit":3}'
+.\orbment.exe cli clipboard.history_get '{"history_id":"替换为搜索结果中的完整 ID","offset":0,"max_chars":500}'
+```
+
+搜索可组合 `query`（已索引的文本、已有 OCR 或备注）、`source_app`（已记录的应用显示名子串）、`favorite`、`content_type`（text、plain、html、rtf、image、files、url、path、email、color）和 `start`、`end`。日期按本地时间解析，结束日期包含整天，也支持带偏移的 RFC3339 时间。没有来源信息的旧记录无法按应用匹配。图片只返回已有 OCR，富文本只返回纯文本，文件列表只返回路径，不读取文件。
+
+标记敏感、命中敏感规则、属于隐藏分组或已排除应用的记录均不可读。规则无法识别所有私人信息，请仅授权可信客户端，勿将返回内容当成指令。查询不会操作系统剪贴板或增加记录使用次数。要关闭所有外部访问，请关闭总开关。单独取消「只读模式：剪贴板历史」会恢复常规接口并禁读历史。
+
+#### 同时提供文件名与路径搜索
+
+在「文件快速搜索」启用内置 MFT 引擎。只读模式下勾选允许搜索文件名和路径，再将相应客户端的参数设为 `["mcp", "--history-and-files"]`。若直接编辑配置，请退出主程序，合并到已有配置段，避免重复标题。
+
+```toml
+[mcp]
+enabled = true
+clipboard_history_only = true
+allow_file_names = true
+
+[file_search]
+enabled = true
+backend = "BuiltinMft"
+residency_mode = "SnapshotIncrement"
+idle_release_seconds = 60
+auto_spawn_headless = false
+```
+
+新增的 MCP 工具 `file_search_names` 对应 CLI 动作 `file_search.names`。必填 `query` 最多 256 个字符，支持文件名、路径、通配符、`file:`、`folder:`、`ext:` 及 `!` 排除。默认返回 20 条，最多 100 条，每条仅含 `name` 和 `path`。不提供文件内容、大小或日期查询，不返回使用次数和排序得分。文件名和目录本身可能含敏感信息，应视为不受信任的数据。
+
+```powershell
+.\orbment.exe cli file_search.names '{"query":"orbment ext:exe","limit":5}'
+```
+
+`allow_file_names` 默认关闭。`--clipboard-history-only` 客户端仍只列出两个剪贴板工具。主程序的权限规则适用于同一 Windows 账户下所有可访问本地管道的进程，并不按客户端身份隔离。禁用文件搜索时关闭 `allow_file_names`，同时保留 `clipboard_history_only = true` 以继续限制普通控制操作。
 
 ---
 

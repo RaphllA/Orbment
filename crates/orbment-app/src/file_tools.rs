@@ -70,12 +70,23 @@ struct QueueState {
     accepting: bool,
     queued: usize,
     idle: bool,
+    search_events: usize,
+}
+
+fn supersedes_search(action: &FileToolsAction) -> bool {
+    matches!(
+        action,
+        FileToolsAction::Search { .. }
+            | FileToolsAction::SearchOpened
+            | FileToolsAction::SearchClosed
+    )
 }
 
 pub fn is_request(action: &str) -> bool {
     matches!(
         action,
         "file_search.query"
+            | "file_search.names"
             | "disk_analyzer.top_consumers"
             | "disk_analyzer.file_lock_query"
             | "disk_analyzer.file_unlock"
@@ -250,11 +261,13 @@ impl FileTools {
         if !queue.accepting {
             return Err(Box::new(work));
         }
+        let search_event = matches!(&work, Work::Ui(action) if supersedes_search(action));
         self.sender
             .as_ref()
             .unwrap()
             .send(work)
             .map_err(|error| Box::new(error.0))?;
+        queue.search_events += usize::from(search_event);
         queue.queued += 1;
         queue.idle = false;
         Ok(())
@@ -266,7 +279,10 @@ impl FileTools {
         {
             let mut state = self.state.lock().unwrap();
             state.busy = true;
-            if matches!(&work, Work::Ui(FileToolsAction::Search { .. } | FileToolsAction::SearchOpened)) {
+            if matches!(
+                &work,
+                Work::Ui(FileToolsAction::Search { .. } | FileToolsAction::SearchOpened)
+            ) {
                 state.search_query = None;
             }
             if !matches!(
@@ -569,6 +585,9 @@ impl Worker {
                     self.publish_status(None);
                 }
                 Work::Ui(action) => {
+                    if supersedes_search(&action) {
+                        self.queue.lock().unwrap().search_events -= 1;
+                    }
                     let result = self.ui(&database, action);
                     self.pending.fetch_sub(1, Ordering::AcqRel);
                     self.publish_status(None);
@@ -656,6 +675,32 @@ impl Worker {
         }
     }
 
+    fn has_pending_search_events(&self) -> bool {
+        self.queue.lock().unwrap().search_events != 0
+    }
+
+    fn search_builtin<T>(
+        &mut self,
+        database: &rusqlite::Connection,
+        query: impl FnOnce(
+            &orbment_analyzer::mft_engine::MftTree,
+            &FileSearchConfig,
+            &HashMap<String, u64>,
+        ) -> std::result::Result<T, String>,
+    ) -> Result<T> {
+        let mut statement =
+            database.prepare("SELECT full_path, run_count FROM file_run_history")?;
+        let history = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
+            })?
+            .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+        let config = self.search.clone();
+        self.with_tree(None, false, |tree| {
+            query(tree, &config, &history).map_err(anyhow::Error::msg)
+        })
+    }
+
     fn search(
         &mut self,
         database: &rusqlite::Connection,
@@ -667,17 +712,8 @@ impl Worker {
             return file_search::query_everything(&self.search, query, limit)
                 .map_err(anyhow::Error::msg);
         }
-        let mut statement =
-            database.prepare("SELECT full_path, run_count FROM file_run_history")?;
-        let history = statement
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
-            })?
-            .collect::<rusqlite::Result<HashMap<_, _>>>()?;
-        let config = self.search.clone();
-        self.with_tree(None, false, |tree| {
-            file_search::query_builtin(tree, &config, query, limit, &history)
-                .map_err(anyhow::Error::msg)
+        self.search_builtin(database, |tree, config, history| {
+            file_search::query_builtin(tree, config, query, limit, history)
         })
     }
 
@@ -702,6 +738,26 @@ impl Worker {
         params: Value,
     ) -> Result<Value> {
         match action {
+            "file_search.names" => {
+                let args: SearchParams = crate::parameters(params)?;
+                ensure!(
+                    self.search.enabled && self.search.backend == "BuiltinMft",
+                    "Built-in file search is disabled"
+                );
+                let limit = args.limit.unwrap_or(20);
+                let query = file_search::NameSearch::parse(&args.query, limit)
+                    .map_err(anyhow::Error::msg)?;
+                let config = self.search.clone();
+                // Do not expose launch history, size, timestamps, attributes or scores.
+                self.with_tree(None, false, |tree| {
+                    let rows = query.execute(tree, &config).map_err(anyhow::Error::msg)?;
+                    Ok(Value::Array(
+                        rows.into_iter()
+                            .map(|row| serde_json::json!({"name":row.name,"path":row.path}))
+                            .collect(),
+                    ))
+                })
+            }
             "file_search.query" => {
                 let args: SearchParams = crate::parameters(params)?;
                 Ok(serde_json::to_value(self.search(
@@ -746,17 +802,50 @@ impl Worker {
         }
     }
 
+    fn publish_ui_search(
+        &self,
+        query: String,
+        results: Result<Option<Vec<file_search::SearchResult>>>,
+    ) -> Result<()> {
+        if !self.has_pending_search_events()
+            && let Some(results) = results?
+        {
+            let mut state = self.state.lock().unwrap();
+            state.search_results = results;
+            state.search_query = Some(query);
+            state.error = None;
+        }
+        Ok(())
+    }
+
+    fn search_ui(&mut self, database: &rusqlite::Connection, query: String) -> Result<()> {
+        // Opening the window may have loaded the index while more input arrived.
+        // Only the read is disposable. Lifecycle events and IPC always run in order.
+        if self.has_pending_search_events() {
+            return Ok(());
+        }
+        self.state.lock().unwrap().search_query = None;
+        let results = if !self.search.enabled {
+            Err(anyhow!("{}", tr("file_tools.error.disabled")))
+        } else if self.search.backend == "EverythingBridge" {
+            file_search::query_everything(&self.search, &query, 100)
+                .map(Some)
+                .map_err(anyhow::Error::msg)
+        } else {
+            let queue = self.queue.clone();
+            self.search_builtin(database, |tree, config, history| {
+                query_ui_builtin(tree, config, &query, 100, history, &queue)
+            })
+        };
+        self.publish_ui_search(query, results)
+    }
+
     fn ui(&mut self, database: &rusqlite::Connection, action: FileToolsAction) -> Result<()> {
         match action {
             FileToolsAction::SearchOpened => {
                 self.search_open = true;
                 self.sync_refs()?;
-                self.state.lock().unwrap().search_query = None;
-                let results = self.search(database, "", 100)?;
-                let mut state = self.state.lock().unwrap();
-                state.search_results = results;
-                state.search_query = Some(String::new());
-                state.error = None;
+                self.search_ui(database, String::new())?;
             }
             FileToolsAction::SearchClosed => {
                 self.search_open = false;
@@ -783,14 +872,7 @@ impl Worker {
                 self.analysis_revision = None;
                 self.sync_refs()?;
             }
-            FileToolsAction::Search { query } => {
-                self.state.lock().unwrap().search_query = None;
-                let results = self.search(database, &query, 100)?;
-                let mut state = self.state.lock().unwrap();
-                state.search_results = results;
-                state.search_query = Some(query);
-                state.error = None;
-            }
+            FileToolsAction::Search { query } => self.search_ui(database, query)?,
             FileToolsAction::Analyze { target, filter } => {
                 let target = checked_path(&target)?;
                 self.analyze(&target, &filter, true)?;
@@ -873,6 +955,19 @@ impl Worker {
         }
         Ok(())
     }
+}
+
+fn query_ui_builtin(
+    tree: &orbment_analyzer::mft_engine::MftTree,
+    config: &FileSearchConfig,
+    query: &str,
+    limit: usize,
+    history: &HashMap<String, u64>,
+    queue: &Mutex<QueueState>,
+) -> std::result::Result<Option<Vec<file_search::SearchResult>>, String> {
+    file_search::query_builtin_cancellable(tree, config, query, limit, history, || {
+        queue.lock().unwrap().search_events != 0
+    })
 }
 
 #[derive(Deserialize)]
@@ -1151,8 +1246,7 @@ mod tests {
     use orbment_core::ipc::ActionRequest;
     use std::sync::atomic::AtomicBool;
 
-    #[test]
-    fn journal_revision_changes_do_not_rebuild_the_open_analysis() {
+    fn test_worker() -> Worker {
         let search = FileSearchConfig {
             enabled: false,
             ..Default::default()
@@ -1161,7 +1255,7 @@ mod tests {
             disk_revision: 42,
             ..Default::default()
         }));
-        let mut worker = Worker {
+        Worker {
             engine: MftEngine::new(PathBuf::new(), search.clone()),
             search,
             disk: DiskAnalyzerConfig {
@@ -1182,12 +1276,142 @@ mod tests {
             analysis_revision: Some(u64::MAX),
             analysis_config_dirty: false,
             lock_path: None,
+        }
+    }
+
+    #[test]
+    fn stale_window_reads_skip_search_but_open_and_close_still_run() {
+        let mut worker = test_worker();
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        worker.queue.lock().unwrap().search_events = 1;
+        worker.ui(&db, FileToolsAction::SearchOpened).unwrap();
+        assert!(worker.search_open);
+        worker.search_ui(&db, "过时".into()).unwrap();
+        worker.ui(&db, FileToolsAction::SearchClosed).unwrap();
+        assert!(!worker.search_open);
+        worker.queue.lock().unwrap().search_events = 0;
+        // The newest (cleared) query must actually run and report disabled search.
+        assert!(worker.search_ui(&db, String::new()).is_err());
+    }
+
+    #[test]
+    fn queued_search_or_close_cancels_ui_query_and_suppresses_stale_publish() {
+        use orbment_analyzer::mft_engine::{MftNode, MftTree};
+
+        let mut tree = MftTree::default();
+        let root = r"C:\";
+        tree.nodes.push(MftNode {
+            parent_index: u32::MAX,
+            name_offset: 0,
+            name_len: root.len() as u16,
+            flags: 1,
+            ..Default::default()
+        });
+        tree.strings.extend_from_slice(root.as_bytes());
+        for i in 0..5000usize {
+            let name = format!("doc-{i:04}.txt");
+            tree.nodes.push(MftNode {
+                parent_index: 0,
+                name_offset: tree.strings.len() as u32,
+                name_len: name.len() as u16,
+                logical_size: i as u64,
+                allocated_size: 4096,
+                ..Default::default()
+            });
+            tree.strings.extend_from_slice(name.as_bytes());
+        }
+
+        let mut worker = test_worker();
+        worker.search = FileSearchConfig {
+            enabled: true,
+            ..Default::default()
         };
+        let history = HashMap::from([(r"C:\doc-3000.txt".to_string(), 2)]);
+
+        // Uncancelled UI read matches query_builtin and publishes results.
+        let expected =
+            file_search::query_builtin(&tree, &worker.search, "", 100, &history).unwrap();
+        let uncancelled =
+            query_ui_builtin(&tree, &worker.search, "", 100, &history, &worker.queue).unwrap();
+        let results = uncancelled.expect("uncancelled UI read must return results");
+        assert_eq!(results.len(), expected.len());
+        for (lhs, rhs) in results.iter().zip(&expected) {
+            assert_eq!(lhs.path, rhs.path);
+            assert_eq!(lhs.name, rhs.name);
+            assert_eq!(lhs.score, rhs.score);
+        }
+        worker
+            .publish_ui_search(String::new(), Ok(Some(results)))
+            .unwrap();
+        {
+            let state = worker.state.lock().unwrap();
+            assert_eq!(state.search_query.as_deref(), Some(""));
+            assert_eq!(state.search_results.len(), expected.len());
+            assert_eq!(state.search_results[0].path, expected[0].path);
+            assert!(state.error.is_none());
+        }
+
+        // Queuing a new search input or window close cancels the UI read and publishes nothing.
+        for action in [
+            FileToolsAction::Search {
+                query: "新键".into(),
+            },
+            FileToolsAction::SearchClosed,
+        ] {
+            let mut tools = FileTools::new(
+                PathBuf::new(),
+                FileSearchConfig {
+                    enabled: false,
+                    ..Default::default()
+                },
+                DiskAnalyzerConfig {
+                    enabled: false,
+                    ..Default::default()
+                },
+                HWND::default(),
+            )
+            .unwrap();
+            let (sender, _receiver) = mpsc::channel();
+            tools.sender = Some(sender);
+            tools.queue.lock().unwrap().accepting = true;
+            assert!(tools.send(Work::Ui(action)).is_ok());
+
+            worker.queue = tools.queue.clone();
+            assert!(
+                query_ui_builtin(&tree, &worker.search, "", 100, &history, &worker.queue)
+                    .unwrap()
+                    .is_none()
+            );
+            worker.publish_ui_search("过时".into(), Ok(None)).unwrap();
+            worker
+                .publish_ui_search("过时".into(), Err(anyhow!("stale failure")))
+                .unwrap();
+            worker
+                .publish_ui_search("过时".into(), Ok(Some(Vec::new())))
+                .unwrap();
+            let state = worker.state.lock().unwrap();
+            assert_eq!(state.search_query.as_deref(), Some(""));
+            assert_eq!(state.search_results.len(), expected.len());
+            assert!(state.error.is_none());
+        }
+
+        // When no newer search event is queued, real errors still surface.
+        worker.queue = Arc::new(Mutex::new(QueueState::default()));
+        assert!(
+            worker
+                .publish_ui_search("bad".into(), Err(anyhow!("real failure")))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn journal_revision_changes_do_not_rebuild_the_open_analysis() {
+        let mut worker = test_worker();
         assert_ne!(worker.analysis_revision, Some(worker.engine.revision()));
         for _ in 0..3 {
             assert!(worker.refresh_analysis().is_none());
         }
-        assert_eq!(state.lock().unwrap().disk_revision, 42);
+        assert_eq!(worker.state.lock().unwrap().disk_revision, 42);
     }
 
     #[test]
@@ -1294,6 +1518,20 @@ mod tests {
         let mut rounded = params;
         rounded["creation_time"] = json!(134_000_000_000_000_001_u64);
         assert!(serde_json::from_value::<UnlockParams>(rounded).is_err());
+    }
+
+    #[test]
+    fn only_window_search_events_supersede_pending_queries() {
+        assert!(supersedes_search(&FileToolsAction::SearchOpened));
+        assert!(supersedes_search(&FileToolsAction::Search {
+            query: "中文".into()
+        }));
+        assert!(supersedes_search(&FileToolsAction::Search {
+            query: String::new()
+        }));
+        assert!(supersedes_search(&FileToolsAction::SearchClosed));
+        assert!(!supersedes_search(&FileToolsAction::Duplicates));
+        assert!(!supersedes_search(&FileToolsAction::DiskClosed));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use crate::CapturedImage;
 use anyhow::{Context, Result, ensure};
-use std::{ffi::c_void, path::Path, rc::Rc};
+use std::{ffi::c_void, mem::MaybeUninit, path::Path, rc::Rc};
 use windows::{
     Win32::{
         Foundation::{FreeLibrary, HMODULE},
@@ -123,23 +123,61 @@ impl MediaRuntime {
             Ok(IMFAttributes::from_raw(raw))
         }
     }
-    fn sample(&self, bytes: &[u8], time: i64, duration: i64) -> Result<IMFSample> {
+    fn sample_with<F>(
+        &self,
+        capacity: usize,
+        time: i64,
+        duration: i64,
+        write: F,
+    ) -> Result<IMFSample>
+    where
+        F: FnOnce(&mut [MaybeUninit<u8>]) -> Result<usize>,
+    {
+        let capacity_u32: u32 = capacity.try_into()?;
+        let (sample, buffer) = unsafe {
+            let mut raw_sample = std::ptr::null_mut();
+            (self.create_sample)(&mut raw_sample).ok()?;
+            let sample = IMFSample::from_raw(raw_sample);
+            let mut raw_buffer = std::ptr::null_mut();
+            (self.create_buffer)(capacity_u32, &mut raw_buffer).ok()?;
+            let buffer = IMFMediaBuffer::from_raw(raw_buffer);
+            (sample, buffer)
+        };
+        let written = write_locked_buffer(&buffer, capacity, write)?;
+        let written_u32: u32 = written.try_into()?;
         unsafe {
-            let mut raw = std::ptr::null_mut();
-            (self.create_sample)(&mut raw).ok()?;
-            let sample = IMFSample::from_raw(raw);
-            (self.create_buffer)(bytes.len().try_into()?, &mut raw).ok()?;
-            let buffer = IMFMediaBuffer::from_raw(raw);
-            let mut target = std::ptr::null_mut();
-            buffer.Lock(&mut target, None, None)?;
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), target, bytes.len());
-            buffer.Unlock()?;
-            buffer.SetCurrentLength(bytes.len().try_into()?)?;
+            buffer.SetCurrentLength(written_u32)?;
             sample.AddBuffer(&buffer)?;
             sample.SetSampleTime(time)?;
             sample.SetSampleDuration(duration)?;
-            Ok(sample)
         }
+        Ok(sample)
+    }
+    fn sample(&self, bytes: &[u8], time: i64, duration: i64) -> Result<IMFSample> {
+        self.sample_with(bytes.len(), time, duration, |dst| {
+            // SAFETY: `dst` has length `bytes.len()` and does not overlap `bytes`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    dst.as_mut_ptr().cast::<u8>(),
+                    bytes.len(),
+                );
+            }
+            Ok(bytes.len())
+        })
+    }
+    fn bgra_frame_sample(
+        &self,
+        image: &CapturedImage,
+        time: i64,
+        duration: i64,
+    ) -> Result<IMFSample> {
+        // VideoWriter checks dimensions before allocating. The copy verifies the
+        // source length against the locked destination, including for direct calls.
+        // MF RGB32 uses a positive bottom-up stride; captures are top-down BGRA.
+        self.sample_with(image.pixels.len(), time, duration, |dst| {
+            write_bottom_up_bgra(&image.pixels, image.width, image.height, dst)
+        })
     }
 }
 impl Drop for MediaRuntime {
@@ -237,19 +275,8 @@ impl VideoWriter {
         }
     }
     pub fn frame(&self, image: &CapturedImage, time: i64, duration: i64) -> Result<()> {
-        ensure!(
-            image.width == self.width
-                && image.height == self.height
-                && image.pixels.len() == self.width as usize * self.height as usize * 4,
-            "encoder frame dimensions changed"
-        );
-        // MF RGB32 uses a positive bottom-up stride; captures are top-down BGRA.
-        let row = self.width as usize * 4;
-        let mut pixels = Vec::with_capacity(image.pixels.len());
-        for y in (0..self.height as usize).rev() {
-            pixels.extend_from_slice(&image.pixels[y * row..(y + 1) * row]);
-        }
-        let sample = self.runtime.sample(&pixels, time, duration)?;
+        validate_frame_image(self.width, self.height, image)?;
+        let sample = self.runtime.bgra_frame_sample(image, time, duration)?;
         unsafe {
             self.writer.WriteSample(self.video, &sample)?;
         }
@@ -423,6 +450,371 @@ impl VideoReader {
                     )));
                 }
             }
+        }
+    }
+}
+
+trait MediaBufferLock {
+    unsafe fn lock_raw(&self) -> Result<(*mut u8, usize)>;
+    unsafe fn unlock_raw(&self) -> Result<()>;
+}
+
+impl MediaBufferLock for IMFMediaBuffer {
+    unsafe fn lock_raw(&self) -> Result<(*mut u8, usize)> {
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        let mut max_len = 0u32;
+        unsafe {
+            self.Lock(&mut ptr, Some(&mut max_len), None)?;
+        }
+        Ok((ptr, max_len as usize))
+    }
+
+    unsafe fn unlock_raw(&self) -> Result<()> {
+        unsafe {
+            self.Unlock()?;
+        }
+        Ok(())
+    }
+}
+
+struct LockedMediaBuffer<'a, B: MediaBufferLock + ?Sized> {
+    buffer: &'a B,
+    ptr: *mut u8,
+    max_len: usize,
+    unlocked: bool,
+}
+
+impl<'a, B: MediaBufferLock + ?Sized> LockedMediaBuffer<'a, B> {
+    fn lock(buffer: &'a B) -> Result<Self> {
+        let (ptr, max_len) = unsafe { buffer.lock_raw() }?;
+        Ok(Self {
+            buffer,
+            ptr,
+            max_len,
+            unlocked: false,
+        })
+    }
+
+    fn as_uninit_slice_mut(&mut self, len: usize) -> Result<&mut [MaybeUninit<u8>]> {
+        ensure!(
+            len <= self.max_len && len <= isize::MAX as usize,
+            "Media Foundation buffer capacity is smaller than requested"
+        );
+        if len == 0 {
+            return Ok(&mut []);
+        }
+        ensure!(
+            !self.ptr.is_null(),
+            "Media Foundation buffer lock returned null"
+        );
+        // SAFETY: `lock_raw` guarantees `ptr` points to at least `max_len >= len` writable bytes
+        // until `unlock_raw`, and `MaybeUninit<u8>` allows uninitialized memory.
+        Ok(unsafe { std::slice::from_raw_parts_mut(self.ptr.cast::<MaybeUninit<u8>>(), len) })
+    }
+
+    fn unlock(mut self) -> Result<()> {
+        self.unlocked = true;
+        unsafe { self.buffer.unlock_raw() }
+    }
+}
+
+impl<B: MediaBufferLock + ?Sized> Drop for LockedMediaBuffer<'_, B> {
+    fn drop(&mut self) {
+        if !self.unlocked {
+            let _ = unsafe { self.buffer.unlock_raw() };
+        }
+    }
+}
+
+fn write_locked_buffer<B, F>(buffer: &B, capacity: usize, write: F) -> Result<usize>
+where
+    B: MediaBufferLock + ?Sized,
+    F: FnOnce(&mut [MaybeUninit<u8>]) -> Result<usize>,
+{
+    let mut locked = LockedMediaBuffer::lock(buffer)?;
+    let dst = locked.as_uninit_slice_mut(capacity)?;
+    let written = write(dst)?;
+    ensure!(
+        written <= capacity,
+        "written Media Foundation sample length exceeds buffer capacity"
+    );
+    locked.unlock()?;
+    Ok(written)
+}
+
+fn bgra_byte_len(width: u32, height: u32) -> Option<usize> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+}
+
+fn validate_frame_image(width: u32, height: u32, image: &CapturedImage) -> Result<()> {
+    ensure!(
+        image.width == width
+            && image.height == height
+            && bgra_byte_len(width, height) == Some(image.pixels.len()),
+        "encoder frame dimensions changed"
+    );
+    Ok(())
+}
+
+fn write_bottom_up_bgra(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    dst: &mut [MaybeUninit<u8>],
+) -> Result<usize> {
+    let total = bgra_byte_len(width, height)
+        .filter(|&len| len == src.len())
+        .ok_or_else(|| anyhow::anyhow!("invalid BGRA frame dimensions or byte length"))?;
+    ensure!(
+        dst.len() >= total,
+        "target media buffer is smaller than BGRA frame"
+    );
+    let row_bytes = width as usize * 4;
+    for (dst_row, src_row) in src.chunks_exact(row_bytes).rev().enumerate() {
+        let dst_offset = dst_row * row_bytes;
+        // SAFETY: `dst` has at least `total == height * row_bytes` bytes, `src_row` has
+        // `row_bytes` bytes, and `src`/`dst` are non-overlapping slices.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                src_row.as_ptr(),
+                dst.as_mut_ptr().add(dst_offset).cast::<u8>(),
+                row_bytes,
+            );
+        }
+    }
+    Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, UnsafeCell};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    struct FakeBuffer {
+        storage: UnsafeCell<Vec<MaybeUninit<u8>>>,
+        locks: Cell<usize>,
+        unlocks: Cell<usize>,
+        fail_lock: bool,
+        fail_unlock: bool,
+    }
+
+    impl FakeBuffer {
+        fn new(len: usize) -> Self {
+            Self {
+                storage: UnsafeCell::new(vec![MaybeUninit::uninit(); len]),
+                locks: Cell::new(0),
+                unlocks: Cell::new(0),
+                fail_lock: false,
+                fail_unlock: false,
+            }
+        }
+    }
+
+    impl MediaBufferLock for FakeBuffer {
+        unsafe fn lock_raw(&self) -> Result<(*mut u8, usize)> {
+            if self.fail_lock {
+                anyhow::bail!("lock failed");
+            }
+            self.locks.set(self.locks.get() + 1);
+            // SAFETY: single-threaded test buffer with no concurrent access while locked.
+            let storage = unsafe { &mut *self.storage.get() };
+            Ok((storage.as_mut_ptr().cast::<u8>(), storage.len()))
+        }
+
+        unsafe fn unlock_raw(&self) -> Result<()> {
+            self.unlocks.set(self.unlocks.get() + 1);
+            if self.fail_unlock {
+                anyhow::bail!("unlock failed");
+            }
+            Ok(())
+        }
+    }
+
+    fn synthetic_bgra(width: u32, height: u32) -> (Vec<u8>, Vec<u8>) {
+        let mut src = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                src.extend_from_slice(&[
+                    (x * 10 + 1) as u8,
+                    (y * 50 + 2) as u8,
+                    ((y * width + x) * 7 + 3) as u8,
+                    200 + (x + y) as u8,
+                ]);
+            }
+        }
+        let row = width as usize * 4;
+        let mut expected = Vec::with_capacity(src.len());
+        for y in (0..height as usize).rev() {
+            expected.extend_from_slice(&src[y * row..(y + 1) * row]);
+        }
+        (src, expected)
+    }
+
+    #[test]
+    fn bottom_up_bgra_reverses_non_square_rows_byte_for_byte() {
+        let (width, height) = (5, 3);
+        let (src, expected) = synthetic_bgra(width, height);
+        let mut dst = vec![MaybeUninit::<u8>::uninit(); src.len() + 8];
+        let written = write_bottom_up_bgra(&src, width, height, &mut dst).unwrap();
+        assert_eq!(written, src.len());
+        let actual: Vec<u8> = dst[..written]
+            .iter()
+            .copied()
+            .map(|b| unsafe { b.assume_init() })
+            .collect();
+        assert_eq!(actual, expected);
+        let row = width as usize * 4;
+        assert_eq!(&actual[..row], &src[2 * row..3 * row]);
+        assert_eq!(&actual[2 * row..3 * row], &src[..row]);
+    }
+
+    #[test]
+    fn bottom_up_bgra_rejects_invalid_dimensions_and_short_buffers() {
+        let mut dst = vec![MaybeUninit::<u8>::uninit(); 24];
+        assert!(write_bottom_up_bgra(&[], 0, 2, &mut dst).is_err());
+        assert!(write_bottom_up_bgra(&[], 2, 0, &mut dst).is_err());
+        assert!(write_bottom_up_bgra(&[], u32::MAX, u32::MAX, &mut dst).is_err());
+        assert!(write_bottom_up_bgra(&[0u8; 23], 3, 2, &mut dst).is_err());
+        let mut dst25 = [MaybeUninit::<u8>::uninit(); 25];
+        assert!(write_bottom_up_bgra(&[0u8; 25], 3, 2, &mut dst25).is_err());
+        assert!(write_bottom_up_bgra(&[0u8; 24], 3, 2, &mut dst[..23]).is_err());
+
+        let valid = CapturedImage {
+            width: 4,
+            height: 2,
+            pixels: vec![0u8; 32],
+        };
+        assert!(validate_frame_image(4, 2, &valid).is_ok());
+        assert!(validate_frame_image(2, 2, &valid).is_err());
+        assert!(validate_frame_image(4, 4, &valid).is_err());
+        let short = CapturedImage {
+            width: 4,
+            height: 2,
+            pixels: vec![0u8; 28],
+        };
+        assert!(validate_frame_image(4, 2, &short).is_err());
+    }
+
+    #[test]
+    fn locked_buffer_unlocks_on_success_error_and_panic() {
+        let (src, expected) = synthetic_bgra(3, 2);
+
+        let ok_buf = FakeBuffer::new(src.len());
+        let written = write_locked_buffer(&ok_buf, src.len(), |dst| {
+            write_bottom_up_bgra(&src, 3, 2, dst)
+        })
+        .unwrap();
+        assert_eq!(written, src.len());
+        assert_eq!((ok_buf.locks.get(), ok_buf.unlocks.get()), (1, 1));
+        let actual: Vec<u8> = unsafe { &*ok_buf.storage.get() }
+            .iter()
+            .copied()
+            .map(|b| unsafe { b.assume_init() })
+            .collect();
+        assert_eq!(actual, expected);
+
+        let err_buf = FakeBuffer::new(src.len());
+        assert!(
+            write_locked_buffer(&err_buf, src.len(), |_| anyhow::bail!("write error")).is_err()
+        );
+        assert_eq!((err_buf.locks.get(), err_buf.unlocks.get()), (1, 1));
+
+        let panic_buf = FakeBuffer::new(src.len());
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _ = write_locked_buffer(&panic_buf, src.len(), |_| panic!("write panic"));
+        }));
+        assert!(panicked.is_err());
+        assert_eq!((panic_buf.locks.get(), panic_buf.unlocks.get()), (1, 1));
+
+        let short_buf = FakeBuffer::new(src.len() - 1);
+        assert!(write_locked_buffer(&short_buf, src.len(), |_| Ok(src.len())).is_err());
+        assert_eq!((short_buf.locks.get(), short_buf.unlocks.get()), (1, 1));
+
+        let over_buf = FakeBuffer::new(src.len());
+        assert!(write_locked_buffer(&over_buf, src.len(), |_| Ok(src.len() + 1)).is_err());
+        assert_eq!((over_buf.locks.get(), over_buf.unlocks.get()), (1, 1));
+
+        let mut fail_lock = FakeBuffer::new(src.len());
+        fail_lock.fail_lock = true;
+        assert!(write_locked_buffer(&fail_lock, src.len(), |_| Ok(0)).is_err());
+        assert_eq!((fail_lock.locks.get(), fail_lock.unlocks.get()), (0, 0));
+
+        let mut fail_unlock = FakeBuffer::new(src.len());
+        fail_unlock.fail_unlock = true;
+        assert!(write_locked_buffer(&fail_unlock, src.len(), |_| Ok(0)).is_err());
+        assert_eq!((fail_unlock.locks.get(), fail_unlock.unlocks.get()), (1, 1));
+    }
+
+    #[test]
+    fn mf_bgra_frame_sample_unlocks_sets_length_and_reads_back() {
+        let runtime = MediaRuntime::load().expect("load Media Foundation runtime");
+        let (width, height) = (4, 3);
+        let (pixels, expected) = synthetic_bgra(width, height);
+        let image = CapturedImage {
+            width,
+            height,
+            pixels,
+        };
+        let time = 123_456i64;
+        let duration = 333_333i64;
+        let sample = runtime
+            .bgra_frame_sample(&image, time, duration)
+            .expect("create MF BGRA sample");
+        unsafe {
+            assert_eq!(sample.GetSampleTime().unwrap(), time);
+            assert_eq!(sample.GetSampleDuration().unwrap(), duration);
+            let buffer = sample.ConvertToContiguousBuffer().unwrap();
+            let mut data: *mut u8 = std::ptr::null_mut();
+            let mut current_len = 0u32;
+            buffer
+                .Lock(&mut data, None, Some(&mut current_len))
+                .expect("re-lock unlocked MF buffer");
+            let readback = if current_len > 0 {
+                std::slice::from_raw_parts(data, current_len as usize).to_vec()
+            } else {
+                Vec::new()
+            };
+            buffer.Unlock().expect("unlock MF buffer after readback");
+            assert_eq!(current_len as usize, expected.len());
+            assert_eq!(readback, expected);
+        }
+
+        let bad = CapturedImage {
+            width,
+            height,
+            pixels: vec![0u8; expected.len() - 4],
+        };
+        assert!(runtime.bgra_frame_sample(&bad, time, duration).is_err());
+
+        let mut raw = std::ptr::null_mut();
+        unsafe {
+            (runtime.create_buffer)(expected.len() as u32, &mut raw)
+                .ok()
+                .unwrap();
+        }
+        let buffer = unsafe { IMFMediaBuffer::from_raw(raw) };
+        assert!(
+            write_locked_buffer(&buffer, expected.len(), |_| anyhow::bail!("write failed"))
+                .is_err()
+        );
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _ = write_locked_buffer(&buffer, expected.len(), |_| panic!("write panic"));
+        }));
+        assert!(panicked.is_err());
+        unsafe {
+            let mut data: *mut u8 = std::ptr::null_mut();
+            let mut current_len = 99u32;
+            buffer
+                .Lock(&mut data, None, Some(&mut current_len))
+                .expect("lock MF buffer after error and panic");
+            buffer.Unlock().expect("unlock MF buffer");
+            assert_eq!(current_len, 0);
         }
     }
 }

@@ -29,7 +29,6 @@ pub enum OcrDecision {
     ChooseEngine,
     WindowsNative,
     OfflineOnnx,
-    OfflineUnavailable,
 }
 
 #[derive(Default)]
@@ -60,33 +59,44 @@ impl OcrRouter {
             .is_some_and(|engine| engine.is_ready())
     }
 
-    pub fn decision(&self, configured_tier: &str) -> Result<OcrDecision> {
-        Ok(match configured_tier {
-            "Ask" | "OfflineOnnx" if !self.offline_ready() => OcrDecision::WindowsNative,
-            "Ask" => OcrDecision::ChooseEngine,
-            "WindowsNative" => OcrDecision::WindowsNative,
-            "OfflineOnnx" => OcrDecision::OfflineOnnx,
+    /// Keep the decision and the exact engine checked together for this update only.
+    pub fn select(
+        &self,
+        configured_tier: &str,
+    ) -> Result<(OcrDecision, Option<std::sync::Arc<dyn OcrEngine>>)> {
+        match configured_tier {
+            "Ask" | "OfflineOnnx" => {
+                let engine = self
+                    .offline
+                    .read()
+                    .expect("OCR registration lock poisoned")
+                    .clone();
+                if let Some(engine) = engine.filter(|engine| engine.is_ready()) {
+                    return Ok(if configured_tier == "Ask" {
+                        (OcrDecision::ChooseEngine, None)
+                    } else {
+                        (OcrDecision::OfflineOnnx, Some(engine))
+                    });
+                }
+            }
+            "WindowsNative" => {}
             _ => anyhow::bail!("Invalid OCR tier: {configured_tier}"),
-        })
+        }
+        Ok((
+            OcrDecision::WindowsNative,
+            Some(std::sync::Arc::new(WindowsNativeOcr::default())),
+        ))
     }
 
-    /// The UI persists the user's choice in `app.ocr_engine_tier` before retrying.
+    pub fn decision(&self, configured_tier: &str) -> Result<OcrDecision> {
+        Ok(self.select(configured_tier)?.0)
+    }
+
+    /// The UI persists the user's choice before retrying.
     pub fn resolve(&self, configured_tier: &str) -> Result<std::sync::Arc<dyn OcrEngine>> {
-        match self.decision(configured_tier)? {
-            OcrDecision::WindowsNative => Ok(std::sync::Arc::new(WindowsNativeOcr::default())),
-            OcrDecision::OfflineOnnx => self
-                .offline
-                .read()
-                .expect("OCR registration lock poisoned")
-                .clone()
-                .filter(|engine| engine.is_ready())
-                .map_or_else(
-                    || Ok(std::sync::Arc::new(WindowsNativeOcr::default()) as _),
-                    Ok,
-                ),
-            OcrDecision::ChooseEngine => anyhow::bail!("{}", tr("ocr.choose_engine")),
-            OcrDecision::OfflineUnavailable => anyhow::bail!("{}", tr("ocr.offline_unavailable")),
-        }
+        self.select(configured_tier)?
+            .1
+            .context(tr("ocr.choose_engine"))
     }
 }
 
@@ -298,7 +308,10 @@ impl Drop for OcrApartment {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
 
     struct OfflineEngine(Arc<AtomicBool>);
 
@@ -329,10 +342,19 @@ mod tests {
         ready.store(true, Ordering::Relaxed);
         assert_eq!(router.decision("Ask").unwrap(), OcrDecision::ChooseEngine);
         assert!(router.resolve("Ask").is_err());
-        assert_eq!(router.decision("OfflineOnnx").unwrap(), OcrDecision::OfflineOnnx);
-        assert!(Arc::ptr_eq(&router.resolve("OfflineOnnx").unwrap(), &engine));
+        assert_eq!(
+            router.decision("OfflineOnnx").unwrap(),
+            OcrDecision::OfflineOnnx
+        );
+        assert!(Arc::ptr_eq(
+            &router.resolve("OfflineOnnx").unwrap(),
+            &engine
+        ));
         router.unregister_offline();
-        assert_eq!(router.decision("OfflineOnnx").unwrap(), OcrDecision::WindowsNative);
+        assert_eq!(
+            router.decision("OfflineOnnx").unwrap(),
+            OcrDecision::WindowsNative
+        );
         assert!(router.decision("invalid").is_err());
     }
 }

@@ -25,6 +25,19 @@ pub fn is_sensitive(text: &str) -> bool {
     SECRETS.is_match(text)
 }
 
+/// Additional export-only checks for legacy records. Keep local capture policy unchanged.
+pub fn is_sensitive_for_export(text: &str) -> bool {
+    static EXPORT_SECRETS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)\b(?:ASIA[0-9A-Z]{16}\b|Bearer\s+[A-Za-z0-9._~+/=-]{12,}|",
+            r#"(?:auth[_-]?token|refresh[_-]?token|token|secret|session[_-]?id|cookie|x-api-key)["']?\s*[=:]\s*["']?\S{4,})"#,
+            r"|(?:密码|验证码|密钥)\s*[:：=]\s*\S{4,}"
+        ))
+        .expect("static clipboard export secret expression")
+    });
+    is_sensitive(text) || EXPORT_SECRETS.is_match(text)
+}
+
 /// Deduplication only: text is verbatim plain content, images use their relative PNG path,
 /// and files use a compact JSON array preserving the original path order.
 pub fn content_hash(kind: &str, canonical_content: &str) -> String {

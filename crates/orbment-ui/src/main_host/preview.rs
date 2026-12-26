@@ -21,6 +21,7 @@ const SETTLE_FRAMES: usize = 16;
 const SETTLE_DELAY: Duration = Duration::from_millis(40);
 const SETTINGS_SIZE: [u32; 2] = [1180, 800];
 const POPUP_SIZE: [u32; 2] = [420, 620];
+const POPUP_WIDE_SIZE: [u32; 2] = [720, 620];
 
 impl MainHostWindow {
     fn capture_png(&self, size: [u32; 2], pointer: Option<egui::Pos2>, path: &Path) -> Result<()> {
@@ -122,23 +123,30 @@ pub fn render_ui_previews(
         save(&host, name, size, None)?;
     }
 
+    let clipboard_groups = vec![
+        ClipboardGroup {
+            id: "work".into(),
+            name: "工作".into(),
+            is_hidden: false,
+        },
+        ClipboardGroup {
+            id: "snippets".into(),
+            name: "代码片段".into(),
+            is_hidden: false,
+        },
+        ClipboardGroup {
+            id: "design".into(),
+            name: "设计色板".into(),
+            is_hidden: false,
+        },
+    ];
+    let clipboard_rows = sample_clipboard_rows()?;
     let clipboard = MainHostWindow::build(
         graphics.clone(),
         ViewBody::Clipboard(Box::new(ClipboardView::with_rows(
             ClipboardConfig::default(),
-            sample_clipboard_rows()?,
-            vec![
-                ClipboardGroup {
-                    id: "work".into(),
-                    name: "工作".into(),
-                    is_hidden: false,
-                },
-                ClipboardGroup {
-                    id: "snippets".into(),
-                    name: "代码片段".into(),
-                    is_hidden: false,
-                },
-            ],
+            clipboard_rows.clone(),
+            clipboard_groups.clone(),
             0,
         ))),
         HWND::default(),
@@ -148,6 +156,27 @@ pub fn render_ui_previews(
         &clipboard,
         "07-clipboard-popup",
         POPUP_SIZE,
+        Some(egui::pos2(220.0, 300.0)),
+    )?;
+
+    let clipboard_expanded = MainHostWindow::build(
+        graphics.clone(),
+        ViewBody::Clipboard(Box::new(
+            ClipboardView::with_rows(
+                ClipboardConfig::default(),
+                clipboard_rows,
+                clipboard_groups,
+                0,
+            )
+            .with_preview_open(true),
+        )),
+        HWND::default(),
+        Some(lifecycle(false, false)),
+    )?;
+    save(
+        &clipboard_expanded,
+        "07b-clipboard-popup-expanded",
+        POPUP_WIDE_SIZE,
         Some(egui::pos2(220.0, 300.0)),
     )?;
 
@@ -305,6 +334,7 @@ fn sample_clipboard_rows() -> Result<Vec<ClipboardRow>> {
         is_sensitive: false,
         is_favorite: false,
         is_pinned: false,
+        group_ids: Vec::new(),
         image_path: None,
         source: Some(source.into()),
         size: Some(content.len() as u64),
@@ -313,6 +343,7 @@ fn sample_clipboard_rows() -> Result<Vec<ClipboardRow>> {
     Ok(vec![
         ClipboardRow {
             is_favorite: true,
+            group_ids: vec!["work".into(), "snippets".into()],
             ..row(
                 "1",
                 "text",
@@ -321,7 +352,11 @@ fn sample_clipboard_rows() -> Result<Vec<ClipboardRow>> {
                 "2026-10-21T01:42:10Z",
             )
         },
-        row("2", "text", "#3B82F6", "Figma", "2026-10-21T01:40:02Z"),
+        ClipboardRow {
+            is_favorite: true,
+            group_ids: vec!["design".into()],
+            ..row("2", "text", "#3B82F6", "Figma", "2026-10-21T01:40:02Z")
+        },
         ClipboardRow {
             image_path: Some(image_path),
             size: Some(186_420),

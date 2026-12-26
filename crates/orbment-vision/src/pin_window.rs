@@ -93,17 +93,47 @@ fn next_image_revision() -> u64 {
     IMAGE_REVISION_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-const PIN_ACTIONS: [ToolbarIcon; 7] = [
-    ToolbarIcon::Pen,
-    ToolbarIcon::Copy,
-    ToolbarIcon::Save,
-    ToolbarIcon::Ocr,
-    ToolbarIcon::QuickAsk,
-    ToolbarIcon::Pin,
-    ToolbarIcon::Cancel,
+const THEME_PANEL: u32 = 0xfffdfcf9;
+const THEME_SIDEBAR: u32 = 0xfff5f3ec;
+const THEME_SURFACE: u32 = 0xffeeebe2;
+const THEME_TEXT: u32 = 0xff1d2421;
+const THEME_TEXT_MUTED: u32 = 0xff64706b;
+const THEME_ACCENT: u32 = 0xff186a5b;
+const THEME_SELECTED: u32 = 0xffe6ede6;
+const THEME_BORDER: u32 = 0xffe3e4dd;
+const THEME_DANGER: u32 = 0xffb94035;
+const THEME_DANGER_BG: u32 = 0xfff8ebe8;
+const THEME_RADIUS: f64 = 8.0;
+
+const COLLAPSED_BAR_WIDTH: f64 = 228.0;
+const COLLAPSED_BAR_HEIGHT: f64 = 36.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PinToolbarAction {
+    Annotate,
+    Copy,
+    Save,
+    Ocr,
+    QuickAsk,
+    Topmost,
+    Collapse,
+    Hide,
+    Close,
+}
+
+const PIN_ACTIONS: [PinToolbarAction; 9] = [
+    PinToolbarAction::Annotate,
+    PinToolbarAction::Copy,
+    PinToolbarAction::Save,
+    PinToolbarAction::Ocr,
+    PinToolbarAction::QuickAsk,
+    PinToolbarAction::Topmost,
+    PinToolbarAction::Collapse,
+    PinToolbarAction::Hide,
+    PinToolbarAction::Close,
 ];
-const PIN_TOOLBAR_WIDTH: i32 = 324;
-const PIN_TOOLBAR_HEIGHT: i32 = 108;
+const PIN_TOOLBAR_WIDTH: i32 = 380;
+const PIN_TOOLBAR_HEIGHT: i32 = 104;
 
 const PIN_KEYS: [u16; 18] = [
     VK_ESCAPE.0,
@@ -388,11 +418,9 @@ impl Drop for PinVisibilityGuard {
 
 #[derive(PartialEq)]
 struct PinRenderKey {
-    marks: Vec<Mark>,
+    scene_revision: u64,
     selected: Option<u64>,
-    pending: Option<(MarkKind, MarkStyle)>,
-    editor: Option<(u64, ArrowComment)>,
-    highlights: Vec<Rect>,
+    highlight_range: Option<std::ops::Range<usize>>,
     width: u32,
     height: u32,
     penetrate: bool,
@@ -400,6 +428,9 @@ struct PinRenderKey {
 }
 
 struct PinRenderCache {
+    editor: Option<(u64, ArrowComment)>,
+    pending_tool: String,
+    pending_points: usize,
     key: PinRenderKey,
     image: CapturedImage,
     dib: Option<Dib>,
@@ -444,6 +475,12 @@ struct PinState {
     host: HWND,
     toolbar: HWND,
     toolbar_hover: Option<usize>,
+    toolbar_pressed: Option<usize>,
+    toolbar_above: bool,
+    toolbar_rect: Rect,
+    collapsed: bool,
+    last_dpi: u32,
+    menu_open: bool,
     keys_down: [bool; PIN_KEYS.len()],
     temporary_visibility: Rc<TemporaryVisibility>,
     closing: bool,
@@ -455,20 +492,34 @@ struct PinWindow {
 }
 impl PinWindow {
     fn show(&self, visible: bool) {
-        self.state.borrow_mut().info.visible = visible;
-        if self.state.borrow().temporary_visibility.depth.get() != 0 {
-            if !visible {
-                self.state
-                    .borrow()
-                    .temporary_visibility
-                    .visible
-                    .set([false; 2]);
-            }
+        let mut state = self.state.borrow_mut();
+        state.info.visible = visible;
+        if !visible {
+            state.toolbar_hover = None;
+            state.toolbar_pressed = None;
+            state.drag = None;
+        }
+        if state.temporary_visibility.depth.get() != 0 {
+            state.temporary_visibility.visible.set(if visible {
+                [true, false]
+            } else {
+                [false; 2]
+            });
             return;
         }
+        let host = self.hwnd;
+        let toolbar = self.toolbar;
+        drop(state);
         unsafe {
-            let _ = ShowWindow(self.hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
-            let _ = ShowWindow(self.toolbar, SW_HIDE);
+            if !visible {
+                let capture = GetCapture();
+                if capture == host || capture == toolbar {
+                    let _ = ReleaseCapture();
+                }
+                let _ = KillTimer(Some(host), 2);
+            }
+            let _ = ShowWindow(toolbar, SW_HIDE);
+            let _ = ShowWindow(host, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
         }
     }
 }
@@ -521,6 +572,9 @@ impl PinManager {
             state.text_popup = config.pin.show_text_popup_menu;
             state.comments = config.mark.arrow.double_click_comment;
             state.mark_config = config.mark.clone();
+            if !state.mark_points.is_empty() {
+                state.render_cache = None;
+            }
             state.show_taskbar = config.pin.show_taskbar_icon_when_unpinned;
             state.styles(pin.hwnd)?;
             state.position_toolbar()?;
@@ -530,6 +584,12 @@ impl PinManager {
         }
         Ok(())
     }
+    pub(crate) fn any_visible(&self, visible: bool) -> bool {
+        self.pins
+            .values()
+            .any(|pin| pin.state.borrow().info.visible == visible)
+    }
+
     pub fn list(&self) -> Vec<PinInfo> {
         let mut pins = self
             .pins
@@ -616,6 +676,9 @@ impl PinManager {
             .transpose()?
             .unwrap_or_default();
         document.transform.apply(document.scene.render(&image)?)
+    }
+    pub fn history_revision(&self) -> u64 {
+        self.db.total_changes()
     }
     pub fn history(&self) -> Result<Vec<PinHistoryEntry>> {
         let mut statement = self.db.prepare(
@@ -752,6 +815,7 @@ impl PinManager {
         {
             let mut state = pin.state.borrow_mut();
             state.ocr = Some(PinTextSelection::new(result));
+            state.render_cache = None;
             for region in std::mem::take(&mut state.pending_auto_mosaics) {
                 state.add_auto_mosaic(region);
             }
@@ -761,8 +825,12 @@ impl PinManager {
     }
     pub fn set_scene(&mut self, id: &str, scene: Scene) -> Result<()> {
         let pin = self.pins.get(id).context("Pin not found")?;
-        pin.state.borrow_mut().scene = scene;
-        pin.state.borrow_mut().draw(pin.hwnd)?;
+        {
+            let mut state = pin.state.borrow_mut();
+            state.scene = scene;
+            state.render_cache = None;
+            state.draw(pin.hwnd)?;
+        }
         self.persist(id)
     }
     pub fn begin_annotation(&mut self, id: &str) -> Result<()> {
@@ -1010,6 +1078,12 @@ impl PinManager {
                 host: hwnd,
                 toolbar: HWND::default(),
                 toolbar_hover: None,
+                toolbar_pressed: None,
+                toolbar_above: false,
+                toolbar_rect: ui_rect(0., 0., 0., 0.),
+                collapsed: false,
+                last_dpi: GetDpiForWindow(hwnd).max(96),
+                menu_open: false,
                 keys_down: [false; PIN_KEYS.len()],
                 temporary_visibility: Rc::new(TemporaryVisibility {
                     alive: Cell::new(true),
@@ -1246,6 +1320,15 @@ impl PinManager {
                 pin.show(visible);
             }
         }
+        Ok(())
+    }
+    pub fn set_visible(&mut self, id: &str, visible: bool) -> Result<()> {
+        let pin = self.pins.get(id).context("Pin not found")?;
+        ensure!(!pin.state.borrow().closing, "Pin is closing");
+        if visible {
+            pin.state.borrow().styles(pin.hwnd)?;
+        }
+        pin.show(visible);
         Ok(())
     }
     pub fn set_controls(
@@ -1509,6 +1592,247 @@ fn text_card(text: &str, color: Option<[u8; 3]>, scale: f64) -> Result<CapturedI
     }
 }
 
+fn draw_penetration_border(image: &mut CapturedImage) {
+    let width = image.width as usize;
+    let height = image.height as usize;
+    if width == 0 {
+        return;
+    }
+    for (y, row) in image
+        .pixels
+        .as_chunks_mut::<4>()
+        .0
+        .chunks_exact_mut(width)
+        .enumerate()
+    {
+        const COLOR: [u8; 4] = [0, 130, 255, 255];
+        if width <= 6 || y < 3 || y >= height.saturating_sub(3) {
+            row.fill(COLOR);
+        } else {
+            row[..3].fill(COLOR);
+            row[width - 3..].fill(COLOR);
+        }
+    }
+}
+
+fn collapsed_bar_title(info: &PinInfo, image_width: u32, image_height: u32) -> String {
+    // Never derive collapsed titles from raw text, OCR, or user content to avoid leaking secrets.
+    match info.kind.as_str() {
+        "text" => "文本贴图".into(),
+        "color" => "色卡贴图".into(),
+        "window_roi" => format!("窗口贴图 · {image_width}×{image_height}"),
+        "long_shot" => format!("长图贴图 · {image_width}×{image_height}"),
+        "image" => format!("图片贴图 · {image_width}×{image_height}"),
+        _ => "桌面贴图".into(),
+    }
+}
+
+fn elide_ui_text(
+    text: &str,
+    size_px: f64,
+    argb: u32,
+    max_width: u32,
+) -> Result<(String, tiny_skia::Pixmap)> {
+    let full = crate::canvas_mark::render_ui_text(text, size_px, false, argb)?;
+    if full.width() <= max_width || max_width == 0 {
+        return Ok((text.to_string(), full));
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut low = 0usize;
+    let mut high = chars.len();
+    let mut best: Option<(String, tiny_skia::Pixmap)> = None;
+    while low < high {
+        let mid = (low + high).div_ceil(2);
+        let mut candidate: String = chars[..mid].iter().collect();
+        candidate.push('…');
+        let pixmap = crate::canvas_mark::render_ui_text(&candidate, size_px, false, argb)?;
+        if pixmap.width() <= max_width {
+            best = Some((candidate, pixmap));
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    if let Some(result) = best {
+        return Ok(result);
+    }
+    let ellipsis = crate::canvas_mark::render_ui_text("…", size_px, false, argb)?;
+    Ok(("…".into(), ellipsis))
+}
+
+fn premultiplied_dib(image: &CapturedImage) -> Result<Dib> {
+    let dib = Dib::new(image.width, image.height)?;
+    unsafe {
+        let pixels = std::slice::from_raw_parts_mut(dib.bits, image.pixels.len());
+        pixels.copy_from_slice(&image.pixels);
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            let alpha = pixel[3] as u16;
+            for channel in &mut pixel[..3] {
+                *channel = (*channel as u16 * alpha / 255) as u8;
+            }
+        }
+    }
+    Ok(dib)
+}
+
+fn cursor_in_toolbar_bridge(
+    cursor: Point,
+    host: Rect,
+    toolbar_panel: Rect,
+    toolbar_above: bool,
+) -> bool {
+    let left = host.x.min(toolbar_panel.x);
+    let right = (host.x + host.width).max(toolbar_panel.x + toolbar_panel.width);
+    let (top, bottom) = if toolbar_above {
+        (toolbar_panel.y + toolbar_panel.height - 2.0, host.y + 2.0)
+    } else {
+        (host.y + host.height - 2.0, toolbar_panel.y + 2.0)
+    };
+    bottom > top && cursor.x >= left && cursor.x <= right && cursor.y >= top && cursor.y <= bottom
+}
+
+fn draw_warm_panel(ui: &mut UiCanvas, rect: Rect, radius: f64, scale: f64) {
+    for (spread, alpha) in [(3.0, 6), (2.0, 10), (1.0, 14)] {
+        let spread = spread * scale;
+        ui.rounded(
+            ui_rect(
+                rect.x - spread,
+                rect.y + 1.5 * scale - spread,
+                rect.width + spread * 2.,
+                rect.height + spread * 2.,
+            ),
+            radius + 1.5 * scale,
+            (alpha << 24) | 0x1d2421,
+            None,
+        );
+    }
+    ui.rounded(rect, radius, THEME_PANEL, None);
+    ui.rounded(rect, radius, THEME_BORDER, Some(scale as f32));
+}
+
+fn draw_warm_tooltip(
+    ui: &mut UiCanvas,
+    text: &str,
+    anchor: Point,
+    scale: f64,
+    viewport: Rect,
+) -> Result<()> {
+    let label = crate::canvas_mark::render_ui_text(text, 13.5 * scale, false, THEME_TEXT)?;
+    let width = f64::from(label.width()) + 20. * scale;
+    let height = (f64::from(label.height()) + 12. * scale).max(30. * scale);
+    let x = (anchor.x - width / 2.).clamp(
+        viewport.x + 4. * scale,
+        (viewport.x + viewport.width - width - 4. * scale).max(viewport.x + 4. * scale),
+    );
+    let y = (anchor.y - height - 4. * scale).clamp(
+        viewport.y + 4. * scale,
+        (viewport.y + viewport.height - height - 4. * scale).max(viewport.y + 4. * scale),
+    );
+    let rect = ui_rect(x, y, width, height);
+    ui.rounded(
+        ui_rect(rect.x, rect.y + 1.5 * scale, rect.width, rect.height),
+        THEME_RADIUS * scale,
+        0x181d2421,
+        None,
+    );
+    ui.rounded(rect, THEME_RADIUS * scale, THEME_PANEL, None);
+    ui.rounded(rect, THEME_RADIUS * scale, THEME_BORDER, Some(scale as f32));
+    ui.centered(&label, rect);
+    Ok(())
+}
+
+fn draw_pin_action_icon(
+    ui: &mut UiCanvas,
+    action: PinToolbarAction,
+    collapsed: bool,
+    x: f64,
+    y: f64,
+    scale: f64,
+    color: u32,
+) {
+    match action {
+        PinToolbarAction::Annotate => ui.icon_scaled(ToolbarIcon::Pen, x, y, scale, color),
+        PinToolbarAction::Copy => ui.icon_scaled(ToolbarIcon::Copy, x, y, scale, color),
+        PinToolbarAction::Save => ui.icon_scaled(ToolbarIcon::Save, x, y, scale, color),
+        PinToolbarAction::Ocr => ui.icon_scaled(ToolbarIcon::Ocr, x, y, scale, color),
+        PinToolbarAction::QuickAsk => ui.icon_scaled(ToolbarIcon::QuickAsk, x, y, scale, color),
+        PinToolbarAction::Topmost => ui.icon_scaled(ToolbarIcon::Pin, x, y, scale, color),
+        PinToolbarAction::Close => ui.icon_scaled(ToolbarIcon::Cancel, x, y, scale, color),
+        PinToolbarAction::Collapse => {
+            let stroke = (2.0 * scale) as f32;
+            ui.line(
+                &[
+                    (x + 4. * scale, y + 6. * scale),
+                    (x + 20. * scale, y + 6. * scale),
+                ],
+                color,
+                stroke,
+            );
+            if collapsed {
+                ui.line(
+                    &[
+                        (x + 6. * scale, y + 12. * scale),
+                        (x + 12. * scale, y + 18. * scale),
+                        (x + 18. * scale, y + 12. * scale),
+                    ],
+                    color,
+                    stroke,
+                );
+            } else {
+                ui.line(
+                    &[
+                        (x + 6. * scale, y + 17. * scale),
+                        (x + 12. * scale, y + 11. * scale),
+                        (x + 18. * scale, y + 17. * scale),
+                    ],
+                    color,
+                    stroke,
+                );
+            }
+        }
+        PinToolbarAction::Hide => {
+            let stroke = (1.9 * scale) as f32;
+            ui.line(
+                &[
+                    (x + 3. * scale, y + 12. * scale),
+                    (x + 7. * scale, y + 7.5 * scale),
+                    (x + 12. * scale, y + 6.5 * scale),
+                    (x + 17. * scale, y + 7.5 * scale),
+                    (x + 21. * scale, y + 12. * scale),
+                ],
+                color,
+                stroke,
+            );
+            ui.line(
+                &[
+                    (x + 3. * scale, y + 12. * scale),
+                    (x + 7. * scale, y + 16.5 * scale),
+                    (x + 12. * scale, y + 17.5 * scale),
+                    (x + 17. * scale, y + 16.5 * scale),
+                    (x + 21. * scale, y + 12. * scale),
+                ],
+                color,
+                stroke,
+            );
+            ui.circle(
+                x + 12. * scale,
+                y + 12. * scale,
+                2.5 * scale,
+                color,
+                Some(stroke),
+            );
+            ui.line(
+                &[
+                    (x + 4. * scale, y + 20. * scale),
+                    (x + 20. * scale, y + 4. * scale),
+                ],
+                color,
+                (2.0 * scale) as f32,
+            );
+        }
+    }
+}
+
 impl PinState {
     fn full_resolution_image(&self) -> Result<CapturedImage> {
         self.transform.apply(
@@ -1528,6 +1852,190 @@ impl PinState {
         } else {
             self.info.scale_pct / 100.
         }
+    }
+
+    fn expanded_display_size(&self) -> (u32, u32) {
+        let scale = self.display_scale();
+        let (width, height) = self.image_dimensions();
+        (
+            (f64::from(width) * scale).max(1.) as u32,
+            (f64::from(height) * scale).max(1.) as u32,
+        )
+    }
+
+    fn bar_scale(&self) -> f64 {
+        let dpi = unsafe { GetDpiForWindow(self.host) };
+        let dpi = if dpi > 0 { dpi } else { self.last_dpi.max(96) };
+        (f64::from(dpi) / 96.).max(1.0)
+    }
+
+    fn collapsed_bar_size(&self) -> (u32, u32) {
+        let scale = self.bar_scale();
+        (
+            (COLLAPSED_BAR_WIDTH * scale).round().max(1.) as u32,
+            (COLLAPSED_BAR_HEIGHT * scale).round().max(1.) as u32,
+        )
+    }
+
+    fn active_window_rect(&self) -> Rect {
+        let (width, height) = if self.collapsed {
+            self.collapsed_bar_size()
+        } else {
+            self.expanded_display_size()
+        };
+        ui_rect(
+            self.info.bounds.x,
+            self.info.bounds.y,
+            f64::from(width),
+            f64::from(height),
+        )
+    }
+
+    fn double_click_has_annotation_conflict(&self, point: Point) -> bool {
+        self.editor.is_some()
+            || !self.tool.is_empty()
+            || !self.mark_points.is_empty()
+            || self.edit_drag.is_some()
+            || self.scene.hit_test_or_selected(point, 8.0).is_some()
+            || self
+                .scene
+                .selected_mark()
+                .and_then(|mark| mark.handle_at(point, 8.0))
+                .is_some()
+    }
+
+    fn render_collapsed_bar(&self) -> Result<CapturedImage> {
+        let (width, height) = self.collapsed_bar_size();
+        let scale = self.bar_scale();
+        let mut ui = UiCanvas::new(width, height)?;
+        let w = f64::from(width);
+        let h = f64::from(height);
+        if self.target.is_some() {
+            ui.rounded(ui_rect(0., 0., w, h), 0., THEME_PANEL, None);
+            ui.rounded(
+                ui_rect(0.5 * scale, 0.5 * scale, w - scale, h - scale),
+                0.,
+                THEME_BORDER,
+                Some(scale as f32),
+            );
+        } else {
+            ui.rounded(
+                ui_rect(0.5 * scale, 0.5 * scale, w - scale, h - scale),
+                THEME_RADIUS * scale,
+                THEME_PANEL,
+                None,
+            );
+            ui.rounded(
+                ui_rect(0.5 * scale, 0.5 * scale, w - scale, h - scale),
+                THEME_RADIUS * scale,
+                THEME_BORDER,
+                Some(scale as f32),
+            );
+        }
+
+        let badge = 22. * scale;
+        let badge_y = (h - badge) / 2.;
+        ui.rounded(
+            ui_rect(8. * scale, badge_y, badge, badge),
+            6. * scale,
+            if self.info.topmost {
+                THEME_SELECTED
+            } else {
+                THEME_SIDEBAR
+            },
+            None,
+        );
+        let icon = match self.info.kind.as_str() {
+            "text" => ToolbarIcon::Text,
+            "color" => ToolbarIcon::Fill,
+            "window_roi" => ToolbarIcon::Record,
+            _ => ToolbarIcon::Pin,
+        };
+        let icon_scale = 0.62 * scale;
+        let icon_offset = (badge - 24. * icon_scale) / 2.;
+        ui.icon_scaled(
+            icon,
+            8. * scale + icon_offset,
+            badge_y + icon_offset,
+            icon_scale,
+            if self.info.topmost {
+                THEME_ACCENT
+            } else {
+                THEME_TEXT_MUTED
+            },
+        );
+
+        let indicator_x = w - 8. * scale - badge;
+        ui.rounded(
+            ui_rect(indicator_x, badge_y, badge, badge),
+            6. * scale,
+            THEME_SELECTED,
+            None,
+        );
+        let cx = indicator_x + badge / 2.;
+        let cy = h / 2.;
+        ui.line(
+            &[
+                (cx - 4. * scale, cy - 1.5 * scale),
+                (cx, cy + 2.5 * scale),
+                (cx + 4. * scale, cy - 1.5 * scale),
+            ],
+            THEME_ACCENT,
+            (1.8 * scale) as f32,
+        );
+
+        let text_x = 38. * scale;
+        let max_text_width = (indicator_x - text_x - 8. * scale).max(24. * scale) as u32;
+        let title = collapsed_bar_title(&self.info, self.image.width, self.image.height);
+        let (_, label) = elide_ui_text(&title, 13. * scale, THEME_TEXT, max_text_width)?;
+        ui.pixmap(&label, text_x, (h - f64::from(label.height())) / 2.);
+
+        let mut image = ui.image();
+        if self.info.penetrate {
+            draw_penetration_border(&mut image);
+        }
+        Ok(image)
+    }
+
+    fn set_collapsed(&mut self, hwnd: HWND, collapsed: bool) -> Result<()> {
+        if self.collapsed == collapsed {
+            return Ok(());
+        }
+        if collapsed {
+            self.finish_editor(hwnd)?;
+            self.finish_mark_edit();
+            self.mark_points.clear();
+            self.drag = None;
+            unsafe {
+                if GetCapture() == hwnd {
+                    let _ = ReleaseCapture();
+                }
+            }
+        }
+        self.collapsed = collapsed;
+        self.draw(hwnd)?;
+        Ok(())
+    }
+
+    fn hide_self(&mut self) -> Result<()> {
+        self.finish_editor(self.host)?;
+        self.finish_mark_edit();
+        self.mark_points.clear();
+        self.drag = None;
+        self.toolbar_hover = None;
+        self.toolbar_pressed = None;
+        self.info.visible = false;
+        self.temporary_visibility.visible.set([false; 2]);
+        unsafe {
+            let capture = GetCapture();
+            if capture == self.host || capture == self.toolbar {
+                let _ = ReleaseCapture();
+            }
+            let _ = KillTimer(Some(self.host), 2);
+            let _ = ShowWindow(self.toolbar, SW_HIDE);
+            let _ = ShowWindow(self.host, SW_HIDE);
+        }
+        Ok(())
     }
 
     fn clear_image_geometry(&mut self) {
@@ -1558,6 +2066,7 @@ impl PinState {
         self.info.kind = "image".into();
         self.tool.clear();
         self.drag = None;
+        self.collapsed = false;
     }
 
     fn update_frame(&mut self, frame: CapturedImage) -> bool {
@@ -1604,7 +2113,7 @@ impl PinState {
         match action {
             PinKeyAction::Close => self.queue_close(),
             PinKeyAction::DeleteSelected => {
-                if self.scene.selected().is_some() {
+                if !self.collapsed && self.scene.selected().is_some() {
                     self.finish_mark_edit();
                     self.scene.delete_selected();
                     unsafe {
@@ -1616,7 +2125,11 @@ impl PinState {
                     self.queue_dirty();
                 }
             }
-            PinKeyAction::Transform(action) => self.change_transform(action)?,
+            PinKeyAction::Transform(action) => {
+                if !self.collapsed {
+                    self.change_transform(action)?;
+                }
+            }
             PinKeyAction::Move(delta) => {
                 self.info.bounds.x += delta.x;
                 self.info.bounds.y += delta.y;
@@ -1639,14 +2152,16 @@ impl PinState {
                 .borrow_mut()
                 .push(Pending::Action(self.info.id.clone(), action.into())),
             PinKeyAction::Undo | PinKeyAction::Redo => {
-                self.finish_mark_edit();
-                if action == PinKeyAction::Undo {
-                    self.scene.undo();
-                } else {
-                    self.scene.redo();
+                if !self.collapsed {
+                    self.finish_mark_edit();
+                    if action == PinKeyAction::Undo {
+                        self.scene.undo();
+                    } else {
+                        self.scene.redo();
+                    }
+                    self.draw(self.host)?;
+                    self.queue_dirty();
                 }
-                self.draw(self.host)?;
-                self.queue_dirty();
             }
         }
         Ok(())
@@ -1793,37 +2308,47 @@ impl PinState {
         let scale = self.display_scale();
         let (width, height) = self.image_dimensions();
         let key = PinRenderKey {
-            marks: self.scene.marks().to_vec(),
+            scene_revision: self.scene.revision(),
             selected: self.scene.selected(),
-            pending: self.pending_mark().map(|kind| (kind, self.mark_style())),
-            editor: self
-                .editor
-                .as_ref()
-                .map(|editor| (editor.mark_id, editor.preview())),
-            highlights: self
-                .ocr
-                .as_ref()
-                .map(|ocr| ocr.highlight_rects())
-                .unwrap_or_default(),
+            highlight_range: self.ocr.as_ref().and_then(PinTextSelection::selected_range),
             width: (width as f64 * scale).max(1.) as u32,
             height: (height as f64 * scale).max(1.) as u32,
             penetrate: self.info.penetrate,
             transform: self.transform,
         };
-        if self
-            .render_cache
-            .as_ref()
-            .is_some_and(|cache| cache.key == key)
+        // Points only append within one gesture. A new gesture invalidates the cache.
+        // Sequence counters and templates can change independently of mouse input.
+        if let Some(cache) = &self.render_cache
+            && cache.key == key
+            && cache.pending_points == self.mark_points.len()
+            && (self.mark_points.is_empty()
+                || (cache.pending_tool == self.tool
+                    && !matches!(self.tool.as_str(), "sequence" | "watermark")))
+            && match (&self.editor, &cache.editor) {
+                (None, None) => true,
+                (Some(editor), Some((id, preview))) => {
+                    editor.mark_id == *id && editor.matches_preview(preview)
+                }
+                _ => false,
+            }
         {
             return Ok(());
         }
-        let mut preview = self.scene.clone();
-        if let Some((kind, style)) = &key.pending {
-            preview.add(kind.clone(), style.clone());
-            preview.clear_selection();
-        }
-        let mut image = preview.render_with_selection(&self.image, self.editor.as_ref())?;
-        for rect in &key.highlights {
+        let pending = self
+            .pending_mark()
+            .map(|kind| self.scene.pending_mark(kind, self.mark_style()));
+        let selected = if pending.is_some() {
+            None
+        } else {
+            key.selected
+        };
+        let mut image = self.scene.render_scene(
+            &self.image,
+            self.editor.as_ref(),
+            pending.as_ref(),
+            selected,
+        )?;
+        for rect in self.ocr.iter().flat_map(PinTextSelection::highlight_rects) {
             if let Some(rect) =
                 rect.intersection(ui_rect(0., 0., image.width as f64, image.height as f64))
             {
@@ -1850,35 +2375,94 @@ impl PinState {
             image = CapturedImage::from_rgba(key.width, key.height, scaled.into_raw())?;
         }
         if key.penetrate {
-            for y in 0..key.height {
-                for x in 0..key.width {
-                    if x < 3 || y < 3 || x + 3 >= key.width || y + 3 >= key.height {
-                        let i = (y as usize * key.width as usize + x as usize) * 4;
-                        image.pixels[i..i + 4].copy_from_slice(&[0, 130, 255, 255]);
-                    }
-                }
-            }
+            draw_penetration_border(&mut image);
         }
         let dib = if self.target.is_none() {
-            let dib = Dib::new(key.width, key.height)?;
-            unsafe {
-                let pixels = std::slice::from_raw_parts_mut(dib.bits, image.pixels.len());
-                pixels.copy_from_slice(&image.pixels);
-                for pixel in pixels.as_chunks_mut::<4>().0 {
-                    let alpha = pixel[3] as u16;
-                    for channel in &mut pixel[..3] {
-                        *channel = (*channel as u16 * alpha / 255) as u8;
-                    }
-                }
-            }
-            Some(dib)
+            Some(premultiplied_dib(&image)?)
         } else {
             None
         };
-        self.render_cache = Some(PinRenderCache { key, image, dib });
+        self.render_cache = Some(PinRenderCache {
+            key,
+            image,
+            dib,
+            editor: self
+                .editor
+                .as_ref()
+                .map(|editor| (editor.mark_id, editor.preview())),
+            pending_tool: if self.mark_points.is_empty() {
+                String::new()
+            } else {
+                self.tool.clone()
+            },
+            pending_points: self.mark_points.len(),
+        });
         Ok(())
     }
     fn draw(&mut self, hwnd: HWND) -> Result<()> {
+        let (expanded_width, expanded_height) = self.expanded_display_size();
+        self.info.bounds.width = f64::from(expanded_width);
+        self.info.bounds.height = f64::from(expanded_height);
+        let opacity = (if self.info.penetrate {
+            self.info.opacity_pct.min(45.0)
+        } else {
+            self.info.opacity_pct
+        }) / 100.0;
+        if self.collapsed {
+            let bar = self.render_collapsed_bar()?;
+            let (width, height) = (bar.width, bar.height);
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    self.info.bounds.x as i32,
+                    self.info.bounds.y as i32,
+                    width as i32,
+                    height as i32,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )?;
+                if let Some(target) = &mut self.target {
+                    SetLayeredWindowAttributes(
+                        hwnd,
+                        COLORREF(0),
+                        (opacity * 255.0) as u8,
+                        LWA_ALPHA,
+                    )?;
+                    target.draw(&bar)?;
+                } else {
+                    let dib = premultiplied_dib(&bar)?;
+                    let pos = POINT {
+                        x: self.info.bounds.x as i32,
+                        y: self.info.bounds.y as i32,
+                    };
+                    let size = SIZE {
+                        cx: width as i32,
+                        cy: height as i32,
+                    };
+                    let origin = POINT::default();
+                    let blend = BLENDFUNCTION {
+                        BlendOp: AC_SRC_OVER as u8,
+                        BlendFlags: 0,
+                        SourceConstantAlpha: (opacity * 255.0) as u8,
+                        AlphaFormat: AC_SRC_ALPHA as u8,
+                    };
+                    UpdateLayeredWindow(
+                        hwnd,
+                        None,
+                        Some(&pos),
+                        Some(&size),
+                        Some(dib.dc),
+                        Some(&origin),
+                        COLORREF(0),
+                        Some(&blend),
+                        ULW_ALPHA,
+                    )?;
+                }
+            }
+            self.position_toolbar()?;
+            self.draw_toolbar()?;
+            return Ok(());
+        }
         if let Some(editor) = &self.editor
             && let Some(mark) = self.scene.mark(editor.mark_id)
         {
@@ -1909,11 +2493,6 @@ impl PinState {
         let (width, height) = (image.width, image.height);
         self.info.bounds.width = width as f64;
         self.info.bounds.height = height as f64;
-        let opacity = (if self.info.penetrate {
-            self.info.opacity_pct.min(45.0)
-        } else {
-            self.info.opacity_pct
-        }) / 100.0;
         unsafe {
             SetWindowPos(
                 hwnd,
@@ -1974,13 +2553,14 @@ impl PinState {
         }
         Ok(())
     }
-    fn position_toolbar(&self) -> Result<()> {
+    fn position_toolbar(&mut self) -> Result<()> {
         if self.toolbar.is_invalid() {
             return Ok(());
         }
         let scale = self.toolbar_scale();
         let width = (f64::from(PIN_TOOLBAR_WIDTH) * scale).ceil() as i32;
         let height = (f64::from(PIN_TOOLBAR_HEIGHT) * scale).ceil() as i32;
+        let host_rect = self.active_window_rect();
         unsafe {
             let monitor = MonitorFromWindow(self.host, MONITOR_DEFAULTTONEAREST);
             let mut info = MONITORINFO {
@@ -1992,16 +2572,27 @@ impl PinState {
                 "Pin toolbar monitor unavailable"
             );
             let gap = (4. * scale).round() as i32;
-            let x = (self.info.bounds.x as i32).clamp(
+            let x = (host_rect.x as i32).clamp(
                 info.rcWork.left,
                 (info.rcWork.right - width).max(info.rcWork.left),
             );
-            let below = (self.info.bounds.y + self.info.bounds.height) as i32 + gap;
-            let y = if below + height <= info.rcWork.bottom {
-                below
+            let below = (host_rect.y + host_rect.height) as i32 + gap;
+            let (y, above) = if below + height <= info.rcWork.bottom {
+                (below, false)
             } else {
-                (self.info.bounds.y as i32 - height - gap).max(info.rcWork.top)
+                (
+                    (host_rect.y as i32 - height - gap).max(info.rcWork.top),
+                    true,
+                )
             };
+            let orientation_changed = self.toolbar_above != above;
+            self.toolbar_above = above;
+            self.toolbar_rect = ui_rect(
+                f64::from(x),
+                f64::from(y),
+                f64::from(width),
+                f64::from(height),
+            );
             SetWindowPos(
                 self.toolbar,
                 None,
@@ -2011,6 +2602,9 @@ impl PinState {
                 height,
                 SWP_NOACTIVATE | SWP_NOZORDER,
             )?;
+            if orientation_changed && IsWindowVisible(self.toolbar).as_bool() {
+                self.draw_toolbar()?;
+            }
         }
         Ok(())
     }
@@ -2020,6 +2614,8 @@ impl PinState {
                 return Ok(());
             }
             if !IsWindowVisible(self.toolbar).as_bool() {
+                self.position_toolbar()?;
+                self.draw_toolbar()?;
                 self.keys_down = PIN_KEYS.map(|key| GetAsyncKeyState(i32::from(key)) < 0);
                 let above = GetWindow(self.host, GW_HWNDPREV).unwrap_or(if self.info.topmost {
                     HWND_TOPMOST
@@ -2064,14 +2660,49 @@ impl PinState {
             under == self.host || under == self.toolbar
         }
     }
-    fn hide_toolbar_outside(&mut self) {
-        if !self.pointer_over_pin() {
-            unsafe {
-                let _ = ShowWindow(self.toolbar, SW_HIDE);
-                let _ = KillTimer(Some(self.host), 2);
+    fn toolbar_panel_screen_rect(&self) -> Rect {
+        let scale = self.toolbar_scale();
+        let panel_y = if self.toolbar_above { 52. } else { 4. };
+        ui_rect(
+            self.toolbar_rect.x + 4. * scale,
+            self.toolbar_rect.y + panel_y * scale,
+            372. * scale,
+            48. * scale,
+        )
+    }
+    fn pointer_keeps_toolbar(&self) -> bool {
+        unsafe {
+            let mut point = POINT::default();
+            if GetCursorPos(&mut point).is_err() {
+                return false;
             }
-            self.toolbar_hover = None;
+            let under = WindowFromPoint(point);
+            if under == self.host || under == self.toolbar {
+                return true;
+            }
+            if !IsWindowVisible(self.toolbar).as_bool() {
+                return false;
+            }
+            cursor_in_toolbar_bridge(
+                Point {
+                    x: f64::from(point.x),
+                    y: f64::from(point.y),
+                },
+                self.active_window_rect(),
+                self.toolbar_panel_screen_rect(),
+                self.toolbar_above,
+            )
         }
+    }
+    fn hide_toolbar_outside(&mut self) {
+        if self.toolbar_pressed.is_some() || self.pointer_keeps_toolbar() {
+            return;
+        }
+        unsafe {
+            let _ = ShowWindow(self.toolbar, SW_HIDE);
+            let _ = KillTimer(Some(self.host), 2);
+        }
+        self.toolbar_hover = None;
     }
     fn queue_close(&mut self) {
         if self.closing {
@@ -2079,6 +2710,8 @@ impl PinState {
         }
         self.closing = true;
         self.info.visible = false;
+        self.toolbar_hover = None;
+        self.toolbar_pressed = None;
         self.temporary_visibility.visible.set([false; 2]);
         unsafe {
             let _ = KillTimer(Some(self.host), 2);
@@ -2094,11 +2727,12 @@ impl PinState {
     }
     fn toolbar_cell(&self, index: usize) -> Rect {
         let scale = self.toolbar_scale();
+        let panel_y = if self.toolbar_above { 52. } else { 4. };
         ui_rect(
-            (14. + index as f64 * 44.) * scale,
-            10. * scale,
-            40. * scale,
-            40. * scale,
+            (12. + index as f64 * 40.) * scale,
+            (panel_y + 6.) * scale,
+            36. * scale,
+            36. * scale,
         )
     }
     fn toolbar_hit(&self, point: Point) -> Option<usize> {
@@ -2109,59 +2743,110 @@ impl PinState {
             return Ok(());
         }
         let scale = self.toolbar_scale();
-        let mut ui = UiCanvas::new(
-            (f64::from(PIN_TOOLBAR_WIDTH) * scale).ceil() as u32,
-            (f64::from(PIN_TOOLBAR_HEIGHT) * scale).ceil() as u32,
-        )?;
-        ui.panel(ui_rect(4. * scale, 4. * scale, 316. * scale, 52. * scale));
-        for (index, icon) in PIN_ACTIONS.iter().enumerate() {
+        let width = (f64::from(PIN_TOOLBAR_WIDTH) * scale).ceil() as u32;
+        let height = (f64::from(PIN_TOOLBAR_HEIGHT) * scale).ceil() as u32;
+        let mut ui = UiCanvas::new(width, height)?;
+        let panel_y = if self.toolbar_above { 52. } else { 4. };
+        draw_warm_panel(
+            &mut ui,
+            ui_rect(4. * scale, panel_y * scale, 372. * scale, 48. * scale),
+            THEME_RADIUS * scale,
+            scale,
+        );
+        for (index, action) in PIN_ACTIONS.iter().enumerate() {
             let rect = self.toolbar_cell(index);
-            let selected = (*icon == ToolbarIcon::Pin && self.info.topmost)
-                || (*icon == ToolbarIcon::Pen
-                    && (!self.tool.is_empty() || self.scene.selected().is_some()));
-            if selected || self.toolbar_hover == Some(index) {
+            let selected = (*action == PinToolbarAction::Topmost && self.info.topmost)
+                || (*action == PinToolbarAction::Annotate
+                    && (!self.tool.is_empty() || self.scene.selected().is_some()))
+                || (*action == PinToolbarAction::Collapse && self.collapsed);
+            let pressed = self.toolbar_pressed == Some(index);
+            let hovered = self.toolbar_hover == Some(index);
+            if selected {
+                ui.rounded(rect, THEME_RADIUS * scale, THEME_SELECTED, None);
+                ui.rounded(rect, THEME_RADIUS * scale, 0x55186a5b, Some(scale as f32));
+            } else if pressed {
                 ui.rounded(
                     rect,
-                    6. * scale,
-                    if selected { 0xffdbeafe } else { 0xffe2e8f0 },
+                    THEME_RADIUS * scale,
+                    if *action == PinToolbarAction::Close {
+                        THEME_DANGER_BG
+                    } else {
+                        THEME_SELECTED
+                    },
+                    None,
+                );
+            } else if hovered {
+                ui.rounded(
+                    rect,
+                    THEME_RADIUS * scale,
+                    if *action == PinToolbarAction::Close {
+                        THEME_DANGER_BG
+                    } else {
+                        THEME_SURFACE
+                    },
                     None,
                 );
             }
-            ui.icon_scaled(
-                *icon,
-                rect.x + 8. * scale,
-                rect.y + 8. * scale,
-                scale,
-                if selected {
-                    0xff1677ff
-                } else if *icon == ToolbarIcon::Cancel {
-                    0xffdc2626
+            let icon_color = if selected || (pressed && *action != PinToolbarAction::Close) {
+                THEME_ACCENT
+            } else if *action == PinToolbarAction::Close {
+                if hovered || pressed {
+                    THEME_DANGER
                 } else {
-                    0xff334155
-                },
+                    THEME_TEXT_MUTED
+                }
+            } else {
+                THEME_TEXT
+            };
+            draw_pin_action_icon(
+                &mut ui,
+                *action,
+                self.collapsed,
+                rect.x + 6. * scale,
+                rect.y + 6. * scale,
+                scale,
+                icon_color,
             );
         }
         if let Some(index) = self.toolbar_hover {
             let title = match PIN_ACTIONS[index] {
-                ToolbarIcon::Pen => "标注与编辑",
-                ToolbarIcon::Pin => {
+                PinToolbarAction::Annotate => "标注与编辑",
+                PinToolbarAction::Copy => "复制图片 (Ctrl+C)",
+                PinToolbarAction::Save => "保存图片 (Ctrl+S)",
+                PinToolbarAction::Ocr => "文字识别",
+                PinToolbarAction::QuickAsk => "AI 提问",
+                PinToolbarAction::Topmost => {
                     if self.info.topmost {
                         "取消置顶"
                     } else {
                         "置顶贴图"
                     }
                 }
-                ToolbarIcon::Cancel => "关闭贴图 (Esc)",
-                icon => icon.title(),
+                PinToolbarAction::Collapse => {
+                    if self.collapsed {
+                        "展开贴图 (双击)"
+                    } else {
+                        "折叠为标题条 (双击)"
+                    }
+                }
+                PinToolbarAction::Hide => "隐藏此贴图",
+                PinToolbarAction::Close => "关闭贴图 (Esc)",
             };
             let rect = self.toolbar_cell(index);
-            ui.tooltip(
+            let anchor_y = if self.toolbar_above {
+                46. * scale
+            } else {
+                98. * scale
+            };
+            draw_warm_tooltip(
+                &mut ui,
                 title,
                 Point {
                     x: rect.x + rect.width / 2.,
-                    y: 108. * scale,
+                    y: anchor_y,
                 },
                 scale,
+                ui_rect(0., 0., f64::from(width), f64::from(height)),
             )?;
         }
         ui.present_layered(self.toolbar)
@@ -2227,6 +2912,9 @@ impl PinState {
     }
 
     fn sync_mark_style(&mut self, mark: &Mark) {
+        if !self.mark_points.is_empty() {
+            self.render_cache = None;
+        }
         let tool = match &mark.kind {
             MarkKind::Rectangle { .. } | MarkKind::RoundedRectangle { .. } => "rectangle",
             MarkKind::Ellipse { .. } => "ellipse",
@@ -2356,7 +3044,10 @@ impl PinState {
             self.image.height as f64,
         )
     }
-    fn menu(&mut self, hwnd: HWND, text_selection: bool) -> Result<()> {
+    fn build_menu(&mut self, hwnd: HWND, text_selection: bool) -> Result<Option<(HMENU, POINT)>> {
+        if self.menu_open {
+            return Ok(None);
+        }
         self.finish_editor(hwnd)?;
         self.finish_mark_edit();
         unsafe {
@@ -2369,6 +3060,8 @@ impl PinState {
                 ]
             } else {
                 vec![
+                    (16, "vision.pin_collapse"),
+                    (17, "vision.pin_hide"),
                     (10, "vision.pin_close"),
                     (11, "vision.pin_topmost"),
                     (12, "vision.pin_lock"),
@@ -2428,7 +3121,14 @@ impl PinState {
             }
             for (id, key) in entries {
                 let title = match id {
-                    10 => "关闭贴图 (双击 / Esc)".into(),
+                    10 => "关闭贴图 (Esc)".into(),
+                    16 => if self.collapsed {
+                        "展开贴图 (双击)"
+                    } else {
+                        "折叠为标题条 (双击)"
+                    }
+                    .into(),
+                    17 => "隐藏此贴图".into(),
                     25 => "另存为...".into(),
                     _ => tr(key),
                 };
@@ -2450,8 +3150,12 @@ impl PinState {
                 } else {
                     format!("{title}\t{shortcut}")
                 });
-                let checked =
-                    (id == 64 && self.transform.grayscale) || (id == 65 && self.transform.invert);
+                let checked = (id == 11 && self.info.topmost)
+                    || (id == 12 && self.info.locked)
+                    || (id == 13 && self.info.penetrate)
+                    || (id == 14 && self.info.thumbnail)
+                    || (id == 64 && self.transform.grayscale)
+                    || (id == 65 && self.transform.invert);
                 let flags = if checked {
                     MF_STRING | MF_CHECKED
                 } else {
@@ -2463,102 +3167,145 @@ impl PinState {
                 }
             }
             let mut cursor = POINT::default();
-            GetCursorPos(&mut cursor)?;
-            let command = TrackPopupMenu(
-                menu,
-                TPM_RETURNCMD | TPM_RIGHTBUTTON,
-                cursor.x,
-                cursor.y,
-                Some(0),
-                hwnd,
-                None,
-            )
-            .0 as usize;
-            let _ = DestroyMenu(menu);
-            match command {
-                1 => {
-                    if let Some(ocr) = &self.ocr {
-                        ocr.copy_selected(hwnd.0 as isize)?;
-                    }
-                }
-                2 => {
-                    if let Some(ocr) = &self.ocr {
-                        ocr.copy_all(hwnd.0 as isize)?;
-                    }
-                }
-                3 => {
-                    if let Some(ocr) = &self.ocr {
-                        self.scene.highlight(&ocr.highlight_rects(), 0x80ffff00);
-                    }
-                }
-                10 => self.queue_close(),
-                11 => self.info.topmost = !self.info.topmost,
-                12 => self.info.locked = !self.info.locked,
-                13 => self.info.penetrate = !self.info.penetrate,
-                14 => self.info.thumbnail = !self.info.thumbnail,
-                15 => self
-                    .events
-                    .borrow_mut()
-                    .push(Pending::HideOthers(self.info.id.clone())),
-                20..=27 => {
-                    let action = match command {
-                        20 => "vision.pin_select_text",
-                        21 => "quick_ask.capture",
-                        22 => "vision.record_start",
-                        23 => "vision.longshot",
-                        24 => "vision.copy_image",
-                        25 => "vision.save_image",
-                        27 => "vision.replace_pin",
-                        _ => "vision.pin_last",
-                    };
-                    self.events
-                        .borrow_mut()
-                        .push(Pending::Action(self.info.id.clone(), action.into()));
-                }
-                30 => self.tool = "rectangle".into(),
-                31 => self.tool = "arrow".into(),
-                32 => self.tool = "pen".into(),
-                33 => self.tool.clear(),
-                34 => {
-                    self.scene.undo();
-                }
-                35 => {
-                    self.scene.redo();
-                }
-                40 => self.tool = "ellipse".into(),
-                41 => self.tool = "spotlight".into(),
-                42 => self.tool = "polyline".into(),
-                43 => self.tool = "highlighter".into(),
-                44 => self.tool = "magnifier".into(),
-                45 => self.tool = "text".into(),
-                46 => self.tool = "watermark".into(),
-                47 => self.tool = "sequence".into(),
-                48 => self.tool = "mosaic".into(),
-                49 => self.tool = "auto_mosaic".into(),
-                50 => self.tool = "eraser".into(),
-                60..=66 => {
-                    let action = match command {
-                        60 => TransformAction::RotateRight,
-                        61 => TransformAction::RotateLeft,
-                        62 => TransformAction::FlipHorizontal,
-                        63 => TransformAction::FlipVertical,
-                        64 => TransformAction::Grayscale,
-                        65 => TransformAction::Invert,
-                        _ => TransformAction::Reset,
-                    };
-                    return self.change_transform(action);
-                }
-                _ => {}
+            if let Err(e) = GetCursorPos(&mut cursor) {
+                let _ = DestroyMenu(menu);
+                return Err(e.into());
             }
-            self.styles(hwnd)?;
-            self.draw(hwnd)?;
-            if matches!(command, 3 | 34 | 35) {
-                self.queue_dirty();
-            } else if matches!(command, 11..=14) {
-                self.queue_dirty_meta();
-            }
-            Ok(())
+            self.menu_open = true;
+            Ok(Some((menu, cursor)))
         }
+    }
+    fn apply_menu_command(&mut self, hwnd: HWND, command: usize) -> Result<()> {
+        match command {
+            1 => {
+                if let Some(ocr) = &self.ocr {
+                    ocr.copy_selected(hwnd.0 as isize)?;
+                }
+            }
+            2 => {
+                if let Some(ocr) = &self.ocr {
+                    ocr.copy_all(hwnd.0 as isize)?;
+                }
+            }
+            3 => {
+                if let Some(ocr) = &self.ocr {
+                    self.scene.highlight(&ocr.highlight_rects(), 0x80ffff00);
+                }
+            }
+            10 => {
+                self.queue_close();
+                return Ok(());
+            }
+            11 => self.info.topmost = !self.info.topmost,
+            12 => self.info.locked = !self.info.locked,
+            13 => self.info.penetrate = !self.info.penetrate,
+            14 => self.info.thumbnail = !self.info.thumbnail,
+            15 => self
+                .events
+                .borrow_mut()
+                .push(Pending::HideOthers(self.info.id.clone())),
+            16 => return self.set_collapsed(hwnd, !self.collapsed),
+            17 => return self.hide_self(),
+            20..=27 => {
+                let action = match command {
+                    20 => "vision.pin_select_text",
+                    21 => "quick_ask.capture",
+                    22 => "vision.record_start",
+                    23 => "vision.longshot",
+                    24 => "vision.copy_image",
+                    25 => "vision.save_image",
+                    27 => "vision.replace_pin",
+                    _ => "vision.pin_last",
+                };
+                self.events
+                    .borrow_mut()
+                    .push(Pending::Action(self.info.id.clone(), action.into()));
+            }
+            30 => {
+                self.collapsed = false;
+                self.tool = "rectangle".into();
+            }
+            31 => {
+                self.collapsed = false;
+                self.tool = "arrow".into();
+            }
+            32 => {
+                self.collapsed = false;
+                self.tool = "pen".into();
+            }
+            33 => self.tool.clear(),
+            34 => {
+                self.scene.undo();
+            }
+            35 => {
+                self.scene.redo();
+            }
+            40 => {
+                self.collapsed = false;
+                self.tool = "ellipse".into();
+            }
+            41 => {
+                self.collapsed = false;
+                self.tool = "spotlight".into();
+            }
+            42 => {
+                self.collapsed = false;
+                self.tool = "polyline".into();
+            }
+            43 => {
+                self.collapsed = false;
+                self.tool = "highlighter".into();
+            }
+            44 => {
+                self.collapsed = false;
+                self.tool = "magnifier".into();
+            }
+            45 => {
+                self.collapsed = false;
+                self.tool = "text".into();
+            }
+            46 => {
+                self.collapsed = false;
+                self.tool = "watermark".into();
+            }
+            47 => {
+                self.collapsed = false;
+                self.tool = "sequence".into();
+            }
+            48 => {
+                self.collapsed = false;
+                self.tool = "mosaic".into();
+            }
+            49 => {
+                self.collapsed = false;
+                self.tool = "auto_mosaic".into();
+            }
+            50 => {
+                self.collapsed = false;
+                self.tool = "eraser".into();
+            }
+            60..=66 => {
+                let action = match command {
+                    60 => TransformAction::RotateRight,
+                    61 => TransformAction::RotateLeft,
+                    62 => TransformAction::FlipHorizontal,
+                    63 => TransformAction::FlipVertical,
+                    64 => TransformAction::Grayscale,
+                    65 => TransformAction::Invert,
+                    _ => TransformAction::Reset,
+                };
+                return self.change_transform(action);
+            }
+            _ => {}
+        }
+        self.styles(hwnd)?;
+        self.draw(hwnd)?;
+        if matches!(command, 3 | 34 | 35) {
+            self.queue_dirty();
+        } else if matches!(command, 11..=14) {
+            self.queue_dirty_meta();
+        }
+        Ok(())
     }
     fn pending_mark(&self) -> Option<MarkKind> {
         let first = *self.mark_points.first()?;
@@ -2781,6 +3528,49 @@ impl PinState {
     }
 }
 
+unsafe fn run_deferred_menu(host: HWND, menu: HMENU, cursor: POINT) {
+    unsafe {
+        let _ = SetForegroundWindow(host);
+        let command = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            cursor.x,
+            cursor.y,
+            Some(0),
+            host,
+            None,
+        )
+        .0 as usize;
+        let _ = DestroyMenu(menu);
+        let _ = PostMessageW(Some(host), WM_NULL, WPARAM(0), LPARAM(0));
+        if !IsWindow(Some(host)).as_bool() {
+            return;
+        }
+        let ptr = GetWindowLongPtrW(host, GWLP_USERDATA) as *const RefCell<PinState>;
+        if ptr.is_null() {
+            return;
+        }
+        let Ok(mut state) = (*ptr).try_borrow_mut() else {
+            return;
+        };
+        state.menu_open = false;
+        if state.closing || command == 0 {
+            return;
+        }
+        if let Err(error) = state.apply_menu_command(host, command) {
+            state
+                .events
+                .borrow_mut()
+                .push(Pending::Error(error.to_string()));
+        }
+        if !state.events.borrow().is_empty()
+            && let Some(wake) = state.wake
+        {
+            orbment_ui::wake(HWND(wake as *mut _));
+        }
+    }
+}
+
 unsafe extern "system" fn pin_proc(
     hwnd: HWND,
     message: u32,
@@ -2795,6 +3585,7 @@ unsafe extern "system" fn pin_proc(
         let Ok(mut state) = (*ptr).try_borrow_mut() else {
             return DefWindowProcW(hwnd, message, wparam, lparam);
         };
+        let mut deferred_menu: Option<(HMENU, POINT)> = None;
         let result = (|| -> Result<Option<LRESULT>> {
             if state.input_suspended()
                 && matches!(
@@ -2860,7 +3651,13 @@ unsafe extern "system" fn pin_proc(
                         if let Some(frame) = frame
                             && state.update_frame(frame)
                         {
-                            state.draw(hwnd)?;
+                            if state.collapsed {
+                                let (width, height) = state.expanded_display_size();
+                                state.info.bounds.width = f64::from(width);
+                                state.info.bounds.height = f64::from(height);
+                            } else {
+                                state.draw(hwnd)?;
+                            }
                         }
                     }
                 }
@@ -2904,26 +3701,53 @@ unsafe extern "system" fn pin_proc(
                         state.hide_toolbar_outside();
                     }
                 }
-                WM_RBUTTONUP => state.menu(hwnd, false)?,
+                WM_RBUTTONUP => {
+                    deferred_menu = state.build_menu(hwnd, false)?;
+                }
                 WM_LBUTTONDBLCLK => {
-                    let point = state.point(lparam);
-                    let comments = state.comments;
-                    let editor = state
-                        .scene
-                        .double_click_text(point, 8.0)
-                        .or_else(|| state.scene.double_click_comment(point, 8.0, comments));
-                    if let Some(editor) = editor {
-                        state.scene.begin_edit();
-                        state.editor = Some(editor);
-                        state.styles(hwnd)?;
-                        let _ = SetForegroundWindow(hwnd);
-                        let _ = SetFocus(Some(hwnd));
-                        state.draw(hwnd)?;
+                    if state.collapsed {
+                        state.set_collapsed(hwnd, false)?;
                     } else {
-                        state.queue_close();
+                        let point = state.point(lparam);
+                        let comments = state.comments;
+                        let editor = state
+                            .scene
+                            .double_click_text(point, 8.0)
+                            .or_else(|| state.scene.double_click_comment(point, 8.0, comments));
+                        if let Some(editor) = editor {
+                            state.scene.begin_edit();
+                            state.editor = Some(editor);
+                            state.styles(hwnd)?;
+                            let _ = SetForegroundWindow(hwnd);
+                            let _ = SetFocus(Some(hwnd));
+                            state.draw(hwnd)?;
+                        } else if !state.double_click_has_annotation_conflict(point) {
+                            state.set_collapsed(hwnd, true)?;
+                        }
                     }
                 }
                 WM_LBUTTONDOWN => {
+                    if state.collapsed {
+                        if !state.info.locked {
+                            let mut cursor = POINT::default();
+                            GetCursorPos(&mut cursor)?;
+                            state.drag = Some((
+                                Point {
+                                    x: cursor.x as f64,
+                                    y: cursor.y as f64,
+                                },
+                                Point {
+                                    x: state.info.bounds.x,
+                                    y: state.info.bounds.y,
+                                },
+                            ));
+                            state.shake_start = Instant::now();
+                            state.reversals = 0;
+                            state.last_drag_x = cursor.x as f64;
+                            SetCapture(hwnd);
+                        }
+                        return Ok(Some(LRESULT(0)));
+                    }
                     let point = state.point(lparam);
                     let alt = GetKeyState(VK_MENU.0 as i32) < 0;
                     if !alt && state.begin_mark_edit(point) {
@@ -2936,9 +3760,9 @@ unsafe extern "system" fn pin_proc(
                             .ocr
                             .as_mut()
                             .map(|ocr| {
-                                let before = ocr.highlight_rects();
+                                let before = ocr.selected_range();
                                 let action = ocr.pointer_down(point, alt);
-                                (Some(action), before != ocr.highlight_rects())
+                                (Some(action), before != ocr.selected_range())
                             })
                             .unwrap_or((None, false))
                     } else {
@@ -2951,6 +3775,7 @@ unsafe extern "system" fn pin_proc(
                         SetCapture(hwnd);
                     } else if !alt && !state.tool.is_empty() {
                         state.scene.clear_selection();
+                        state.render_cache = None;
                         state.mark_points = vec![point];
                         SetCapture(hwnd);
                     } else if !state.info.locked {
@@ -2975,6 +3800,47 @@ unsafe extern "system" fn pin_proc(
                 }
                 WM_MOUSEMOVE => {
                     state.track_toolbar(hwnd)?;
+                    if state.collapsed {
+                        if let Some((start, origin)) = state.drag {
+                            let mut cursor = POINT::default();
+                            GetCursorPos(&mut cursor)?;
+                            state.info.bounds.x = origin.x + cursor.x as f64 - start.x;
+                            state.info.bounds.y = origin.y + cursor.y as f64 - start.y;
+                            SetWindowPos(
+                                hwnd,
+                                None,
+                                state.info.bounds.x as i32,
+                                state.info.bounds.y as i32,
+                                0,
+                                0,
+                                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                            )?;
+                            state.position_toolbar()?;
+                            let delta = cursor.x as f64 - state.last_drag_x;
+                            if delta.abs() > 12.0 {
+                                if delta.signum() != state.last_direction {
+                                    state.reversals += 1;
+                                }
+                                state.last_direction = delta.signum();
+                                state.last_drag_x = cursor.x as f64;
+                            }
+                            if state.reversals >= 4 && state.shake_start.elapsed().as_millis() < 900
+                            {
+                                state
+                                    .events
+                                    .borrow_mut()
+                                    .push(Pending::HideOthers(state.info.id.clone()));
+                                state.reversals = 0;
+                            }
+                        }
+                        let cursor = if state.drag.is_some() {
+                            IDC_SIZEALL
+                        } else {
+                            IDC_ARROW
+                        };
+                        SetCursor(Some(LoadCursorW(None, cursor)?));
+                        return Ok(Some(LRESULT(0)));
+                    }
                     let point = state.point(lparam);
                     let alt = GetKeyState(VK_MENU.0 as i32) < 0;
                     if !state.mark_points.is_empty() {
@@ -3015,9 +3881,9 @@ unsafe extern "system" fn pin_proc(
                     } else if state.text_selectable
                         && let Some(ocr) = &mut state.ocr
                     {
-                        let previous = ocr.highlight_rects();
+                        let previous = ocr.selected_range();
                         ocr.pointer_move(point, alt);
-                        let changed = previous != ocr.highlight_rects();
+                        let changed = previous != ocr.selected_range();
                         if changed {
                             state.draw(hwnd)?;
                         }
@@ -3029,6 +3895,15 @@ unsafe extern "system" fn pin_proc(
                         && state.editor.is_none()
                         && lparam.0 as u16 as u32 == HTCLIENT =>
                 {
+                    if state.collapsed {
+                        let cursor = if state.drag.is_some() {
+                            IDC_SIZEALL
+                        } else {
+                            IDC_ARROW
+                        };
+                        SetCursor(Some(LoadCursorW(None, cursor)?));
+                        return Ok(Some(LRESULT(1)));
+                    }
                     let mut point = POINT::default();
                     GetCursorPos(&mut point)?;
                     ensure!(
@@ -3061,10 +3936,20 @@ unsafe extern "system" fn pin_proc(
                     }
                 }
                 WM_MOUSELEAVE => {
-                    SetTimer(Some(hwnd), 2, 180, None);
+                    if state.pointer_keeps_toolbar() {
+                        SetTimer(Some(hwnd), 2, 75, None);
+                    } else {
+                        state.hide_toolbar_outside();
+                    }
                 }
                 WM_LBUTTONUP => {
                     let _ = ReleaseCapture();
+                    if state.collapsed {
+                        if state.drag.take().is_some() {
+                            state.queue_dirty_meta();
+                        }
+                        return Ok(Some(LRESULT(0)));
+                    }
                     let point = state.point(lparam);
                     if state.drag_mark(point) && state.finish_mark_edit() {
                         state.draw(hwnd)?;
@@ -3082,9 +3967,9 @@ unsafe extern "system" fn pin_proc(
                             .ocr
                             .as_mut()
                             .map(|ocr| {
-                                let before = ocr.highlight_rects();
+                                let before = ocr.selected_range();
                                 let action = ocr.pointer_up();
-                                (Some(action), before != ocr.highlight_rects())
+                                (Some(action), before != ocr.selected_range())
                             })
                             .unwrap_or((None, false));
                         if highlight_changed {
@@ -3092,7 +3977,7 @@ unsafe extern "system" fn pin_proc(
                         }
                         if matches!(action, Some(PointerAction::SelectionMenu)) && state.text_popup
                         {
-                            state.menu(hwnd, true)?;
+                            deferred_menu = state.build_menu(hwnd, true)?;
                         }
                     }
                 }
@@ -3101,20 +3986,32 @@ unsafe extern "system" fn pin_proc(
                     if GetKeyState(VK_CONTROL.0 as i32) < 0 {
                         state.info.opacity_pct =
                             (state.info.opacity_pct + delta * 5.0).clamp(5.0, 100.0);
-                    } else {
+                        state.draw(hwnd)?;
+                        state.queue_dirty_meta();
+                    } else if !state.collapsed {
                         state.info.scale_pct =
                             (state.info.scale_pct * 1.1f64.powf(delta)).clamp(10.0, 800.0);
                         state.info.thumbnail = false;
+                        state.draw(hwnd)?;
+                        state.queue_dirty_meta();
                     }
-                    state.draw(hwnd)?;
-                    state.queue_dirty_meta();
                 }
                 WM_DPICHANGED => {
                     let rect = *(lparam.0 as *const RECT);
+                    let new_dpi = ((wparam.0 & 0xffff) as u32).max(96);
+                    let old_dpi = state.last_dpi.max(96);
+                    state.last_dpi = new_dpi;
                     state.info.bounds.x = rect.left as f64;
                     state.info.bounds.y = rect.top as f64;
-                    state.info.scale_pct =
-                        (rect.right - rect.left) as f64 / state.image_dimensions().0 as f64 * 100.0;
+                    if state.collapsed {
+                        state.info.scale_pct = (state.info.scale_pct * f64::from(new_dpi)
+                            / f64::from(old_dpi))
+                        .clamp(10.0, 800.0);
+                    } else {
+                        state.info.scale_pct = (rect.right - rect.left) as f64
+                            / state.image_dimensions().0 as f64
+                            * 100.0;
+                    }
                     state.draw(hwnd)?;
                     state.queue_dirty_meta();
                 }
@@ -3128,7 +4025,13 @@ unsafe extern "system" fn pin_proc(
             orbment_ui::wake(HWND(wake as *mut _));
         }
         match result {
-            Ok(Some(value)) => value,
+            Ok(Some(value)) => {
+                drop(state);
+                if let Some((menu, cursor)) = deferred_menu {
+                    run_deferred_menu(hwnd, menu, cursor);
+                }
+                value
+            }
             Ok(None) => {
                 drop(state);
                 DefWindowProcW(
@@ -3171,6 +4074,12 @@ unsafe extern "system" fn pin_toolbar_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     unsafe {
+        if message == WM_MOUSEACTIVATE {
+            return LRESULT(MA_NOACTIVATE as isize);
+        }
+        if message == WM_ERASEBKGND {
+            return LRESULT(1);
+        }
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<PinState>;
         if ptr.is_null() {
             return DefWindowProcW(hwnd, message, wparam, lparam);
@@ -3178,15 +4087,14 @@ unsafe extern "system" fn pin_toolbar_proc(
         let Ok(mut state) = (*ptr).try_borrow_mut() else {
             return DefWindowProcW(hwnd, message, wparam, lparam);
         };
+        let mut deferred_menu: Option<(HWND, HMENU, POINT)> = None;
         let result = (|| -> Result<bool> {
             match message {
-                WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONUP | WM_RBUTTONUP
+                WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP
                     if state.input_suspended() =>
                 {
                     return Ok(true);
                 }
-                WM_MOUSEACTIVATE => return Ok(false),
-                WM_ERASEBKGND => return Ok(true),
                 WM_PAINT => {
                     let mut paint = PAINTSTRUCT::default();
                     BeginPaint(hwnd, &mut paint);
@@ -3208,40 +4116,94 @@ unsafe extern "system" fn pin_toolbar_proc(
                 }
                 WM_MOUSELEAVE => {
                     state.toolbar_hover = None;
-                    state.draw_toolbar()?;
-                    SetTimer(Some(state.host), 2, 180, None);
+                    if state.toolbar_pressed.is_some() || state.pointer_keeps_toolbar() {
+                        state.draw_toolbar()?;
+                        SetTimer(Some(state.host), 2, 75, None);
+                    } else {
+                        state.hide_toolbar_outside();
+                    }
                 }
-                WM_LBUTTONUP => {
-                    let host = state.host;
-                    state.finish_editor(host)?;
+                WM_LBUTTONDOWN => {
                     let point = Point {
                         x: (lparam.0 as u16 as i16) as f64,
                         y: ((lparam.0 >> 16) as u16 as i16) as f64,
                     };
                     if let Some(index) = state.toolbar_hit(point) {
+                        state.toolbar_pressed = Some(index);
+                        state.toolbar_hover = Some(index);
+                        SetCapture(hwnd);
+                        state.draw_toolbar()?;
+                    }
+                }
+                WM_CANCELMODE | WM_CAPTURECHANGED => {
+                    let had_press = state.toolbar_pressed.take().is_some();
+                    if message == WM_CANCELMODE && GetCapture() == hwnd {
+                        let _ = ReleaseCapture();
+                    }
+                    if had_press && IsWindowVisible(hwnd).as_bool() {
+                        state.draw_toolbar()?;
+                    }
+                }
+                WM_LBUTTONUP => {
+                    let pressed = state.toolbar_pressed.take();
+                    if GetCapture() == hwnd {
+                        let _ = ReleaseCapture();
+                    }
+                    let host = state.host;
+                    let point = Point {
+                        x: (lparam.0 as u16 as i16) as f64,
+                        y: ((lparam.0 >> 16) as u16 as i16) as f64,
+                    };
+                    let hit = state.toolbar_hit(point);
+                    if let Some(index) = hit
+                        && pressed == Some(index)
+                    {
                         match PIN_ACTIONS[index] {
-                            ToolbarIcon::Pen => state.menu(host, false)?,
-                            ToolbarIcon::Pin => {
+                            PinToolbarAction::Annotate => {
+                                if IsWindowVisible(hwnd).as_bool() {
+                                    state.draw_toolbar()?;
+                                }
+                                if let Some((menu, cursor)) = state.build_menu(host, false)? {
+                                    deferred_menu = Some((host, menu, cursor));
+                                }
+                            }
+                            PinToolbarAction::Topmost => {
+                                state.finish_editor(host)?;
                                 state.info.topmost = !state.info.topmost;
                                 state.styles(host)?;
                                 state.draw_toolbar()?;
                                 state.queue_dirty_meta();
                             }
-                            ToolbarIcon::Cancel => state.queue_close(),
-                            icon => {
-                                let action = match icon {
-                                    ToolbarIcon::Copy => "vision.copy_image",
-                                    ToolbarIcon::Save => "vision.save_image",
-                                    ToolbarIcon::Ocr => "vision.pin_select_text",
-                                    ToolbarIcon::QuickAsk => "quick_ask.capture",
+                            PinToolbarAction::Collapse => {
+                                let collapse = !state.collapsed;
+                                state.set_collapsed(host, collapse)?;
+                            }
+                            PinToolbarAction::Hide => {
+                                state.hide_self()?;
+                            }
+                            PinToolbarAction::Close => {
+                                state.queue_close();
+                            }
+                            action => {
+                                state.finish_editor(host)?;
+                                let event = match action {
+                                    PinToolbarAction::Copy => "vision.copy_image",
+                                    PinToolbarAction::Save => "vision.save_image",
+                                    PinToolbarAction::Ocr => "vision.pin_select_text",
+                                    PinToolbarAction::QuickAsk => "quick_ask.capture",
                                     _ => unreachable!(),
                                 };
                                 state
                                     .events
                                     .borrow_mut()
-                                    .push(Pending::Action(state.info.id.clone(), action.into()));
+                                    .push(Pending::Action(state.info.id.clone(), event.into()));
+                                if IsWindowVisible(hwnd).as_bool() {
+                                    state.draw_toolbar()?;
+                                }
                             }
                         }
+                    } else if pressed.is_some() && IsWindowVisible(hwnd).as_bool() {
+                        state.draw_toolbar()?;
                     }
                 }
                 WM_CLOSE => state.queue_close(),
@@ -3265,11 +4227,10 @@ unsafe extern "system" fn pin_toolbar_proc(
             orbment_ui::wake(HWND(wake as *mut _));
         }
         drop(state);
-        if message == WM_MOUSEACTIVATE {
-            LRESULT(MA_NOACTIVATE as isize)
-        } else if message == WM_ERASEBKGND {
-            LRESULT(1)
-        } else if handled {
+        if let Some((host, menu, cursor)) = deferred_menu {
+            run_deferred_menu(host, menu, cursor);
+        }
+        if handled {
             LRESULT(0)
         } else {
             DefWindowProcW(hwnd, message, wparam, lparam)
@@ -3283,6 +4244,22 @@ pub(crate) static NATIVE_WINDOW_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mut
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn penetration_border_matches_pixel_reference() {
+        for (width, height) in [(1, 1), (3, 9), (9, 3), (6, 6), (7, 7), (1024, 768)] {
+            let mut image = CapturedImage {
+                width,
+                height,
+                pixels: vec![17; (width * height * 4) as usize],
+            };
+            draw_penetration_border(&mut image);
+            for (i, pixel) in image.pixels.as_chunks::<4>().0.iter().enumerate() {
+                let (x, y) = (i as u32 % width, i as u32 / width);
+                let edge = x < 3 || y < 3 || x + 3 >= width || y + 3 >= height;
+                assert_eq!(*pixel, if edge { [0, 130, 255, 255] } else { [17; 4] });
+            }
+        }
+    }
     use super::*;
 
     #[test]
@@ -3381,7 +4358,8 @@ mod tests {
     }
 
     #[test]
-    fn pin_toolbar_starts_hidden_and_double_click_destroys_both_windows() -> Result<()> {
+    fn pin_toolbar_starts_hidden_double_click_collapses_and_close_destroys_both_windows()
+    -> Result<()> {
         let _desktop = NATIVE_WINDOW_TEST_LOCK.lock().unwrap();
         let directory = std::env::temp_dir().join(format!("orbment-pin-close-{:?}", unsafe {
             CoCreateGuid()?
@@ -3395,6 +4373,11 @@ mod tests {
             },
             Point { x: 20., y: 20. },
         )?;
+        // Creation may queue OCR. Keep its events separate from the following gestures.
+        let initial = manager.poll();
+        assert!(initial.iter().all(|event| matches!(event,
+            PinEvent::Action { id: target, action } if action == "vision.pin_select_text" && [&id].contains(&target)
+        )), "unexpected creation events: {initial:?}");
         let (hwnd, toolbar) = {
             let pin = &manager.pins[&id];
             (pin.hwnd, pin.toolbar)
@@ -3408,16 +4391,376 @@ mod tests {
         unsafe {
             SendMessageW(hwnd, WM_LBUTTONDBLCLK, Some(WPARAM(0)), Some(LPARAM(0)));
         }
+        assert!(unsafe { IsWindow(Some(hwnd)).as_bool() });
+        assert!(unsafe { IsWindowVisible(hwnd).as_bool() });
+        assert!(manager.pins[&id].state.borrow().collapsed);
+        assert_eq!(manager.bounds(&id)?.width, 2.);
+        assert_eq!(manager.bounds(&id)?.height, 2.);
+        let mut rect = RECT::default();
+        unsafe { GetWindowRect(hwnd, &mut rect)? };
+        let bar_size = manager.pins[&id].state.borrow().collapsed_bar_size();
+        assert_eq!(
+            (
+                (rect.right - rect.left) as u32,
+                (rect.bottom - rect.top) as u32
+            ),
+            bar_size
+        );
+        let events = manager.poll();
+        assert!(events.is_empty(), "unexpected pin events: {events:?}");
+        assert_eq!(manager.list().len(), 1);
+        unsafe {
+            SendMessageW(hwnd, WM_LBUTTONDBLCLK, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+        assert!(!manager.pins[&id].state.borrow().collapsed);
+        unsafe { GetWindowRect(hwnd, &mut rect)? };
+        assert_eq!((rect.right - rect.left, rect.bottom - rect.top), (2, 2));
+        unsafe {
+            SendMessageW(hwnd, WM_CLOSE, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
         assert!(!unsafe { IsWindowVisible(hwnd).as_bool() });
         let events = manager.poll();
         assert!(
             events
                 .iter()
-                .any(|event| matches!(event,PinEvent::Closed(closed) if closed==&id))
+                .any(|event| matches!(event, PinEvent::Closed(closed) if closed == &id))
         );
         assert!(manager.list().is_empty());
         assert!(!unsafe { IsWindow(Some(hwnd)).as_bool() });
         assert!(!unsafe { IsWindow(Some(toolbar)).as_bool() });
+        drop(manager);
+        std::fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn collapsed_title_is_desensitized_elided_and_toolbar_bridge_prevents_gap_flicker() -> Result<()>
+    {
+        let secret_info = PinInfo {
+            id: "pin-secret".into(),
+            kind: "text".into(),
+            group: "default".into(),
+            title: "sk-secret-token-9999 密码123456".into(),
+            bounds: ui_rect(0., 0., 200., 120.),
+            scale_pct: 100.,
+            opacity_pct: 100.,
+            topmost: true,
+            locked: false,
+            penetrate: false,
+            thumbnail: false,
+            visible: true,
+        };
+        let title = collapsed_bar_title(&secret_info, 480, 140);
+        assert_eq!(title, "文本贴图");
+        assert!(!title.contains("sk-secret"));
+        assert!(!title.contains("123456"));
+        assert!(!title.contains("密码"));
+
+        let (elided, pixmap) =
+            elide_ui_text("图片贴图 · 3840×2160 超长标题测试", 14.0, THEME_TEXT, 72)?;
+        assert!(elided.ends_with('…'));
+        assert!(pixmap.width() <= 72);
+
+        let host = ui_rect(100., 100., 200., 150.);
+        let panel_below = ui_rect(104., 258., 372., 48.);
+        assert!(cursor_in_toolbar_bridge(
+            Point { x: 180., y: 254. },
+            host,
+            panel_below,
+            false
+        ));
+        assert!(!cursor_in_toolbar_bridge(
+            Point { x: 180., y: 312. },
+            host,
+            panel_below,
+            false
+        ));
+        let panel_above = ui_rect(104., 44., 372., 48.);
+        assert!(cursor_in_toolbar_bridge(
+            Point { x: 200., y: 96. },
+            host,
+            panel_above,
+            true
+        ));
+        assert!(!cursor_in_toolbar_bridge(
+            Point { x: 200., y: 30. },
+            host,
+            panel_above,
+            true
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn collapse_expand_follows_drag_preserves_state_and_respects_annotation_conflicts() -> Result<()>
+    {
+        let _desktop = NATIVE_WINDOW_TEST_LOCK.lock().unwrap();
+        let directory = std::env::temp_dir().join(format!("orbment-pin-collapse-{:?}", unsafe {
+            CoCreateGuid()?
+        }));
+        let mut manager = PinManager::new(&directory, Rc::new(D2dContext::new()?))?;
+        let id = manager.image_pin(
+            CapturedImage {
+                width: 240,
+                height: 160,
+                pixels: vec![220; 240 * 160 * 4],
+            },
+            Point { x: 80., y: 90. },
+        )?;
+        let hwnd = manager.pins[&id].hwnd;
+        let toolbar = manager.pins[&id].toolbar;
+        let mut scene = Scene::default();
+        scene.add(
+            MarkKind::Rectangle {
+                bounds: ui_rect(80., 50., 80., 60.),
+            },
+            MarkStyle {
+                argb: 0xff186a5b,
+                fill: true,
+                ..Default::default()
+            },
+        );
+        manager.set_scene(&id, scene)?;
+        {
+            let mut state = manager.pins[&id].state.borrow_mut();
+            state.info.scale_pct = 75.;
+            state.info.opacity_pct = 68.;
+            state.draw(hwnd)?;
+        }
+        let expected_image = manager.image(&id)?;
+        let expected_bounds = manager.bounds(&id)?;
+        assert_eq!(
+            (expected_bounds.width, expected_bounds.height),
+            (180., 120.)
+        );
+
+        // Active annotation tool prevents accidental collapse on double-click.
+        manager.begin_annotation(&id)?;
+        unsafe {
+            SendMessageW(hwnd, WM_LBUTTONDBLCLK, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+        assert!(!manager.pins[&id].state.borrow().collapsed);
+
+        // Clicking directly on an existing mark also counts as an annotation conflict.
+        manager.pins[&id].state.borrow_mut().tool.clear();
+        let on_mark = u32::from(90i16 as u16) | (u32::from(60i16 as u16) << 16);
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_LBUTTONDBLCLK,
+                Some(WPARAM(0)),
+                Some(LPARAM(on_mark as isize)),
+            );
+        }
+        assert!(!manager.pins[&id].state.borrow().collapsed);
+
+        // Double-clicking an empty spot collapses without polluting real bounds.
+        let empty = u32::from(4i16 as u16) | (u32::from(4i16 as u16) << 16);
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_LBUTTONDBLCLK,
+                Some(WPARAM(0)),
+                Some(LPARAM(empty as isize)),
+            );
+        }
+        assert!(manager.pins[&id].state.borrow().collapsed);
+        assert_eq!(manager.bounds(&id)?, expected_bounds);
+
+        // Moving while collapsed updates position and keeps expanded geometry intact.
+        manager.pins[&id]
+            .state
+            .borrow_mut()
+            .handle_key(PinKeyAction::Move(Point { x: 42., y: 28. }))?;
+        let moved_bounds = manager.bounds(&id)?;
+        assert_eq!(moved_bounds.x, expected_bounds.x + 42.);
+        assert_eq!(moved_bounds.y, expected_bounds.y + 28.);
+        assert_eq!((moved_bounds.width, moved_bounds.height), (180., 120.));
+
+        // Double-clicking collapsed bar restores expanded size at the moved position.
+        unsafe {
+            SendMessageW(hwnd, WM_LBUTTONDBLCLK, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+        let mut rect = RECT::default();
+        unsafe { GetWindowRect(hwnd, &mut rect)? };
+        assert_eq!(
+            (
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+            ),
+            (moved_bounds.x as i32, moved_bounds.y as i32, 180, 120)
+        );
+        {
+            let state = manager.pins[&id].state.borrow();
+            assert!(!state.collapsed);
+            assert_eq!(state.info.scale_pct, 75.);
+            assert_eq!(state.info.opacity_pct, 68.);
+            assert_eq!(state.scene.marks().len(), 1);
+        }
+        assert_eq!(manager.image(&id)?.pixels, expected_image.pixels);
+
+        // Thumbnail mode survives collapse/expand via toolbar button press+release.
+        manager.set_controls(&id, true, false, false, true, 68.)?;
+        let thumb_bounds = manager.bounds(&id)?;
+        let collapse_index = PIN_ACTIONS
+            .iter()
+            .position(|a| *a == PinToolbarAction::Collapse)
+            .unwrap();
+        let click_point = |manager: &PinManager| {
+            let cell = manager.pins[&id]
+                .state
+                .borrow()
+                .toolbar_cell(collapse_index);
+            u32::from((cell.x + cell.width / 2.) as i16 as u16)
+                | (u32::from((cell.y + cell.height / 2.) as i16 as u16) << 16)
+        };
+        let packed = click_point(&manager);
+        // Unmatched LBUTTONUP without press must not toggle.
+        unsafe {
+            let _ = ShowWindow(toolbar, SW_SHOWNOACTIVATE);
+            SendMessageW(
+                toolbar,
+                WM_LBUTTONUP,
+                Some(WPARAM(0)),
+                Some(LPARAM(packed as isize)),
+            );
+        }
+        assert!(!manager.pins[&id].state.borrow().collapsed);
+        unsafe {
+            SendMessageW(
+                toolbar,
+                WM_LBUTTONDOWN,
+                Some(WPARAM(0)),
+                Some(LPARAM(packed as isize)),
+            );
+            SendMessageW(
+                toolbar,
+                WM_LBUTTONUP,
+                Some(WPARAM(0)),
+                Some(LPARAM(packed as isize)),
+            );
+        }
+        assert!(manager.pins[&id].state.borrow().collapsed);
+        assert!(manager.pins[&id].state.borrow().info.thumbnail);
+        assert_eq!(manager.bounds(&id)?, thumb_bounds);
+        let packed = click_point(&manager);
+        unsafe {
+            SendMessageW(
+                toolbar,
+                WM_LBUTTONDOWN,
+                Some(WPARAM(0)),
+                Some(LPARAM(packed as isize)),
+            );
+            SendMessageW(
+                toolbar,
+                WM_LBUTTONUP,
+                Some(WPARAM(0)),
+                Some(LPARAM(packed as isize)),
+            );
+        }
+        assert!(!manager.pins[&id].state.borrow().collapsed);
+        assert!(manager.pins[&id].state.borrow().info.thumbnail);
+        unsafe { GetWindowRect(hwnd, &mut rect)? };
+        assert_eq!(
+            (rect.right - rect.left, rect.bottom - rect.top),
+            (thumb_bounds.width as i32, thumb_bounds.height as i32)
+        );
+        drop(manager);
+        std::fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn hide_and_set_visible_restore_single_pin_preserving_topmost_without_affecting_others()
+    -> Result<()> {
+        let _desktop = NATIVE_WINDOW_TEST_LOCK.lock().unwrap();
+        let directory =
+            std::env::temp_dir().join(format!("orbment-pin-hide-{:?}", unsafe { CoCreateGuid()? }));
+        let mut manager = PinManager::new(&directory, Rc::new(D2dContext::new()?))?;
+        let image = CapturedImage {
+            width: 80,
+            height: 60,
+            pixels: vec![240; 80 * 60 * 4],
+        };
+        let first = manager.image_pin(image.clone(), Point { x: 40., y: 40. })?;
+        let second = manager.image_pin(image, Point { x: 160., y: 40. })?;
+        // Creation may queue OCR. Keep its events separate from the following gestures.
+        let initial = manager.poll();
+        assert!(initial.iter().all(|event| matches!(event,
+            PinEvent::Action { id: target, action } if action == "vision.pin_select_text" && [&first, &second].contains(&target)
+        )), "unexpected creation events: {initial:?}");
+        manager.set_controls(&first, false, false, false, false, 100.)?;
+        manager.set_controls(&second, true, false, false, false, 100.)?;
+        let (first_hwnd, first_toolbar) = (manager.pins[&first].hwnd, manager.pins[&first].toolbar);
+        let (second_hwnd, second_toolbar) =
+            (manager.pins[&second].hwnd, manager.pins[&second].toolbar);
+        let visible = |hwnd| unsafe { IsWindowVisible(hwnd).as_bool() };
+        let is_topmost =
+            |hwnd| unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 };
+
+        // Hide first pin via hover toolbar Hide button without closing or affecting second pin.
+        let hide_index = PIN_ACTIONS
+            .iter()
+            .position(|a| *a == PinToolbarAction::Hide)
+            .unwrap();
+        let cell = manager.pins[&first].state.borrow().toolbar_cell(hide_index);
+        let packed = u32::from((cell.x + cell.width / 2.) as i16 as u16)
+            | (u32::from((cell.y + cell.height / 2.) as i16 as u16) << 16);
+        unsafe {
+            let _ = ShowWindow(first_toolbar, SW_SHOWNOACTIVATE);
+            assert_eq!(
+                SendMessageW(
+                    first_toolbar,
+                    WM_MOUSEACTIVATE,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(0))
+                ),
+                LRESULT(MA_NOACTIVATE as isize)
+            );
+            SendMessageW(
+                first_toolbar,
+                WM_LBUTTONDOWN,
+                Some(WPARAM(0)),
+                Some(LPARAM(packed as isize)),
+            );
+            SendMessageW(
+                first_toolbar,
+                WM_LBUTTONUP,
+                Some(WPARAM(0)),
+                Some(LPARAM(packed as isize)),
+            );
+        }
+        assert!(!manager.pins[&first].state.borrow().info.visible);
+        assert!(!visible(first_hwnd) && !visible(first_toolbar));
+        assert!(unsafe { IsWindow(Some(first_hwnd)).as_bool() });
+        assert!(unsafe { IsWindow(Some(first_toolbar)).as_bool() });
+        assert!(manager.pins[&second].state.borrow().info.visible && visible(second_hwnd));
+        let events = manager.poll();
+        assert!(events.is_empty(), "unexpected pin events: {events:?}");
+        assert_eq!(manager.list().len(), 2);
+
+        // Hide second pin via set_visible too, then restore only first pin.
+        manager.set_visible(&second, false)?;
+        assert!(!manager.pins[&second].state.borrow().info.visible);
+        assert!(!visible(second_hwnd) && !visible(second_toolbar));
+
+        manager.set_visible(&first, true)?;
+        assert!(manager.pins[&first].state.borrow().info.visible);
+        assert!(visible(first_hwnd) && !visible(first_toolbar));
+        assert!(!manager.pins[&first].state.borrow().info.topmost);
+        assert!(!is_topmost(first_hwnd));
+        assert!(!manager.pins[&second].state.borrow().info.visible && !visible(second_hwnd));
+
+        // Restore second pin and verify its topmost=true is preserved.
+        manager.set_visible(&second, true)?;
+        assert!(manager.pins[&second].state.borrow().info.visible);
+        assert!(visible(second_hwnd) && !visible(second_toolbar));
+        assert!(manager.pins[&second].state.borrow().info.topmost);
+        assert!(is_topmost(second_hwnd));
+        assert!(manager.set_visible("missing-pin", true).is_err());
+
         drop(manager);
         std::fs::remove_dir_all(directory)?;
         Ok(())

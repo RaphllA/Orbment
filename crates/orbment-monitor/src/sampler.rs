@@ -233,6 +233,19 @@ pub(crate) fn read_cpu_times() -> Result<CpuTimes> {
     })
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct DisplayFormat {
+    pub mask: u32,
+    pub unit_byte: bool,
+    pub speed_unit: u8,
+    pub hide_unit: bool,
+    pub hide_percent: bool,
+    pub speed_short_mode: bool,
+    pub separate_value_unit_with_space: bool,
+    pub memory_display_mode: u8,
+    pub digits: Option<u8>,
+}
+
 pub(crate) struct MetricFormatter {
     byte: String,
     bit: String,
@@ -248,7 +261,7 @@ impl MetricFormatter {
         }
     }
 
-    pub(crate) fn speed(&self, config: &MonitorConfig, bytes_per_second: f64) -> String {
+    pub(crate) fn speed(&self, config: &DisplayFormat, bytes_per_second: f64) -> String {
         const PREFIXES: [&str; 7] = ["", "K", "M", "G", "T", "P", "E"];
         let mut value = bytes_per_second * if config.unit_byte { 1.0 } else { 8.0 };
         let mut scale = usize::from(config.speed_unit).min(PREFIXES.len() - 1);

@@ -5,8 +5,8 @@ use crate::{
 use egui::{Align, Align2, Context, FontId, Layout, Margin, RichText, Sense, Ui, vec2};
 use orbment_core::{
     config::{
-        AppSoundRule, AudioDeviceSelection, AudioProfile, MOUSE_GESTURE_ACTIONS, ProcessFamily,
-        QuickAskConfig, QuickAskPrompt, QuickAskProvider, ThinkingEffort,
+        AppSoundRule, AudioDeviceSelection, AudioProfile, MOUSE_GESTURE_ACTIONS, OrbmentConfig,
+        ProcessFamily, QuickAskConfig, QuickAskPrompt, QuickAskProvider, ThinkingEffort,
     },
     i18n::{quick_ask_provider_label, thinking_effort_label, tr},
 };
@@ -594,7 +594,10 @@ fn form_tabs(module: &str) -> &'static [FormTab] {
         "mcp" => &[(
             "外部控制接口",
             &[
-                ("命名管道与 MCP 开关", &["enabled"]),
+                (
+                    "命名管道与 MCP 开关",
+                    &["enabled", "clipboard_history_only", "allow_file_names"],
+                ),
                 (
                     "细粒度权限控制",
                     &[
@@ -999,13 +1002,218 @@ impl QuickAskPromptDraft {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModifiedState {
+    Default,
+    Modified,
+    Uncomparable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SearchMatch {
+    module: String,
+    tab_index: usize,
+    tab_title: String,
+    group_title: String,
+    field: String,
+    label: String,
+    hotkey: Option<String>,
+    modified: ModifiedState,
+}
+
+const VISION_HOTKEY_ACTIONS: &[&str] = &[
+    "capture",
+    "pin_last",
+    "restore_last",
+    "ocr",
+    "longshot",
+    "record_start",
+    "record_stop",
+    "quick_ask",
+];
+
+const TASKBAR_SEARCH_GROUPS: &[(&str, &[&str])] = &[
+    (
+        "颜色和字体",
+        &[
+            "font_name",
+            "size",
+            "style",
+            "specify_each_item_color",
+            "text_colors",
+            "back_color",
+            "transparent_background",
+            "auto_set_background_color",
+            "auto_adapt_light_theme",
+        ],
+    ),
+    (
+        "显示设置",
+        &[
+            "display_mask",
+            "item_order",
+            "labels",
+            "speed_short_mode",
+            "value_right_align",
+            "digits_number",
+            "horizontal_arrange",
+            "separate_value_unit_with_space",
+            "show_tool_tip",
+            "memory_display_mode",
+            "item_space",
+            "vertical_margin",
+        ],
+    ),
+    (
+        "单位设置",
+        &["unit_byte", "speed_unit", "hide_unit", "hide_percent"],
+    ),
+    (
+        "任务栏窗口位置与双击动作",
+        &[
+            "on_left",
+            "snap",
+            "taskbar_left_space_win11",
+            "taskbar_right_space_win11",
+            "double_click_action",
+            "double_click_exe",
+        ],
+    ),
+    (
+        "资源占用图",
+        &[
+            "show_status_bar",
+            "show_netspeed_figure",
+            "show_graph_dashed_box",
+            "netspeed_figure_max_value",
+            "netspeed_figure_max_value_unit",
+            "status_bar_color",
+            "graph_color_following_system",
+            "cm_graph_type",
+        ],
+    ),
+];
+
+fn default_config_value() -> Value {
+    serde_json::to_value(OrbmentConfig::default()).unwrap_or(Value::Null)
+}
+
+fn json_values_equal(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(a), Value::Bool(b)) => a == b,
+        (Value::String(a), Value::String(b)) => a == b,
+        (Value::Number(a), Value::Number(b)) => {
+            if let (Some(x), Some(y)) = (a.as_i64(), b.as_i64()) {
+                x == y
+            } else if let (Some(x), Some(y)) = (a.as_u64(), b.as_u64()) {
+                x == y
+            } else if let (Some(x), Some(y)) = (a.as_f64(), b.as_f64()) {
+                (x - y).abs() <= 1e-6
+            } else {
+                false
+            }
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| json_values_equal(x, y))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(k, v)| b.get(k).is_some_and(|other| json_values_equal(v, other)))
+        }
+        _ => false,
+    }
+}
+
+fn vision_hotkey_chord<'a>(hotkeys: &'a Value, action: &str) -> &'a str {
+    let Some(map) = hotkeys.as_object() else {
+        return "";
+    };
+    map.get(action)
+        .or_else(|| (action == "pin_last").then(|| map.get("pin")).flatten())
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+}
+
+fn vision_hotkeys_equal(left: &Value, right: &Value) -> bool {
+    let normalize = |value: &Value| -> Option<BTreeMap<String, String>> {
+        let map = value.as_object()?;
+        let mut out = BTreeMap::new();
+        for (key, val) in map {
+            let Some(chord) = val.as_str().map(str::trim).filter(|text| !text.is_empty()) else {
+                continue;
+            };
+            let canonical = if key == "pin" {
+                "pin_last"
+            } else {
+                key.as_str()
+            };
+            if key == "pin" && map.contains_key("pin_last") {
+                continue;
+            }
+            out.insert(canonical.to_owned(), chord.to_owned());
+        }
+        Some(out)
+    };
+    match (normalize(left), normalize(right)) {
+        (Some(a), Some(b)) => a == b,
+        _ => json_values_equal(left, right),
+    }
+}
+
+fn normalize_hotkey_query(text: &str) -> String {
+    text.split('+')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("+")
+        .to_lowercase()
+}
+
+fn should_focus_search_on_ctrl_f(
+    recording: bool,
+    modifiers: egui::Modifiers,
+    pressed_f: bool,
+) -> bool {
+    !recording && modifiers.ctrl && pressed_f
+}
+
+fn query_matches(query: &str, haystack: &str, hotkey: Option<&str>) -> bool {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let normalized_query = normalize_hotkey_query(trimmed);
+    let mut combined = haystack.to_lowercase();
+    if let Some(chord) = hotkey.filter(|chord| !chord.trim().is_empty()) {
+        let normalized_chord = normalize_hotkey_query(chord);
+        if !normalized_query.is_empty() && normalized_chord.contains(&normalized_query) {
+            return true;
+        }
+        combined.push(' ');
+        combined.push_str(&normalized_chord);
+        combined.push(' ');
+        combined.push_str(&theme::hotkey_tokens(chord).join(" ").to_lowercase());
+        combined.push_str(" 快捷键 热键 hotkey");
+    }
+    trimmed
+        .split_whitespace()
+        .all(|token| combined.contains(&token.to_lowercase()))
+}
+
 pub(crate) struct SettingsView {
     pub config: Value,
     committed: Value,
+    defaults: Value,
     pub diagnostics: Vec<String>,
     pub monitor_notices: Vec<String>,
     pub selected: String,
     pub history: Value,
+    history_start: String,
+    history_end: String,
+    loaded_page: &'static str,
     pub audio_devices: Value,
     pub pin_history: Value,
     pin_previews: Option<Result<PinPreviews, String>>,
@@ -1018,6 +1226,8 @@ pub(crate) struct SettingsView {
     pending_clean_mask: Option<u64>,
     dismiss_clean_warning: bool,
     pub(crate) search: String,
+    pub(crate) only_modified: bool,
+    highlighted_field: Option<String>,
     quick_ask_credentials: QuickAskCredentials,
     quick_ask_models: BTreeMap<String, QuickAskModels>,
     quick_ask_prompts: Option<QuickAskPromptDraft>,
@@ -1030,11 +1240,17 @@ impl SettingsView {
         Self {
             committed: config.clone(),
             config,
+            defaults: default_config_value(),
             diagnostics: Vec::new(),
             monitor_notices: Vec::new(),
             selected: "app".into(),
             search: String::new(),
+            only_modified: false,
+            highlighted_field: None,
             history: Value::Array(Vec::new()),
+            history_start: String::new(),
+            history_end: String::new(),
+            loaded_page: "",
             audio_devices: Value::Null,
             pin_history: Value::Array(Vec::new()),
             pin_previews: None,
@@ -1052,6 +1268,342 @@ impl SettingsView {
             subpages: BTreeMap::new(),
             elevated: orbment_core::single_instance::is_elevated().unwrap_or(false),
         }
+    }
+
+    fn field_modified_state(&self, module: &str, field: &str) -> ModifiedState {
+        let pointer = format!("/{module}/{}", field.replace('.', "/"));
+        let Some(current) = self.config.pointer(&pointer) else {
+            return ModifiedState::Uncomparable;
+        };
+        let Some(default) = self.defaults.pointer(&pointer) else {
+            return ModifiedState::Uncomparable;
+        };
+        let same = if module == "vision" && field == "hotkeys" {
+            vision_hotkeys_equal(current, default)
+        } else if module == "monitor"
+            && matches!(field, "double_click_exe" | "taskbar.double_click_exe")
+        {
+            match (current.as_str(), default.as_str()) {
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                _ => json_values_equal(current, default),
+            }
+        } else {
+            json_values_equal(current, default)
+        };
+        if same {
+            ModifiedState::Default
+        } else {
+            ModifiedState::Modified
+        }
+    }
+
+    fn vision_hotkey_action_modified(&self, action: &str) -> ModifiedState {
+        let Some(current) = self.config.pointer("/vision/hotkeys") else {
+            return ModifiedState::Uncomparable;
+        };
+        let Some(default) = self.defaults.pointer("/vision/hotkeys") else {
+            return ModifiedState::Uncomparable;
+        };
+        if vision_hotkey_chord(current, action) == vision_hotkey_chord(default, action) {
+            ModifiedState::Default
+        } else {
+            ModifiedState::Modified
+        }
+    }
+
+    fn module_modified_count(&self, module: &str) -> usize {
+        if !self.config.get(module).is_some_and(Value::is_object) {
+            return 0;
+        }
+        let mut count = 0;
+        for &(_, groups) in form_tabs(module) {
+            for &(_, fields) in groups {
+                for &field in fields {
+                    if module == "vision" && field == "hotkeys" {
+                        count += VISION_HOTKEY_ACTIONS
+                            .iter()
+                            .filter(|action| {
+                                self.vision_hotkey_action_modified(action)
+                                    == ModifiedState::Modified
+                            })
+                            .count();
+                    } else if self.field_modified_state(module, field) == ModifiedState::Modified {
+                        count += 1;
+                    }
+                }
+            }
+        }
+        if module == "monitor" && self.config.pointer("/monitor/taskbar").is_some() {
+            for &(_, keys) in TASKBAR_SEARCH_GROUPS {
+                for &key in keys {
+                    if self.field_modified_state("monitor", &format!("taskbar.{key}"))
+                        == ModifiedState::Modified
+                    {
+                        count += 1;
+                    }
+                }
+            }
+        }
+        if module == "quick_ask" {
+            for field in ["hotkey", "system_prompt", "prompts"] {
+                if self.field_modified_state("quick_ask", field) == ModifiedState::Modified {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    fn ordered_config_modules(&self) -> Vec<String> {
+        let mut modules = Vec::new();
+        let mut seen = BTreeSet::new();
+        for &(_, group_modules) in NAV_GROUPS {
+            for &module in group_modules {
+                if self.config.get(module).is_some_and(Value::is_object)
+                    && seen.insert(module.to_owned())
+                {
+                    modules.push(module.to_owned());
+                }
+            }
+        }
+        if let Some(entries) = self.config.as_object() {
+            for (module, value) in entries {
+                if value.is_object()
+                    && !RESERVED_MODULES.contains(&module.as_str())
+                    && seen.insert(module.clone())
+                {
+                    modules.push(module.clone());
+                }
+            }
+        }
+        for &module in RESERVED_MODULES {
+            if self.config.get(module).is_some_and(Value::is_object)
+                && seen.insert(module.to_owned())
+            {
+                modules.push(module.to_owned());
+            }
+        }
+        modules
+    }
+
+    fn collect_search_matches(&self, query: &str) -> Vec<SearchMatch> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let mut matches = Vec::new();
+        for module in self.ordered_config_modules() {
+            let module_name = nav_label(&module);
+            let tabs = form_tabs(&module);
+            for (tab_index, &(tab_title, groups)) in tabs.iter().enumerate() {
+                for &(group_title, fields) in groups {
+                    for &field in fields {
+                        let pointer = format!("/{module}/{}", field.replace('.', "/"));
+                        let Some(value) = self.config.pointer(&pointer) else {
+                            continue;
+                        };
+                        if module == "vision" && field == "hotkeys" {
+                            for &action in VISION_HOTKEY_ACTIONS {
+                                let modified = self.vision_hotkey_action_modified(action);
+                                if self.only_modified && modified == ModifiedState::Default {
+                                    continue;
+                                }
+                                let action_label = tr(&format!("vision.hotkey.{action}"));
+                                let chord = vision_hotkey_chord(value, action);
+                                let haystack = format!(
+                                    "{module_name} {module} {tab_title} {group_title} {action_label} vision.hotkeys.{action} 快捷键 热键 hotkey"
+                                );
+                                if query_matches(query, &haystack, Some(chord)) {
+                                    matches.push(SearchMatch {
+                                        module: module.clone(),
+                                        tab_index,
+                                        tab_title: tab_title.into(),
+                                        group_title: group_title.into(),
+                                        field: format!("hotkeys.{action}"),
+                                        label: action_label,
+                                        hotkey: (!chord.is_empty()).then(|| chord.to_owned()),
+                                        modified,
+                                    });
+                                }
+                            }
+                            continue;
+                        }
+                        let modified = self.field_modified_state(&module, field);
+                        if self.only_modified && modified == ModifiedState::Default {
+                            continue;
+                        }
+                        let key = field.rsplit('.').next().unwrap_or(field);
+                        let field_label = label(key);
+                        let chord = key
+                            .contains("hotkey")
+                            .then(|| value.as_str().map(str::trim))
+                            .flatten()
+                            .filter(|text| !text.is_empty());
+                        let extra = if key.contains("hotkey") {
+                            " 快捷键 热键 hotkey"
+                        } else {
+                            ""
+                        };
+                        let haystack = format!(
+                            "{module_name} {module} {tab_title} {group_title} {field_label} {module}.{field}{extra}"
+                        );
+                        if query_matches(query, &haystack, chord) {
+                            matches.push(SearchMatch {
+                                module: module.clone(),
+                                tab_index,
+                                tab_title: tab_title.into(),
+                                group_title: group_title.into(),
+                                field: field.into(),
+                                label: field_label,
+                                hotkey: chord.map(str::to_owned),
+                                modified,
+                            });
+                        }
+                    }
+                }
+            }
+            if module == "monitor" && self.config.pointer("/monitor/taskbar").is_some() {
+                let tab_title = tabs.first().map_or("任务栏窗口设置", |(title, _)| *title);
+                for &(group_title, keys) in TASKBAR_SEARCH_GROUPS {
+                    for &key in keys {
+                        let field = format!("taskbar.{key}");
+                        if self
+                            .config
+                            .pointer(&format!("/monitor/taskbar/{key}"))
+                            .is_none()
+                        {
+                            continue;
+                        }
+                        let modified = self.field_modified_state("monitor", &field);
+                        if self.only_modified && modified == ModifiedState::Default {
+                            continue;
+                        }
+                        let field_label = match key {
+                            "display_mask" | "item_order" => "显示项目与顺序设置".into(),
+                            "labels" => "显示文本前缀设置".into(),
+                            "unit_byte" => "网速单位".into(),
+                            "cm_graph_type" => "占用图类型".into(),
+                            _ => label(key),
+                        };
+                        let haystack = format!(
+                            "{module_name} monitor 任务栏 {tab_title} {group_title} {field_label} monitor.taskbar.{key}"
+                        );
+                        if query_matches(query, &haystack, None) {
+                            matches.push(SearchMatch {
+                                module: "monitor".into(),
+                                tab_index: 0,
+                                tab_title: tab_title.into(),
+                                group_title: group_title.into(),
+                                field,
+                                label: field_label,
+                                hotkey: None,
+                                modified,
+                            });
+                        }
+                    }
+                }
+            }
+            if module == "quick_ask" {
+                if !self.only_modified {
+                    let model = self.config["quick_ask"]["model"]
+                        .as_str()
+                        .unwrap_or_default();
+                    let base_url = self.config["quick_ask"]["base_url"]
+                        .as_str()
+                        .unwrap_or_default();
+                    for (field, title, extra) in [
+                        ("provider", "渠道名称与协议", "channel provider 渠道 协议"),
+                        ("api_key", "API 密钥", "key secret 密钥 凭据"),
+                        ("base_url", "接口地址", base_url),
+                        ("model", "模型名称", model),
+                        ("thinking_effort", "思考强度", "thinking reasoning"),
+                        ("credential_target", "凭据目标名称", "credential windows"),
+                    ] {
+                        let haystack = format!(
+                            "{module_name} quick_ask 模型接口与密钥 模型渠道与密钥配置 {title} quick_ask.{field} {extra}"
+                        );
+                        if query_matches(query, &haystack, None) {
+                            matches.push(SearchMatch {
+                                module: "quick_ask".into(),
+                                tab_index: 0,
+                                tab_title: "模型接口与密钥".into(),
+                                group_title: "模型渠道与密钥配置".into(),
+                                field: field.into(),
+                                label: title.into(),
+                                hotkey: None,
+                                modified: ModifiedState::Uncomparable,
+                            });
+                        }
+                    }
+                }
+                for (field, group_title, title, is_hotkey) in [
+                    ("hotkey", "呼出与交互快捷键", "全局快速提问热键", true),
+                    (
+                        "system_prompt",
+                        "全局系统提示词 (System Prompt)",
+                        "全局系统提示词",
+                        false,
+                    ),
+                    (
+                        "prompts",
+                        "预设快捷指令 (Preset Prompts)",
+                        "预设快捷指令",
+                        false,
+                    ),
+                ] {
+                    if self
+                        .config
+                        .pointer(&format!("/quick_ask/{field}"))
+                        .is_none()
+                    {
+                        continue;
+                    }
+                    let modified = self.field_modified_state("quick_ask", field);
+                    if self.only_modified && modified == ModifiedState::Default {
+                        continue;
+                    }
+                    let chord = is_hotkey
+                        .then(|| self.config["quick_ask"]["hotkey"].as_str().map(str::trim))
+                        .flatten()
+                        .filter(|text| !text.is_empty());
+                    let haystack = format!(
+                        "{module_name} quick_ask 快捷键与预设指令 {group_title} {title} quick_ask.{field}{}",
+                        if is_hotkey {
+                            " 快捷键 热键 hotkey"
+                        } else {
+                            ""
+                        }
+                    );
+                    if query_matches(query, &haystack, chord) {
+                        matches.push(SearchMatch {
+                            module: "quick_ask".into(),
+                            tab_index: 1,
+                            tab_title: "快捷键与预设指令".into(),
+                            group_title: group_title.into(),
+                            field: field.into(),
+                            label: title.into(),
+                            hotkey: chord.map(str::to_owned),
+                            modified,
+                        });
+                    }
+                }
+            }
+        }
+        matches
+    }
+
+    fn jump_to_match(
+        &mut self,
+        context: &Context,
+        item: &SearchMatch,
+        events: &mut Vec<SettingsEvent>,
+    ) {
+        crate::hotkeys::cancel_recorder(context);
+        self.flush_pending(events);
+        self.selected = item.module.clone();
+        self.subpages.insert(item.module.clone(), item.tab_index);
+        self.highlighted_field = Some(format!("{}.{}", item.module, item.field));
+        self.search.clear();
     }
 
     pub(crate) fn select_form_tab(&mut self, module: &str, index: usize) {
@@ -1072,42 +1624,93 @@ impl SettingsView {
     }
 
     pub fn sync_config(&mut self, accepted: Value) -> bool {
-        if let Some(panel) = &mut self.disk
-            && let Ok(config) = serde_json::from_value(accepted["disk_analyzer"].clone())
+        let Value::Object(modules) = accepted else {
+            return false;
+        };
+        let mut changed = false;
+        for (module, fields) in modules {
+            changed |= self.sync_module(&module, fields);
+        }
+        changed
+    }
+
+    pub fn sync_module(&mut self, module: &str, accepted: Value) -> bool {
+        if module == "disk_analyzer"
+            && let Some(panel) = &mut self.disk
+            && let Ok(config) = serde_json::from_value(accepted.clone())
         {
             panel.sync_config(config);
         }
-        if accepted["memory"]["enabled"].as_bool() != Some(true) {
-            self.analyzer = None;
-        } else if let Some(panel) = &mut self.analyzer {
-            panel.sync_config(&accepted);
+        let previous = std::mem::replace(&mut self.committed[module], accepted);
+        if module == "memory" {
+            if self.committed[module]["enabled"].as_bool() != Some(true) {
+                self.analyzer = None;
+            } else if let Some(panel) = &mut self.analyzer {
+                panel.sync_config(&self.committed);
+            }
+        }
+        let current = &mut self.config[module];
+        if module == "quick_ask" && previous != *current {
+            // Keep unsaved channel drafts as one transaction.
+            return false;
+        }
+        let accepted = &self.committed[module];
+        if current == accepted {
+            return false;
         }
         let mut merged = accepted.clone();
-        if let Some(modules) = self.config.as_object() {
-            for (module, fields) in modules {
-                if module == "quick_ask" && self.committed.get(module) != Some(fields) {
-                    // Provider and channel snapshots are one transaction, including local drafts.
-                    merged[module] = fields.clone();
-                    continue;
-                }
-                if let Some(fields) = fields.as_object() {
-                    for (field, value) in fields {
-                        if self
-                            .committed
-                            .get(module)
-                            .and_then(|values| values.get(field))
-                            != Some(value)
-                        {
-                            merged[module][field] = value.clone();
-                        }
-                    }
+        if let Some(fields) = current.as_object() {
+            for (field, value) in fields {
+                if previous.get(field) != Some(value) {
+                    merged[field] = value.clone();
                 }
             }
         }
-        self.committed = accepted;
-        let changed = self.config != merged;
-        self.config = merged;
-        changed
+        if merged == *current {
+            return false;
+        }
+        *current = merged;
+        true
+    }
+
+    pub(crate) fn page_data(&self) -> &'static str {
+        let tab = self
+            .subpages
+            .get(&self.selected)
+            .copied()
+            .unwrap_or_default();
+        match self.selected.as_str() {
+            "history" => "history",
+            "monitor" if tab == 3 && self.search.is_empty() => "history",
+            "audio" if tab == 0 && self.search.is_empty() => "audio",
+            "vision_pins" if self.module_enabled("vision") == Some(true) => "vision_pins",
+            "diagnostics" => "diagnostics",
+            _ => "",
+        }
+    }
+
+    fn request_history(&self, events: &mut Vec<SettingsEvent>) {
+        let date = |s: &String| (!s.trim().is_empty()).then(|| s.trim().to_owned());
+        events.push(SettingsEvent::Action {
+            action: "monitor.traffic_history".into(),
+            params: serde_json::json!({"start_date": date(&self.history_start), "end_date": date(&self.history_end)}),
+        });
+    }
+
+    fn request_page_data(&mut self, events: &mut Vec<SettingsEvent>) {
+        let page = self.page_data();
+        if self.loaded_page == page {
+            return;
+        }
+        self.loaded_page = page;
+        match page {
+            "history" => self.request_history(events),
+            "audio" | "diagnostics" | "vision_pins" => events.push(SettingsEvent::Action {
+                action: "settings.refresh_page".into(),
+                params: Value::Null,
+            }),
+            _ => {}
+        }
     }
 
     pub fn flush_pending(&mut self, events: &mut Vec<SettingsEvent>) {
@@ -1212,6 +1815,15 @@ impl SettingsView {
     }
 
     fn draw_navigation(&mut self, context: &Context, events: &mut Vec<SettingsEvent>) {
+        let search_counts = if self.search.trim().is_empty() {
+            BTreeMap::new()
+        } else {
+            let mut counts = BTreeMap::new();
+            for item in self.collect_search_matches(&self.search) {
+                *counts.entry(item.module).or_insert(0usize) += 1;
+            }
+            counts
+        };
         egui::SidePanel::left("settings_navigation")
             .resizable(false)
             .show_separator_line(true)
@@ -1243,13 +1855,33 @@ impl SettingsView {
                             );
                         });
                         ui.add_space(12.0);
-                        theme::search_field(
+                        let search_response = theme::search_field(
                             ui,
                             &mut self.search,
                             &tr("settings.search"),
                             ui.available_width(),
                             32.0,
                         );
+                        if search_response.changed() {
+                            self.highlighted_field = None;
+                        }
+                        if !crate::hotkeys::is_recording() {
+                            let focus_search = context.input(|input| {
+                                input.events.iter().any(|event| matches!(event,
+                        egui::Event::Key { key: egui::Key::F, pressed: true, modifiers, .. }
+                        if should_focus_search_on_ctrl_f(false, *modifiers, true)
+                    ))
+                            });
+                            if focus_search {
+                                search_response.request_focus();
+                            } else if search_response.has_focus()
+                                && context.input(|input| input.key_pressed(egui::Key::Escape))
+                            {
+                                self.search.clear();
+                                self.highlighted_field = None;
+                                search_response.surrender_focus();
+                            }
+                        }
                         if self.elevated {
                             ui.add_space(8.0);
                             theme::icon_pill(
@@ -1284,7 +1916,8 @@ impl SettingsView {
                                         );
                                     });
                                     for entry in entries {
-                                        self.nav_item(ui, &entry, events);
+                                        let count = search_counts.get(&entry).copied().unwrap_or(0);
+                                        self.nav_item(ui, &entry, count, events);
                                     }
                                 }
                                 ui.add_space(12.0);
@@ -1293,32 +1926,54 @@ impl SettingsView {
             });
     }
 
-    fn nav_item(&mut self, ui: &mut Ui, entry: &str, events: &mut Vec<SettingsEvent>) {
+    fn nav_item(
+        &mut self,
+        ui: &mut Ui,
+        entry: &str,
+        search_count: usize,
+        events: &mut Vec<SettingsEvent>,
+    ) {
         let selected = page_owner(&self.selected) == entry;
         let enabled = self.module_enabled(entry);
         let (rect, response) =
             ui.allocate_exact_size(vec2(ui.available_width(), 33.0), Sense::click());
         let painter = ui.painter().clone();
         if selected {
-            painter.rect_filled(rect, 8, theme::ACCENT_SOFT);
+            painter.rect(
+                rect,
+                theme::CONTROL_RADIUS,
+                theme::ACCENT_SOFT,
+                theme::stroke(1.0, theme::ACCENT_BORDER),
+                egui::StrokeKind::Inside,
+            );
+            let indicator = egui::Rect::from_min_max(
+                egui::pos2(rect.left() + 3.0, rect.top() + 7.0),
+                egui::pos2(rect.left() + 5.5, rect.bottom() - 7.0),
+            );
+            painter.rect_filled(indicator, 2.0, theme::ACCENT);
         } else if response.hovered() {
-            painter.rect_filled(rect, 8, theme::NAV_HOVER);
+            painter.rect_filled(rect, theme::CONTROL_RADIUS, theme::NAV_HOVER);
         }
-        let text_color = if selected {
-            theme::TEXT
+        let icon_color = if selected {
+            theme::ACCENT
         } else if enabled == Some(false) {
             theme::TEXT_FAINT
         } else {
-            egui::Color32::from_rgb(75, 74, 70)
+            theme::TEXT_MUTED
+        };
+        let text_color = if !selected && enabled == Some(false) {
+            theme::TEXT_FAINT
+        } else {
+            theme::TEXT
         };
         theme::draw_icon(
             &painter,
             egui::Rect::from_center_size(
                 egui::pos2(rect.left() + 18.0, rect.center().y),
-                vec2(16.0, 16.0),
+                vec2(15.0, 15.0),
             ),
             nav_icon(entry),
-            text_color,
+            icon_color,
         );
         let switch_rect = enabled.map(|_| {
             egui::Rect::from_center_size(
@@ -1327,7 +1982,46 @@ impl SettingsView {
             )
         });
         let text_left = rect.left() + 34.0;
-        let text_right = switch_rect.map_or(rect.right() - 8.0, |rect| rect.left() - 8.0);
+        let mut text_right = switch_rect.map_or(rect.right() - 8.0, |rect| rect.left() - 8.0);
+        if search_count > 0 {
+            let badge_text = if search_count > 99 {
+                "99+".into()
+            } else {
+                search_count.to_string()
+            };
+            let badge_galley =
+                painter.layout_no_wrap(badge_text, FontId::proportional(11.0), theme::ACCENT);
+            let badge_size = vec2((badge_galley.size().x + 10.0).max(20.0), 17.0);
+            let badge_rect = egui::Rect::from_min_size(
+                egui::pos2(
+                    text_right - badge_size.x,
+                    rect.center().y - badge_size.y * 0.5,
+                ),
+                badge_size,
+            );
+            let badge_fill = if selected {
+                theme::BG
+            } else {
+                theme::ACCENT_SOFT
+            };
+            painter.rect_filled(badge_rect, 8.5, badge_fill);
+            painter.galley(
+                egui::pos2(
+                    badge_rect.center().x - badge_galley.size().x * 0.5,
+                    badge_rect.center().y - badge_galley.size().y * 0.5,
+                ),
+                badge_galley,
+                theme::ACCENT,
+            );
+            text_right = badge_rect.left() - 6.0;
+        } else if self.only_modified && self.module_modified_count(entry) > 0 {
+            painter.circle_filled(
+                egui::pos2(text_right - 4.0, rect.center().y),
+                3.0,
+                theme::ACCENT,
+            );
+            text_right -= 12.0;
+        }
         let font = if selected {
             theme::bold(ui.ctx(), 14.0)
         } else {
@@ -1337,7 +2031,7 @@ impl SettingsView {
             .into_galley(
                 ui,
                 Some(egui::TextWrapMode::Truncate),
-                text_right - text_left,
+                (text_right - text_left).max(16.0),
                 font,
             );
         painter.galley(
@@ -1469,6 +2163,25 @@ impl SettingsView {
                                 .selectable(false),
                             );
                         }
+                        if self.is_form_page() {
+                            let modified_count = self.module_modified_count(&owner);
+                            let filter_label = if modified_count > 0 {
+                                format!("只看已修改 ({modified_count})")
+                            } else {
+                                "只看已修改".into()
+                            };
+                            if theme::icon_chip(
+                                ui,
+                                IconKind::Sliders,
+                                filter_label,
+                                self.only_modified,
+                            )
+                            .on_hover_text("仅显示与默认配置不同的设置项，再次点击可恢复展示全部项")
+                            .clicked()
+                            {
+                                self.only_modified = !self.only_modified;
+                            }
+                        }
                     });
                 });
                 if self.selected == "monitor" {
@@ -1521,6 +2234,7 @@ impl SettingsView {
         if previous_page != self.selected {
             crate::hotkeys::cancel_recorder(context);
             self.flush_pending(events);
+            self.highlighted_field = None;
         }
         if self.active_page != self.selected {
             self.analyzer = None;
@@ -1533,18 +2247,12 @@ impl SettingsView {
                     params: serde_json::json!({"refresh": true}),
                 });
             }
-            if self.selected == "vision_pins" {
-                if self.module_enabled("vision") == Some(true) {
-                    events.push(SettingsEvent::Action {
-                        action: "vision.pin_history".into(),
-                        params: Value::Null,
-                    });
-                }
-            } else {
+            if self.selected != "vision_pins" {
                 self.pin_previews = None;
             }
             self.active_page = self.selected.clone();
         }
+        self.request_page_data(events);
         let analyzer_page = matches!(
             self.selected.as_str(),
             "memory_analyzer" | "memory_reaper" | "memory_ports"
@@ -1592,6 +2300,11 @@ impl SettingsView {
                 bottom: 16,
             }))
             .show(context, |ui| {
+                let searching = !self.search.trim().is_empty();
+                if searching && (disk_page || analyzer_page || !self.is_form_page()) {
+                    self.draw_global_search_page(ui, events);
+                    return;
+                }
                 if disk_page && !disk_enabled {
                     theme::page_content_frame().show(ui, |ui| {
                         theme::callout(ui, Tone::Warning, tr("file_tools.disabled"));
@@ -1622,9 +2335,9 @@ impl SettingsView {
                         draw_utilities_status(ui, &mut self.utilities_status, events)
                     }
                     "vision_pins" => self.draw_pin_history(ui, events),
-                    "history" => self.draw_history(ui),
+                    "history" => self.draw_history(ui, events),
                     "about" => draw_about(ui, events),
-                    "diagnostics" => self.draw_diagnostics(ui),
+                    "diagnostics" => self.draw_diagnostics(ui, events),
                     _ => self.draw_module_form(ui, events),
                 }
             });
@@ -1690,7 +2403,11 @@ impl SettingsView {
             });
             return;
         }
-        let rows = self.pin_history.as_array().cloned().unwrap_or_default();
+        let rows = self
+            .pin_history
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         egui::ScrollArea::vertical()
             .id_salt("vision_pin_history")
             .auto_shrink([false, false])
@@ -1753,24 +2470,24 @@ impl SettingsView {
                         (true, "vision.pins.active", "vision.pins.empty_active"),
                         (false, "vision.pins.closed", "vision.pins.empty_closed"),
                     ] {
-                        let entries: Vec<_> = rows
+                        let entries = rows
                             .iter()
-                            .filter(|entry| entry["is_active"].as_bool() == Some(active))
-                            .collect();
+                            .filter(|entry| entry["is_active"].as_bool() == Some(active));
+                        let count = entries.clone().count();
                         ui.add_space(12.0);
                         ui.label(
-                            RichText::new(format!("{} ({})", tr(title), entries.len()))
+                            RichText::new(format!("{} ({})", tr(title), count))
                                 .size(16.0)
                                 .strong(),
                         );
                         ui.add_space(8.0);
-                        if entries.is_empty() {
+                        if count == 0 {
                             theme::section_card(ui, None, |ui| {
                                 ui.add(egui::Label::new(theme::faint(tr(empty))).wrap());
                             });
                         }
                         for entry in entries {
-                            self.draw_pin_card(ui, entry, active, events);
+                            Self::draw_pin_card(&mut self.pin_previews, ui, entry, active, events);
                         }
                     }
                 });
@@ -1778,7 +2495,7 @@ impl SettingsView {
     }
 
     fn draw_pin_card(
-        &mut self,
+        previews: &mut Option<Result<PinPreviews, String>>,
         ui: &mut Ui,
         entry: &Value,
         active: bool,
@@ -1797,7 +2514,7 @@ impl SettingsView {
                 ui.add(egui::Label::new(RichText::new(title).size(15.0).strong()).wrap());
                 ui.add_space(8.0);
                 ui.horizontal_top(|ui| {
-                    self.draw_pin_preview(ui, entry["image_path"].as_str());
+                    Self::draw_pin_preview(previews, ui, entry["image_path"].as_str());
                     ui.vertical(|ui| {
                         let bounds = &entry["bounds"];
                         ui.label(format!(
@@ -1869,7 +2586,11 @@ impl SettingsView {
         });
     }
 
-    fn draw_pin_preview(&mut self, ui: &mut Ui, path: Option<&str>) {
+    fn draw_pin_preview(
+        previews: &mut Option<Result<PinPreviews, String>>,
+        ui: &mut Ui,
+        path: Option<&str>,
+    ) {
         let (rect, response) = ui.allocate_exact_size(vec2(160.0, 110.0), Sense::hover());
         ui.painter().rect_filled(rect, 8.0, theme::CONTROL);
         let Some(path) = path else {
@@ -1885,7 +2606,7 @@ impl SettingsView {
         if !ui.is_rect_visible(rect) {
             return;
         }
-        let previews = self.pin_previews.get_or_insert_with(|| {
+        let previews = previews.get_or_insert_with(|| {
             PinPreviews::new(ui.ctx().clone()).map_err(|error| error.to_string())
         });
         let preview = match previews {
@@ -1920,17 +2641,39 @@ impl SettingsView {
         }
     }
 
-    fn draw_history(&self, ui: &mut Ui) {
+    fn draw_history(&mut self, ui: &mut Ui, events: &mut Vec<SettingsEvent>) {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 theme::page_content_frame().show(ui, |ui| {
                     theme::section_card(ui, Some(&tr("settings.history")), |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("从");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.history_start)
+                                    .hint_text("YYYY-MM-DD")
+                                    .desired_width(100.0),
+                            );
+                            ui.label("到");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.history_end)
+                                    .hint_text("YYYY-MM-DD")
+                                    .desired_width(100.0),
+                            );
+                            if ui.add(theme::secondary_button("查询")).clicked() {
+                                self.request_history(events);
+                            }
+                            if ui.add(theme::secondary_button("全部日期")).clicked() {
+                                self.history_start.clear();
+                                self.history_end.clear();
+                                self.request_history(events);
+                            }
+                        });
                         let rows = self
                             .history
                             .as_array()
                             .or_else(|| self.history.get("days").and_then(Value::as_array))
-                            .cloned()
+                            .map(Vec::as_slice)
                             .unwrap_or_default();
                         if rows.is_empty() {
                             ui.label(theme::faint(tr("settings.history_empty")));
@@ -1970,7 +2713,7 @@ impl SettingsView {
             });
     }
 
-    fn draw_diagnostics(&self, ui: &mut Ui) {
+    fn draw_diagnostics(&self, ui: &mut Ui, events: &mut Vec<SettingsEvent>) {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -1995,6 +2738,12 @@ impl SettingsView {
                         }
                     });
                     theme::section_card(ui, Some(&tr("settings.diagnostics_card")), |ui| {
+                        if ui.add(theme::secondary_button("刷新诊断")).clicked() {
+                            events.push(SettingsEvent::Action {
+                                action: "settings.refresh_page".into(),
+                                params: Value::Null,
+                            });
+                        }
                         for diagnostic in &self.diagnostics {
                             ui.add(
                                 egui::Label::new(
@@ -2010,6 +2759,99 @@ impl SettingsView {
             });
     }
 
+    fn draw_global_search_page(&mut self, ui: &mut Ui, events: &mut Vec<SettingsEvent>) {
+        let query = self.search.trim().to_owned();
+        let matches = self.collect_search_matches(&query);
+        egui::ScrollArea::vertical()
+            .id_salt("global_search_results")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                theme::page_content_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(theme::muted(format!(
+                            "跨分类搜索「{query}」 · 共 {} 项匹配",
+                            matches.len()
+                        )));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.add(theme::small_button("清除搜索")).clicked() {
+                                self.search.clear();
+                                self.highlighted_field = None;
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    if matches.is_empty() {
+                        theme::callout(
+                            ui,
+                            Tone::Info,
+                            format!("未找到与「{query}」匹配的设置项或快捷键。"),
+                        );
+                    } else {
+                        self.draw_cross_category_matches(ui, "跨分类搜索结果", &matches, events);
+                    }
+                });
+            });
+    }
+
+    fn draw_cross_category_matches(
+        &mut self,
+        ui: &mut Ui,
+        title: &str,
+        matches: &[SearchMatch],
+        events: &mut Vec<SettingsEvent>,
+    ) {
+        if matches.is_empty() {
+            return;
+        }
+        const MAX_SHOWN: usize = 40;
+        let mut jump = None;
+        let heading = format!("{title} ({})", matches.len());
+        theme::section_card(ui, Some(&heading), |ui| {
+            for (index, item) in matches.iter().take(MAX_SHOWN).enumerate() {
+                ui.push_id(("search-match", index, &item.module, &item.field), |ui| {
+                    let breadcrumb = format!("{} · {}", nav_label(&item.module), item.group_title);
+                    let tooltip = format!(
+                        "{} · {} · {}",
+                        nav_label(&item.module),
+                        item.tab_title,
+                        item.group_title
+                    );
+                    theme::icon_setting_row(
+                        ui,
+                        Some(nav_icon(&item.module)),
+                        theme::row_label(item.label.as_str()),
+                        |ui| {
+                            if ui
+                                .add(theme::small_button("定位").icon(IconKind::ChevronRight))
+                                .clicked()
+                            {
+                                jump = Some(item.clone());
+                            }
+                            if let Some(chord) = &item.hotkey {
+                                theme::hotkey_caps(ui, chord);
+                            }
+                            if item.modified == ModifiedState::Modified {
+                                theme::pill(ui, "已修改", theme::ACCENT, theme::ACCENT_SOFT);
+                            }
+                            ui.add(egui::Label::new(theme::faint(breadcrumb.as_str())).truncate())
+                                .on_hover_text(tooltip);
+                        },
+                    );
+                });
+            }
+            if matches.len() > MAX_SHOWN {
+                ui.add_space(4.0);
+                ui.label(theme::faint(format!(
+                    "还有 {} 项匹配，可输入更具体的字段名或快捷键缩小范围。",
+                    matches.len() - MAX_SHOWN
+                )));
+            }
+        });
+        if let Some(target) = jump {
+            self.jump_to_match(ui.ctx(), &target, events);
+        }
+    }
+
     fn draw_module_form(&mut self, ui: &mut Ui, events: &mut Vec<SettingsEvent>) {
         let module = self.selected.clone();
         let tabs = form_tabs(&module);
@@ -2019,9 +2861,10 @@ impl SettingsView {
             });
             return;
         }
+        let searching = !self.search.trim().is_empty();
         let index = *self.subpages.get(&module).unwrap_or(&0);
-        if module == "monitor" && index == 3 && self.search.is_empty() {
-            self.draw_history(ui);
+        if module == "monitor" && index == 3 && !searching && !self.only_modified {
+            self.draw_history(ui, events);
             return;
         }
         egui::ScrollArea::vertical()
@@ -2029,19 +2872,23 @@ impl SettingsView {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 theme::page_content_frame().show(ui, |ui| {
+                    let mut rendered_any = false;
                     if module == "monitor" {
                         for notice in &self.monitor_notices {
                             theme::callout(ui, Tone::Warning, notice);
                         }
                     }
-                    if index == 0 {
-                        self.draw_module_extras(ui, &module, events);
+                    if index == 0 || (module == "quick_ask" && searching) {
+                        rendered_any |= self.draw_module_extras(ui, &module, events);
                     }
-                    if module == "quick_ask" && index == 1 {
+                    if module == "quick_ask" && index == 1 && !searching && !self.only_modified {
                         self.draw_quick_ask_prompt_settings(ui, events);
                         return;
                     }
-                    if module == "app" && index == 0 {
+                    if module == "quick_ask" && (index == 1 || self.only_modified || searching) {
+                        rendered_any |= self.draw_quick_ask_prompt_settings(ui, events);
+                    }
+                    if module == "app" && index == 0 && !searching && !self.only_modified {
                         theme::section_card(ui, Some("运行权限"), |ui| {
                             theme::setting_row(
                                 ui,
@@ -2086,37 +2933,83 @@ impl SettingsView {
                             );
                         });
                     }
-                    if module == "monitor" && (index == 0 || !self.search.is_empty()) {
-                        self.draw_taskbar_settings(ui, events);
+                    if module == "monitor" && (index == 0 || searching || self.only_modified) {
+                        rendered_any |= self.draw_taskbar_settings(ui, events);
                     }
                     for (tab_index, (_, groups)) in tabs.iter().enumerate() {
-                        if tab_index != index && self.search.is_empty() {
+                        if tab_index != index && !searching && !self.only_modified {
                             continue;
                         }
                         for (group_index, &(title, fields)) in groups.iter().enumerate() {
-                            self.draw_form_group(ui, &module, title, fields, events);
-                            if module == "audio"
-                                && tab_index == 0
-                                && group_index == 0
-                                && self.search.is_empty()
+                            rendered_any |=
+                                self.draw_form_group(ui, &module, title, fields, events);
+                            if module == "audio" && tab_index == 0 && group_index == 0 && !searching
                             {
                                 self.draw_audio_devices(ui, events);
                             }
                         }
                     }
-                    if module == "disk_analyzer" {
-                        theme::callout(
-                            ui,
-                            Tone::Info,
-                            "删除与强制解锁均需确认；请先在扫描结果中核对路径和文件大小。",
-                        );
+                    if self.only_modified && !rendered_any && !searching {
+                        theme::section_card(ui, None, |ui| {
+                            theme::setting_row(
+                                ui,
+                                theme::muted("当前分类下没有与默认配置不同的可比对设置项。"),
+                                |ui| {
+                                    if ui.add(theme::secondary_button("显示全部设置")).clicked()
+                                    {
+                                        self.only_modified = false;
+                                    }
+                                },
+                            );
+                        });
                     }
-                    if module == "mcp" {
-                        theme::callout(
-                            ui,
-                            Tone::Info,
-                            "仅允许本机命名管道访问。高风险操作必须逐项授权，建议保持关闭。",
-                        );
+                    if searching {
+                        let other_matches: Vec<_> = self
+                            .collect_search_matches(&self.search)
+                            .into_iter()
+                            .filter(|item| item.module != module)
+                            .collect();
+                        if !other_matches.is_empty() {
+                            let heading = if rendered_any {
+                                "其他分类中的匹配"
+                            } else {
+                                "跨分类搜索结果"
+                            };
+                            self.draw_cross_category_matches(ui, heading, &other_matches, events);
+                        } else if !rendered_any {
+                            let query = self.search.trim().to_owned();
+                            theme::section_card(ui, None, |ui| {
+                                theme::setting_row(
+                                    ui,
+                                    theme::muted(format!(
+                                        "未找到与「{query}」匹配的设置项或快捷键。"
+                                    )),
+                                    |ui| {
+                                        if ui.add(theme::secondary_button("清除搜索")).clicked()
+                                        {
+                                            self.search.clear();
+                                            self.highlighted_field = None;
+                                        }
+                                    },
+                                );
+                            });
+                        }
+                    }
+                    if !searching && !self.only_modified {
+                        if module == "disk_analyzer" {
+                            theme::callout(
+                                ui,
+                                Tone::Info,
+                                "删除与强制解锁均需确认；请先在扫描结果中核对路径和文件大小。",
+                            );
+                        }
+                        if module == "mcp" {
+                            theme::callout(
+                                ui,
+                                Tone::Info,
+                                "仅允许本机命名管道访问。高风险操作必须逐项授权，建议保持关闭。",
+                            );
+                        }
                     }
                 });
             });
@@ -2129,31 +3022,71 @@ impl SettingsView {
         title: &str,
         fields: &[&str],
         events: &mut Vec<SettingsEvent>,
-    ) {
-        let search = self.search.to_lowercase();
+    ) -> bool {
+        let query = self.search.trim();
+        let module_name = nav_label(module);
         let fields: Vec<_> = fields
             .iter()
             .copied()
             .filter(|field| {
                 let pointer = format!("/{module}/{}", field.replace('.', "/"));
-                self.config.pointer(&pointer).is_some()
-                    && (search.is_empty()
-                        || format!(
-                            "{title} {} {module}.{field}",
-                            label(field.rsplit('.').next().unwrap_or(field))
-                        )
-                        .to_lowercase()
-                        .contains(&search))
+                let Some(value) = self.config.pointer(&pointer) else {
+                    return false;
+                };
+                if module == "vision" && *field == "hotkeys" {
+                    return VISION_HOTKEY_ACTIONS.iter().any(|action| {
+                        let modified_ok = !self.only_modified
+                            || self.vision_hotkey_action_modified(action)
+                                != ModifiedState::Default;
+                        if !modified_ok {
+                            return false;
+                        }
+                        if query.is_empty() {
+                            return true;
+                        }
+                        let chord = vision_hotkey_chord(value, action);
+                        let haystack = format!(
+                            "{module_name} {module} {title} {} vision.hotkeys.{action} 快捷键 热键 hotkey",
+                            tr(&format!("vision.hotkey.{action}"))
+                        );
+                        query_matches(query, &haystack, Some(chord))
+                    });
+                }
+                if self.only_modified
+                    && self.field_modified_state(module, field) == ModifiedState::Default
+                {
+                    return false;
+                }
+                if query.is_empty() {
+                    return true;
+                }
+                let key = field.rsplit('.').next().unwrap_or(field);
+                let chord = key
+                    .contains("hotkey")
+                    .then(|| value.as_str().map(str::trim))
+                    .flatten()
+                    .filter(|text| !text.is_empty());
+                let extra = if key.contains("hotkey") {
+                    " 快捷键 热键 hotkey"
+                } else {
+                    ""
+                };
+                let haystack = format!(
+                    "{module_name} {module} {title} {} {module}.{field}{extra}",
+                    label(key)
+                );
+                query_matches(query, &haystack, chord)
             })
             .collect();
         if fields.is_empty() {
-            return;
+            return false;
         }
         theme::section_card(ui, Some(title), |ui| {
             for field in fields {
                 self.draw_form_field(ui, module, field, events);
             }
         });
+        true
     }
 
     fn draw_form_field(
@@ -2168,6 +3101,36 @@ impl SettingsView {
         let warn = self.config["memory"]["warn_on_standby_modified"]
             .as_bool()
             .unwrap_or(true);
+        if module == "vision" && field == "hotkeys" {
+            let defaults = &self.defaults["vision"]["hotkeys"];
+            let search = self.search.as_str();
+            let only_modified = self.only_modified;
+            let highlighted = self.highlighted_field.as_deref();
+            let Some(value) = self.config.pointer_mut(&pointer) else {
+                return;
+            };
+            let mut changed = false;
+            ui.push_id(&path, |ui| {
+                changed = edit_vision_hotkeys_filtered(
+                    ui,
+                    value,
+                    defaults,
+                    search,
+                    only_modified,
+                    highlighted,
+                );
+            });
+            if changed {
+                events.push(SettingsEvent::ConfigChanged {
+                    path: "vision.hotkeys".into(),
+                    value: self.config["vision"]["hotkeys"].clone(),
+                });
+            }
+            return;
+        }
+        if self.highlighted_field.as_deref() == Some(path.as_str()) {
+            theme::highlight_next_row(ui);
+        }
         let Some(value) = self.config.pointer_mut(&pointer) else {
             return;
         };
@@ -2194,12 +3157,172 @@ impl SettingsView {
         }
     }
 
-    fn draw_taskbar_settings(&mut self, ui: &mut Ui, events: &mut Vec<SettingsEvent>) {
+    fn taskbar_field_visible(&self, group_title: &str, key: &str) -> bool {
+        if self
+            .config
+            .pointer(&format!("/monitor/taskbar/{key}"))
+            .is_none()
+        {
+            return false;
+        }
+        if self.only_modified
+            && self.field_modified_state("monitor", &format!("taskbar.{key}"))
+                == ModifiedState::Default
+        {
+            return false;
+        }
+        let query = self.search.trim();
+        if query.is_empty() {
+            return true;
+        }
+        let field_label = match key {
+            "display_mask" | "item_order" => "显示项目与顺序设置".into(),
+            "labels" => "显示文本前缀设置".into(),
+            "unit_byte" => "网速单位".into(),
+            "cm_graph_type" => "占用图类型".into(),
+            _ => label(key),
+        };
+        let haystack = format!(
+            "{} monitor 任务栏 {group_title} {field_label} monitor.taskbar.{key}",
+            nav_label("monitor")
+        );
+        query_matches(query, &haystack, None)
+    }
+
+    fn draw_taskbar_settings(&mut self, ui: &mut Ui, events: &mut Vec<SettingsEvent>) -> bool {
         let mut taskbar = self.config["monitor"]["taskbar"].clone();
         if taskbar.is_null() {
-            return;
+            return false;
         }
+        let filtered = self.only_modified || !self.search.trim().is_empty();
         let mut changed = false;
+        let mut rendered_any = false;
+        if filtered {
+            for &(group_title, keys) in TASKBAR_SEARCH_GROUPS {
+                let visible_keys: Vec<&str> = keys
+                    .iter()
+                    .copied()
+                    .filter(|key| self.taskbar_field_visible(group_title, key))
+                    .collect();
+                if visible_keys.is_empty() {
+                    continue;
+                }
+                rendered_any = true;
+                let mut order_shown = false;
+                theme::section_card(ui, Some(&format!("任务栏 · {group_title}")), |ui| {
+                    for key in visible_keys {
+                        let path = format!("monitor.taskbar.{key}");
+                        if self.highlighted_field.as_deref() == Some(path.as_str()) {
+                            theme::highlight_next_row(ui);
+                        }
+                        match key {
+                            "display_mask" | "item_order" => {
+                                if !order_shown {
+                                    order_shown = true;
+                                    if expandable_setting_row(
+                                        ui,
+                                        "taskbar-order",
+                                        "显示项目与顺序设置",
+                                    ) {
+                                        changed |= taskbar_order(ui, &mut taskbar);
+                                    }
+                                }
+                            }
+                            "labels" => {
+                                if expandable_setting_row(ui, "taskbar-labels", "显示文本前缀设置")
+                                    && let Some(labels) = taskbar["labels"].as_object_mut()
+                                {
+                                    for label_key in [
+                                        "up",
+                                        "down",
+                                        "total_speed",
+                                        "cpu",
+                                        "cpu_temperature",
+                                        "cpu_frequency",
+                                        "gpu",
+                                        "gpu_temperature",
+                                        "memory",
+                                        "disk",
+                                        "disk_temperature",
+                                        "today_traffic",
+                                        "disk_read",
+                                        "disk_write",
+                                    ] {
+                                        if let Some(value) = labels.get_mut(label_key) {
+                                            changed |= edit_value(
+                                                ui,
+                                                label_key,
+                                                &format!("monitor.taskbar.labels.{label_key}"),
+                                                value,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            "unit_byte" => {
+                                let mut bytes = taskbar["unit_byte"].as_bool().unwrap_or(true);
+                                theme::setting_row(ui, theme::row_label("网速单位"), |ui| {
+                                    changed |= combo(
+                                        ui,
+                                        "taskbar-speed-unit-kind",
+                                        if bytes {
+                                            "B（字节）"
+                                        } else {
+                                            "b（比特）"
+                                        }
+                                        .into(),
+                                        |ui| {
+                                            let mut changed = ui
+                                                .selectable_value(&mut bytes, true, "B（字节）")
+                                                .changed();
+                                            changed |= ui
+                                                .selectable_value(&mut bytes, false, "b（比特）")
+                                                .changed();
+                                            changed
+                                        },
+                                    );
+                                });
+                                taskbar["unit_byte"] = bytes.into();
+                            }
+                            "cm_graph_type" => {
+                                let mut bars = taskbar["cm_graph_type"].as_bool().unwrap_or(true);
+                                theme::setting_row(ui, theme::row_label("占用图类型"), |ui| {
+                                    changed |= combo(
+                                        ui,
+                                        "taskbar-graph-type",
+                                        if bars { "柱状图" } else { "横向滚动图" }.into(),
+                                        |ui| {
+                                            let mut changed = ui
+                                                .selectable_value(&mut bars, true, "柱状图")
+                                                .changed();
+                                            changed |= ui
+                                                .selectable_value(&mut bars, false, "横向滚动图")
+                                                .changed();
+                                            changed
+                                        },
+                                    );
+                                });
+                                taskbar["cm_graph_type"] = bars.into();
+                            }
+                            other => {
+                                changed |= taskbar_fields(ui, &mut taskbar, &[other]);
+                            }
+                        }
+                    }
+                });
+            }
+            if taskbar != self.config["monitor"]["taskbar"] {
+                self.config["monitor"]["taskbar"] = taskbar.clone();
+            }
+            if changed {
+                events.push(SettingsEvent::ConfigChanged {
+                    path: "monitor.taskbar".into(),
+                    value: taskbar,
+                });
+            }
+            return rendered_any;
+        }
+        rendered_any = true;
         theme::section_card(ui, Some("颜色和字体"), |ui| {
             ui.columns(2, |columns| {
                 changed |= taskbar_fields(&mut columns[0], &mut taskbar, &["font_name"]);
@@ -2402,10 +3525,18 @@ impl SettingsView {
                 value: taskbar,
             });
         }
+        rendered_any
     }
 
     /// Module-specific hints and cards rendered above the generic form.
-    fn draw_module_extras(&mut self, ui: &mut Ui, selected: &str, events: &mut Vec<SettingsEvent>) {
+    fn draw_module_extras(
+        &mut self,
+        ui: &mut Ui,
+        selected: &str,
+        events: &mut Vec<SettingsEvent>,
+    ) -> bool {
+        let searching = !self.search.trim().is_empty();
+        let mut rendered = false;
         if !matches!(
             selected,
             "app"
@@ -2423,17 +3554,39 @@ impl SettingsView {
             theme::callout(ui, Tone::Info, tr("settings.future_module"));
         }
         match selected {
-            "app" => theme::callout(ui, Tone::Info, tr("settings.instant_apply")),
+            "app" => {
+                if !searching && !self.only_modified {
+                    theme::callout(ui, Tone::Info, tr("settings.instant_apply"));
+                }
+            }
             "clipboard" => {
-                theme::callout(ui, Tone::Info, tr("clipboard.privacy_notice"));
-                theme::callout(ui, Tone::Info, tr("clipboard.settings_hint"));
+                if !searching && !self.only_modified {
+                    theme::callout(ui, Tone::Info, tr("clipboard.privacy_notice"));
+                    theme::callout(ui, Tone::Info, tr("clipboard.settings_hint"));
+                }
             }
             "vision" => {
-                theme::callout(ui, Tone::Info, tr("vision.settings_hint"));
-                if let Some(tier) = self
-                    .config
-                    .get_mut("app")
-                    .and_then(|app| app.get_mut("ocr_engine_tier"))
+                if !searching && !self.only_modified {
+                    theme::callout(ui, Tone::Info, tr("vision.settings_hint"));
+                }
+                let ocr_visible = (!self.only_modified
+                    || self.field_modified_state("app", "ocr_engine_tier")
+                        != ModifiedState::Default)
+                    && (!searching
+                        || query_matches(
+                            &self.search,
+                            &format!(
+                                "{} {} app.ocr_engine_tier",
+                                tr("settings.section_ocr"),
+                                label("ocr_engine_tier")
+                            ),
+                            None,
+                        ));
+                if ocr_visible
+                    && let Some(tier) = self
+                        .config
+                        .get_mut("app")
+                        .and_then(|app| app.get_mut("ocr_engine_tier"))
                 {
                     let changed =
                         theme::section_card(ui, Some(&tr("settings.section_ocr")), |ui| {
@@ -2445,11 +3598,35 @@ impl SettingsView {
                             value: tier.clone(),
                         });
                     }
+                    rendered = true;
                 }
             }
-            "quick_ask" => self.draw_quick_ask_workbench(ui, events),
+            "quick_ask" => {
+                let show_workbench = !searching
+                    || query_matches(
+                        &self.search,
+                        &format!(
+                            "quick_ask 模型接口与密钥 模型渠道与密钥配置 渠道名称与协议 API 密钥 接口地址 模型名称 思考强度 凭据目标名称 {} {}",
+                            self.config["quick_ask"]["model"]
+                                .as_str()
+                                .unwrap_or_default(),
+                            self.config["quick_ask"]["base_url"]
+                                .as_str()
+                                .unwrap_or_default(),
+                        ),
+                        None,
+                    );
+                if show_workbench {
+                    self.draw_quick_ask_workbench(ui, events);
+                    if !self.only_modified {
+                        rendered = true;
+                    }
+                }
+            }
             "file_search" => {
-                theme::callout(ui, Tone::Info, tr("file_tools.search_settings_hint"));
+                if !searching && !self.only_modified {
+                    theme::callout(ui, Tone::Info, tr("file_tools.search_settings_hint"));
+                }
                 if self.config["file_search"]["hotkey"]
                     .as_str()
                     .is_some_and(|key| key.eq_ignore_ascii_case("Alt+F"))
@@ -2469,62 +3646,110 @@ impl SettingsView {
             }
             _ => {}
         }
+        rendered
     }
 
-    fn draw_quick_ask_prompt_settings(&mut self, ui: &mut Ui, events: &mut Vec<SettingsEvent>) {
-        theme::section_card(ui, Some("呼出与交互快捷键"), |ui| {
-            ui.add(egui::Label::new(theme::muted(
-                "选中任意窗口文字后按快捷键直接带入上下文提问，或在截图/贴图工具栏点击提问按钮带入图像。",
-            )).wrap());
-            let value = &mut self.config["quick_ask"]["hotkey"];
-            if edit_value(ui, "hotkey", "quick_ask.hotkey", value) {
-                events.push(SettingsEvent::ConfigChanged {
-                    path: "quick_ask.hotkey".into(),
-                    value: value.clone(),
-                });
-            }
-        });
-        let mut system_prompt = self.config["quick_ask"]["system_prompt"]
+    fn draw_quick_ask_prompt_settings(
+        &mut self,
+        ui: &mut Ui,
+        events: &mut Vec<SettingsEvent>,
+    ) -> bool {
+        let query = self.search.trim();
+        let mut rendered = false;
+        let hotkey_chord = self.config["quick_ask"]["hotkey"]
             .as_str()
-            .unwrap_or_default()
-            .to_owned();
-        let mut system_changed = false;
-        theme::section_card(ui, Some("全局系统提示词 (System Prompt)"), |ui| {
-            ui.horizontal(|ui| {
-                ui.label(theme::muted(
-                    "设定 AI 助手的角色、回答风格与默认语言；留空则使用模型默认行为。",
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
+        let show_hotkey = (!self.only_modified
+            || self.field_modified_state("quick_ask", "hotkey") != ModifiedState::Default)
+            && (query.is_empty()
+                || query_matches(
+                    query,
+                    "quick_ask 呼出与交互快捷键 全局快速提问热键 quick_ask.hotkey 快捷键 热键 hotkey",
+                    hotkey_chord,
                 ));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if !system_prompt.is_empty()
-                        && ui
-                            .add(theme::small_button("清空").icon(IconKind::Trash))
-                            .clicked()
-                    {
-                        system_prompt.clear();
-                        system_changed = true;
-                    }
-                });
-            });
-            ui.add_space(6.0);
-            ui.push_id("quick-ask-system-prompt", |ui| {
-                let response = prompt_text_input(
-                    ui,
-                    &mut system_prompt,
-                    4,
-                    "例如：你是一位严谨的技术助手，请用简体中文给出简洁、可操作的回答。",
-                );
-                let committed = commit_edit(ui, &response);
-                system_changed |= response.changed() || committed;
-            });
-        });
-        if system_changed && self.config["quick_ask"]["system_prompt"] != system_prompt {
-            self.config["quick_ask"]["system_prompt"] = system_prompt.into();
-            events.push(SettingsEvent::ConfigChanged {
-                path: "quick_ask.system_prompt".into(),
-                value: self.config["quick_ask"]["system_prompt"].clone(),
+        if show_hotkey {
+            rendered = true;
+            theme::section_card(ui, Some("呼出与交互快捷键"), |ui| {
+                ui.add(egui::Label::new(theme::muted(
+                    "选中任意窗口文字后按快捷键直接带入上下文提问，或在截图/贴图工具栏点击提问按钮带入图像。",
+                )).wrap());
+                if self.highlighted_field.as_deref() == Some("quick_ask.hotkey") {
+                    theme::highlight_next_row(ui);
+                }
+                let value = &mut self.config["quick_ask"]["hotkey"];
+                if edit_value(ui, "hotkey", "quick_ask.hotkey", value) {
+                    events.push(SettingsEvent::ConfigChanged {
+                        path: "quick_ask.hotkey".into(),
+                        value: value.clone(),
+                    });
+                }
             });
         }
+        let show_system_prompt = (!self.only_modified
+            || self.field_modified_state("quick_ask", "system_prompt") != ModifiedState::Default)
+            && (query.is_empty()
+                || query_matches(
+                    query,
+                    "quick_ask 全局系统提示词 System Prompt quick_ask.system_prompt",
+                    None,
+                ));
+        if show_system_prompt {
+            rendered = true;
+            let mut system_prompt = self.config["quick_ask"]["system_prompt"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            let mut system_changed = false;
+            theme::section_card(ui, Some("全局系统提示词 (System Prompt)"), |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(theme::muted(
+                        "设定 AI 助手的角色、回答风格与默认语言；留空则使用模型默认行为。",
+                    ));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if !system_prompt.is_empty()
+                            && ui
+                                .add(theme::small_button("清空").icon(IconKind::Trash))
+                                .clicked()
+                        {
+                            system_prompt.clear();
+                            system_changed = true;
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                ui.push_id("quick-ask-system-prompt", |ui| {
+                    let response = prompt_text_input(
+                        ui,
+                        &mut system_prompt,
+                        4,
+                        "例如：你是一位严谨的技术助手，请用简体中文给出简洁、可操作的回答。",
+                    );
+                    let committed = commit_edit(ui, &response);
+                    system_changed |= response.changed() || committed;
+                });
+            });
+            if system_changed && self.config["quick_ask"]["system_prompt"] != system_prompt {
+                self.config["quick_ask"]["system_prompt"] = system_prompt.into();
+                events.push(SettingsEvent::ConfigChanged {
+                    path: "quick_ask.system_prompt".into(),
+                    value: self.config["quick_ask"]["system_prompt"].clone(),
+                });
+            }
+        }
 
+        let show_prompts = (!self.only_modified
+            || self.field_modified_state("quick_ask", "prompts") != ModifiedState::Default)
+            && (query.is_empty()
+                || query_matches(
+                    query,
+                    "quick_ask 预设快捷指令 Preset Prompts quick_ask.prompts",
+                    None,
+                ));
+        if !show_prompts {
+            return rendered;
+        }
+        rendered = true;
         let value = &mut self.config["quick_ask"]["prompts"];
         let draft = self
             .quick_ask_prompts
@@ -2650,6 +3875,7 @@ impl SettingsView {
                 value: value.clone(),
             });
         }
+        rendered
     }
 
     fn commit_quick_ask(&mut self, value: Value, events: &mut Vec<SettingsEvent>) {
@@ -2920,6 +4146,14 @@ impl SettingsView {
         let mut key_changed = false;
         ui.push_id(("quick-ask-channel", &channel_key), |ui| {
             ui.spacing_mut().item_spacing.y = 3.0;
+            if self.only_modified {
+                ui.add(
+                    egui::Label::new(theme::faint(
+                        "渠道连接、模型缓存与 Windows 凭据状态不参与「只看已修改」筛选，以下保持展示。",
+                    ))
+                    .wrap(),
+                );
+            }
             theme::section_card(ui, Some("模型渠道与密钥配置"), |ui| {
                 let mut provider = config.provider;
                 theme::setting_row_sub(ui, "渠道名称与协议", format!("独立渠道 · {channel_key}"), |ui| {
@@ -3173,6 +4407,11 @@ impl SettingsView {
             let mut changed = false;
             theme::section_card(ui, Some(&label(field)), |ui| {
                 ui.label(theme::muted(tr("settings.devices_hint")));
+                if self.only_modified {
+                    ui.label(theme::faint(
+                        "本机音频设备列表取决于当前硬件，不参与「只看已修改」筛选。",
+                    ));
+                }
                 if devices.is_empty() {
                     ui.label(theme::faint(tr("settings.no_devices")));
                 }
@@ -3589,6 +4828,9 @@ pub(crate) fn edit_value(ui: &mut Ui, key: &str, path: &str, value: &mut Value) 
         };
         theme::setting_row(ui, theme::row_label(title), |ui| {
             changed = crate::hotkeys::hotkey_recorder(ui, path, &mut chord);
+            if !chord.is_empty() && ui.available_width() >= 180.0 {
+                theme::hotkey_caps(ui, &chord);
+            }
         });
         if changed {
             *value = if optional && chord.is_empty() {
@@ -4376,21 +5618,26 @@ fn edit_clipboard_order(ui: &mut Ui, key: &str, path: &str, values: &mut Vec<Val
 }
 
 fn edit_vision_hotkeys(ui: &mut Ui, value: &mut Value) -> bool {
-    ui.add(egui::Label::new(theme::faint(tr("vision.hotkey_hint"))).wrap());
+    edit_vision_hotkeys_filtered(ui, value, &Value::Null, "", false, None)
+}
+
+fn edit_vision_hotkeys_filtered(
+    ui: &mut Ui,
+    value: &mut Value,
+    defaults: &Value,
+    search: &str,
+    only_modified: bool,
+    highlighted_field: Option<&str>,
+) -> bool {
+    if !only_modified && search.trim().is_empty() {
+        ui.add(egui::Label::new(theme::faint(tr("vision.hotkey_hint"))).wrap());
+    }
     let mut changed = false;
     let Some(values) = value.as_object_mut() else {
         return false;
     };
-    for action in [
-        "capture",
-        "pin_last",
-        "restore_last",
-        "ocr",
-        "longshot",
-        "record_start",
-        "record_stop",
-        "quick_ask",
-    ] {
+    let query = search.trim();
+    for &action in VISION_HOTKEY_ACTIONS {
         let mut chord = values
             .get(action)
             .or_else(|| {
@@ -4403,28 +5650,43 @@ fn edit_vision_hotkeys(ui: &mut Ui, value: &mut Value) -> bool {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        ui.push_id(action, |ui| {
-            theme::setting_row(
-                ui,
-                theme::row_label(tr(&format!("vision.hotkey.{action}"))),
-                |ui| {
-                    if crate::hotkeys::hotkey_recorder(
-                        ui,
-                        &format!("vision.hotkeys.{action}"),
-                        &mut chord,
-                    ) {
-                        if action == "pin_last" {
-                            values.remove("pin");
-                        }
-                        if chord.is_empty() {
-                            values.remove(action);
-                        } else {
-                            values.insert(action.into(), chord.clone().into());
-                        }
-                        changed = true;
-                    }
-                },
+        if only_modified && defaults.is_object() {
+            let default_chord = vision_hotkey_chord(defaults, action);
+            if chord.trim() == default_chord {
+                continue;
+            }
+        }
+        let action_label = tr(&format!("vision.hotkey.{action}"));
+        if !query.is_empty() {
+            let haystack = format!(
+                "{} vision 截图、贴图与录屏快捷键 {action_label} vision.hotkeys.{action} 快捷键 热键 hotkey",
+                nav_label("vision")
             );
+            if !query_matches(query, &haystack, Some(&chord)) {
+                continue;
+            }
+        }
+        let full_path = format!("vision.hotkeys.{action}");
+        if highlighted_field == Some(full_path.as_str()) {
+            theme::highlight_next_row(ui);
+        }
+        ui.push_id(action, |ui| {
+            theme::setting_row(ui, theme::row_label(action_label), |ui| {
+                if crate::hotkeys::hotkey_recorder(ui, &full_path, &mut chord) {
+                    if action == "pin_last" {
+                        values.remove("pin");
+                    }
+                    if chord.is_empty() {
+                        values.remove(action);
+                    } else {
+                        values.insert(action.into(), chord.clone().into());
+                    }
+                    changed = true;
+                }
+                if !chord.is_empty() && ui.available_width() >= 180.0 {
+                    theme::hotkey_caps(ui, &chord);
+                }
+            });
             if !chord.is_empty() && crate::hotkeys::parse_chord(&chord).is_err() {
                 warning_text(ui, tr("settings.invalid_hotkey"));
             }
@@ -5988,7 +7250,13 @@ mod tests {
                     },
                     |context| {
                         egui::CentralPanel::default().show(context, |ui| {
-                            view.draw_pin_card(ui, &entry, active, &mut actions);
+                            SettingsView::draw_pin_card(
+                                &mut view.pin_previews,
+                                ui,
+                                &entry,
+                                active,
+                                &mut actions,
+                            );
                         });
                     },
                 )
@@ -6094,6 +7362,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn page_requests_follow_history_tabs_and_preserve_filters() {
+        let mut view = SettingsView::new(json!({"monitor":{"enabled":false}}));
+        let mut events = vec![];
+        view.request_page_data(&mut events);
+        view.select_form_tab("monitor", 0);
+        view.request_page_data(&mut events);
+        assert!(events.is_empty());
+        view.history_start = "2026-01-01".into();
+        view.select_form_tab("monitor", 3);
+        view.request_page_data(&mut events);
+        view.request_page_data(&mut events);
+        assert!(
+            matches!(events.as_slice(), [SettingsEvent::Action{action,params}]
+            if action=="monitor.traffic_history" && params["start_date"]=="2026-01-01" && params["end_date"].is_null())
+        );
+        view.search = "sample".into();
+        view.request_page_data(&mut events);
+        view.selected = "history".into();
+        view.request_page_data(&mut events);
+        assert_eq!(events.len(), 2);
     }
 
     #[test]
@@ -6454,5 +7745,240 @@ mod tests {
             ),
             r"D:\Screenshots\Orbment_$yyyy-MM-dd_HH-mm-ss$.png"
         );
+    }
+
+    #[test]
+    fn only_modified_filter_uses_default_config_not_unsaved_drafts_and_restores_all() {
+        let context = Context::default();
+        let mut cfg = OrbmentConfig::default();
+        cfg.app.autostart = true;
+        cfg.app.log_level = "debug".into();
+        let mut view = SettingsView::new(json!(cfg));
+        view.selected = "app".into();
+        assert_eq!(
+            view.field_modified_state("app", "autostart"),
+            ModifiedState::Modified
+        );
+        assert_eq!(
+            view.field_modified_state("app", "log_level"),
+            ModifiedState::Modified
+        );
+        assert_eq!(
+            view.field_modified_state("app", "idle_destroy_seconds"),
+            ModifiedState::Default
+        );
+        assert_eq!(view.module_modified_count("app"), 2);
+
+        let mut events = Vec::new();
+        let draw_large = |view: &mut SettingsView, events: &mut Vec<SettingsEvent>| {
+            context.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(1180.0, 900.0),
+                    )),
+                    ..Default::default()
+                },
+                |context| view.draw(context, events),
+            )
+        };
+
+        view.only_modified = true;
+        let _ = draw_large(&mut view, &mut events);
+        let filtered = draw_large(&mut view, &mut events);
+        assert!(visible_text(&filtered, &label("autostart")).is_some());
+        assert!(visible_text(&filtered, &label("log_level")).is_some());
+        assert!(visible_text(&filtered, &label("idle_destroy_seconds")).is_none());
+        assert!(visible_text(&filtered, &label("language")).is_none());
+
+        view.only_modified = false;
+        let _ = draw_large(&mut view, &mut events);
+        let restored = draw_large(&mut view, &mut events);
+        assert!(visible_text(&restored, &label("idle_destroy_seconds")).is_some());
+        assert!(visible_text(&restored, &label("language")).is_some());
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn only_modified_handles_numeric_equivalence_vision_aliases_and_uncomparable_fields() {
+        assert!(json_values_equal(&json!(80), &json!(80.0)));
+        assert!(!json_values_equal(&json!(80), &json!(81.0)));
+
+        let mut config = json!(OrbmentConfig::default());
+        config["vision"]["hotkeys"] = json!({
+            "capture": "F1",
+            "pin_last": "F2",
+            "restore_last": "Shift+F2"
+        });
+        config["custom_module"] = json!({ "special_flag": true });
+        let mut view = SettingsView::new(config);
+        assert_eq!(
+            view.field_modified_state("vision", "hotkeys"),
+            ModifiedState::Default
+        );
+        assert_eq!(
+            view.vision_hotkey_action_modified("pin_last"),
+            ModifiedState::Default
+        );
+        assert_eq!(
+            view.field_modified_state("custom_module", "special_flag"),
+            ModifiedState::Uncomparable
+        );
+
+        view.config["vision"]["hotkeys"]["capture"] = json!("F3");
+        assert_eq!(
+            view.field_modified_state("vision", "hotkeys"),
+            ModifiedState::Modified
+        );
+        assert_eq!(
+            view.vision_hotkey_action_modified("capture"),
+            ModifiedState::Modified
+        );
+
+        let context = Context::default();
+        let default_qa = QuickAskConfig::default();
+        view.quick_ask_credentials.identity = Some((
+            default_qa.active_channel,
+            default_qa.provider,
+            default_qa.credential_target,
+        ));
+        view.quick_ask_credentials.saved = Some(true);
+        view.selected = "quick_ask".into();
+        view.only_modified = true;
+        let _ = context.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(1180.0, 900.0),
+                )),
+                ..Default::default()
+            },
+            |context| view.draw(context, &mut Vec::new()),
+        );
+        let output = context.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(1180.0, 900.0),
+                )),
+                ..Default::default()
+            },
+            |context| view.draw(context, &mut Vec::new()),
+        );
+        assert!(visible_text(&output, "模型渠道与密钥配置").is_some());
+        assert!(
+            visible_text(
+                &output,
+                "渠道连接、模型缓存与 Windows 凭据状态不参与「只看已修改」筛选，以下保持展示。"
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn cross_category_search_finds_hotkeys_and_fields_and_jumps_to_target_tab() {
+        let context = Context::default();
+        let mut view = SettingsView::new(json!(OrbmentConfig::default()));
+        view.selected = "app".into();
+
+        let audio_hits = view.collect_search_matches("Ctrl + Alt + F11");
+        assert!(audio_hits.iter().any(|item| {
+            item.module == "audio"
+                && item.field == "playback_hotkey"
+                && item.tab_index == 0
+                && item.hotkey.as_deref() == Some("Ctrl+Alt+F11")
+        }));
+
+        let quick_ask_hits = view.collect_search_matches("Alt+Q");
+        assert!(quick_ask_hits.iter().any(|item| {
+            item.module == "quick_ask" && item.field == "hotkey" && item.tab_index == 1
+        }));
+
+        let clipboard_hits = view.collect_search_matches("max_count");
+        assert!(clipboard_hits.iter().any(|item| {
+            item.module == "clipboard" && item.field == "history.max_count" && item.tab_index == 2
+        }));
+
+        view.search = "Ctrl + Alt + F11".into();
+        let mut events = Vec::new();
+        let draw_large =
+            |view: &mut SettingsView, input: Vec<egui::Event>, events: &mut Vec<SettingsEvent>| {
+                context.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            vec2(1180.0, 800.0),
+                        )),
+                        events: input,
+                        ..Default::default()
+                    },
+                    |context| view.draw(context, events),
+                )
+            };
+        let _ = draw_large(&mut view, Vec::new(), &mut events);
+        let output = draw_large(&mut view, Vec::new(), &mut events);
+        assert!(visible_text(&output, "Ctrl").is_some());
+        assert!(visible_text(&output, "Alt").is_some());
+        assert!(visible_text(&output, "F11").is_some());
+        let jump_button = visible_text(&output, "定位").expect("cross-category jump button");
+        let pointer = jump_button.center();
+        for pressed in [true, false] {
+            let _ = draw_large(
+                &mut view,
+                vec![
+                    egui::Event::PointerMoved(pointer),
+                    egui::Event::PointerButton {
+                        pos: pointer,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut events,
+            );
+        }
+        assert_eq!(view.selected, "audio");
+        assert_eq!(view.subpages.get("audio"), Some(&0));
+        assert!(view.search.is_empty());
+        assert_eq!(
+            view.highlighted_field.as_deref(),
+            Some("audio.playback_hotkey")
+        );
+    }
+
+    #[test]
+    fn ctrl_f_focuses_sidebar_search_unless_recording_hotkey() {
+        assert!(!should_focus_search_on_ctrl_f(
+            true,
+            egui::Modifiers::CTRL,
+            true
+        ));
+        assert!(!should_focus_search_on_ctrl_f(
+            false,
+            egui::Modifiers::NONE,
+            true
+        ));
+        assert!(should_focus_search_on_ctrl_f(
+            false,
+            egui::Modifiers::CTRL,
+            true
+        ));
+
+        let context = Context::default();
+        let mut view = SettingsView::new(json!(OrbmentConfig::default()));
+        let _ = draw_settings(&context, &mut view, Vec::new());
+        let _ = draw_settings(
+            &context,
+            &mut view,
+            vec![egui::Event::Key {
+                key: egui::Key::F,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL,
+            }],
+        );
+        let _ = draw_settings(&context, &mut view, Vec::new());
+        assert!(context.memory(|memory| memory.focused()).is_some());
     }
 }

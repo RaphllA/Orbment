@@ -168,9 +168,18 @@ impl MftTree {
         Ok(())
     }
 
-    fn append_volume(&mut self, source: &Self, mut volume: MftVolume) -> Result<(), String> {
+    fn append_volume(&mut self, source: &Self, volume: MftVolume) -> Result<(), String> {
+        let start = u32::try_from(self.nodes.len()).map_err(|_| "too many MFT nodes")?;
+        self.append_rebased(source, volume, start)
+    }
+
+    fn append_rebased(
+        &mut self,
+        source: &Self,
+        mut volume: MftVolume,
+        new_start: u32,
+    ) -> Result<(), String> {
         let old_start = volume.first_node_index as usize;
-        let new_start = u32::try_from(self.nodes.len()).map_err(|_| "too many MFT nodes")?;
         let end = old_start
             .checked_add(volume.node_count as usize)
             .ok_or("invalid volume range")?;
@@ -185,6 +194,9 @@ impl MftTree {
             self.strings
                 .extend_from_slice(source.name(old_start + offset).as_bytes());
             if node.parent_index != u32::MAX {
+                if !(old_start..end).contains(&(node.parent_index as usize)) {
+                    return Err("invalid parent index".into());
+                }
                 node.parent_index = node
                     .parent_index
                     .checked_sub(volume.first_node_index)
@@ -198,15 +210,55 @@ impl MftTree {
         Ok(())
     }
 
-    fn retain_volumes(&mut self, serials: &HashSet<u64>) -> Result<(), String> {
-        let mut rebuilt = Self::default();
-        for volume in &self.volumes {
-            if serials.contains(&volume.volume_serial) {
-                rebuilt.append_volume(self, *volume)?;
+    // Replacements are already packed in scan order. Retain unaffected volumes
+    // once and keep the same order as successive replace_volume calls.
+    fn finish_refresh(&self, mut rebuilt: Self, mounted: &HashSet<u64>) -> Result<Self, String> {
+        let changed = rebuilt.volumes.len();
+        let changed_nodes = rebuilt.nodes.len();
+        let retained: Vec<_> = self
+            .volumes
+            .iter()
+            .copied()
+            .filter(|old| {
+                mounted.contains(&old.volume_serial)
+                    && !rebuilt
+                        .volumes
+                        .iter()
+                        .any(|new| new.volume_serial == old.volume_serial)
+            })
+            .collect();
+        let retained_nodes = retained
+            .iter()
+            .map(|v| v.node_count as usize)
+            .sum::<usize>();
+        u32::try_from(changed_nodes + retained_nodes).map_err(|_| "too many MFT nodes")?;
+        rebuilt
+            .nodes
+            .try_reserve_exact(retained_nodes)
+            .map_err(|e| e.to_string())?;
+        if retained_nodes != 0 {
+            // Rebase replacements once. Write retained parents at their final
+            // indices during the copy, before moving both blocks into place.
+            for node in &mut rebuilt.nodes {
+                if node.parent_index != u32::MAX {
+                    node.parent_index = node
+                        .parent_index
+                        .checked_add(retained_nodes as u32)
+                        .ok_or("invalid parent index")?;
+                }
             }
+            for volume in &mut rebuilt.volumes {
+                volume.first_node_index += retained_nodes as u32;
+            }
+            let mut start = 0;
+            for old in retained {
+                rebuilt.append_rebased(self, old, start)?;
+                start += old.node_count;
+            }
+            rebuilt.nodes.rotate_left(changed_nodes);
+            rebuilt.volumes.rotate_left(changed);
         }
-        *self = rebuilt;
-        Ok(())
+        Ok(rebuilt)
     }
 }
 
@@ -221,6 +273,7 @@ pub struct MftEngine {
     search_requested: bool,
     warnings: Vec<String>,
     revision: u64,
+    snapshot_dirty: bool,
 }
 
 impl MftEngine {
@@ -236,6 +289,7 @@ impl MftEngine {
             search_requested: false,
             warnings: Vec::new(),
             revision: 0,
+            snapshot_dirty: false,
         }
     }
 
@@ -343,9 +397,9 @@ impl MftEngine {
                 return Ok(());
             }
             if since.elapsed() >= Duration::from_secs(u64::from(self.config.idle_release_seconds))
-                && let Some(tree) = self.tree.as_ref()
+                && self.tree.is_some()
             {
-                snapshot::save(&self.snapshot_path, tree).map_err(|error| error.to_string())?;
+                self.save_if_dirty()?;
                 self.unload();
             }
             return Ok(());
@@ -383,12 +437,19 @@ impl MftEngine {
         Ok(())
     }
 
-    pub fn shutdown(&mut self) -> Result<(), String> {
-        if self.effective_mode() != "OnDemandOnly"
+    fn save_if_dirty(&mut self) -> Result<(), String> {
+        if self.snapshot_dirty
+            && self.effective_mode() != "OnDemandOnly"
             && let Some(tree) = self.tree.as_ref()
         {
             snapshot::save(&self.snapshot_path, tree).map_err(|error| error.to_string())?;
+            self.snapshot_dirty = false;
         }
+        Ok(())
+    }
+
+    pub fn shutdown(&mut self) -> Result<(), String> {
+        self.save_if_dirty()?;
         self.unload();
         Ok(())
     }
@@ -397,6 +458,7 @@ impl MftEngine {
         if self.tree.take().is_some() {
             self.revision = self.revision.wrapping_add(1);
         }
+        self.snapshot_dirty = false;
         self.search_requested = false;
         self.last_poll = None;
     }
@@ -455,6 +517,7 @@ impl MftEngine {
         self.tree
             .get_or_insert_with(MftTree::default)
             .replace_volume(scan.tree)?;
+        self.snapshot_dirty = true;
         self.revision = self.revision.wrapping_add(1);
         Ok(())
     }
@@ -500,6 +563,7 @@ impl MftEngine {
                     .push(format!("MFT snapshot discarded: {error}")),
             }
         }
+        self.snapshot_dirty = self.tree.is_none();
         self.tree.get_or_insert_with(MftTree::default);
         self.refresh()?;
         self.last_poll = Some(Instant::now());
@@ -509,15 +573,10 @@ impl MftEngine {
     fn refresh(&mut self) -> Result<(), String> {
         let mounted = ntfs_scanner::mounted_volumes()?;
         let serials: HashSet<_> = mounted.iter().map(|volume| volume.serial).collect();
-        if let Some(tree) = self.tree.as_mut()
-            && tree
-                .volumes
-                .iter()
-                .any(|volume| !serials.contains(&volume.volume_serial))
-        {
-            tree.retain_volumes(&serials)?;
-            self.revision = self.revision.wrapping_add(1);
-        }
+        use usn_watcher::Update;
+        let mut replacements = MftTree::default();
+        let mut cursors = HashMap::new();
+        let mut scan_warnings = Vec::new();
         for volume in mounted {
             let previous = self
                 .tree
@@ -541,7 +600,8 @@ impl MftEngine {
                     if path_within(&target, &root) {
                         continue;
                     }
-                    ntfs_scanner::scan_target(&volume, &common_root(&root, &target)).map(Some)
+                    ntfs_scanner::scan_target(&volume, &common_root(&root, &target))
+                        .map(Update::Replace)
                 }
                 Some(previous) => {
                     usn_watcher::refresh(&volume, self.tree.as_ref().unwrap(), previous)
@@ -550,18 +610,69 @@ impl MftEngine {
                     let Some(target) = self.search_target(&volume) else {
                         continue;
                     };
-                    ntfs_scanner::scan_target(&volume, &target).map(Some)
+                    ntfs_scanner::scan_target(&volume, &target).map(Update::Replace)
                 }
                 None => continue,
             };
             match result {
-                Ok(Some(scan)) => self.accept_scan(scan)?,
-                Ok(None) => {}
+                Ok(Update::Replace(scan)) => {
+                    let [updated] = scan.tree.volumes.as_slice() else {
+                        return Err("expected a single scanned volume".into());
+                    };
+                    if updated.volume_serial != volume.serial {
+                        return Err("scanned volume identity changed".into());
+                    }
+                    if replacements.volumes.is_empty() {
+                        replacements = scan.tree;
+                    } else {
+                        replacements.append_volume(&scan.tree, *updated)?;
+                    }
+                    scan_warnings.extend(scan.warnings);
+                }
+                Ok(Update::Cursor(next)) => {
+                    cursors.insert(volume.serial, next);
+                }
+                Ok(Update::Unchanged) => {}
                 Err(error) => {
                     let message = format!("{}: {error}", volume.root.display());
                     if !self.warnings.contains(&message) {
                         self.warnings.push(message);
                     }
+                }
+            }
+        }
+        self.commit_refresh(replacements, &serials, cursors, scan_warnings)
+    }
+
+    fn commit_refresh(
+        &mut self,
+        replacements: MftTree,
+        serials: &HashSet<u64>,
+        cursors: HashMap<u64, i64>,
+        scan_warnings: Vec<String>,
+    ) -> Result<(), String> {
+        let tree = self.tree.as_mut().ok_or("MFT index is not loaded")?;
+        if !replacements.volumes.is_empty()
+            || tree
+                .volumes
+                .iter()
+                .any(|v| !serials.contains(&v.volume_serial))
+        {
+            let rebuilt = tree.finish_refresh(replacements, serials)?;
+            self.degraded |= rebuilt
+                .volumes
+                .iter()
+                .any(|v| v.flags & VOLUME_TRAVERSAL != 0);
+            self.warnings.extend(scan_warnings);
+            *tree = rebuilt;
+            self.snapshot_dirty = true;
+            self.revision = self.revision.wrapping_add(1);
+        }
+        if !cursors.is_empty() {
+            for volume in &mut tree.volumes {
+                if let Some(&next) = cursors.get(&volume.volume_serial) {
+                    volume.last_usn = next;
+                    self.snapshot_dirty = true;
                 }
             }
         }
@@ -745,6 +856,104 @@ mod tests {
         assert_eq!(engine.next_tick_in(), None);
     }
 
+    fn synthetic_volume(letter: u8, name: u8) -> MftTree {
+        MftTree {
+            volumes: vec![MftVolume {
+                volume_serial: u64::from(letter),
+                node_count: 2,
+                ..Default::default()
+            }],
+            nodes: vec![
+                MftNode {
+                    parent_index: u32::MAX,
+                    name_len: 3,
+                    flags: DIRECTORY,
+                    ..Default::default()
+                },
+                MftNode {
+                    parent_index: 0,
+                    name_offset: 3,
+                    name_len: 1,
+                    ..Default::default()
+                },
+            ],
+            strings: vec![letter, b':', b'\\', name],
+        }
+    }
+
+    #[test]
+    fn refresh_rebases_changed_and_retained_paths_once_and_drops_unmounted() {
+        let mut tree = synthetic_volume(b'C', b'a');
+        for letter in b"DEF" {
+            tree.replace_volume(synthetic_volume(*letter, b'b'))
+                .unwrap();
+        }
+        let mut updated = synthetic_volume(b'E', b'y');
+        updated
+            .replace_volume(synthetic_volume(b'C', b'z'))
+            .unwrap();
+        let mounted = HashSet::from([67, 68, 69]);
+        let rebuilt = tree.finish_refresh(updated, &mounted).unwrap();
+        assert_eq!(rebuilt.volumes.len(), 3);
+        assert_eq!(rebuilt.nodes.len(), 6);
+        for (i, expected) in [r"D:\b", r"E:\y", r"C:\z"].iter().enumerate() {
+            assert_eq!(rebuilt.volumes[i].first_node_index as usize, 2 * i);
+            assert_eq!(rebuilt.path(2 * i + 1), Path::new(expected));
+        }
+        assert_eq!(tree.path(7), Path::new(r"F:\b"));
+    }
+
+    #[test]
+    fn clean_release_skips_writes_and_cursor_only_save_can_retry() {
+        let dir = std::env::temp_dir().join(format!(
+            "orbment-mft-cursor-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let mut engine = MftEngine::new(
+            dir.clone(),
+            FileSearchConfig {
+                enabled: true,
+                backend: "BuiltinMft".into(),
+                residency_mode: "SnapshotIncrement".into(),
+                idle_release_seconds: 0,
+                ..Default::default()
+            },
+        );
+        let mounted = HashSet::from([67]);
+        engine.tree = Some(synthetic_volume(b'C', b'a'));
+        engine
+            .commit_refresh(MftTree::default(), &mounted, HashMap::new(), vec![])
+            .unwrap();
+        engine.tick().unwrap(); // Saving over the directory would fail.
+        assert!(engine.tree.is_none());
+        engine.tree = Some(synthetic_volume(b'C', b'a'));
+        let revision = engine.revision();
+        engine
+            .commit_refresh(
+                MftTree::default(),
+                &mounted,
+                HashMap::from([(67, 77)]),
+                vec![],
+            )
+            .unwrap();
+        assert_eq!(engine.revision(), revision);
+        assert!(engine.tick().is_err());
+        assert!(engine.snapshot_dirty && engine.tree.is_some());
+        engine.snapshot_path = dir.join("index");
+        engine.tick().unwrap();
+        assert!(!engine.snapshot_dirty && engine.tree.is_none());
+        let tree = snapshot::load(&engine.snapshot_path).unwrap();
+        assert_eq!(tree.volumes[0].last_usn, 77);
+        assert_eq!(tree.path(1), Path::new(r"C:\a"));
+        std::fs::remove_file(&engine.snapshot_path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
     #[test]
     fn snapshot_waits_for_last_consumer_then_saves_without_idle_polling() {
         let path = std::env::temp_dir().join(format!(
@@ -766,6 +975,7 @@ mod tests {
             },
         );
         engine.tree = Some(MftTree::default());
+        engine.snapshot_dirty = true;
         engine.last_poll = Some(Instant::now());
         engine.acquire().unwrap();
         engine.acquire().unwrap();

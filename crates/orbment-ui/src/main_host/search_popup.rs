@@ -2,6 +2,66 @@ use super::*;
 use crate::{FileToolsAction, SharedFileToolsState, file_tools::SearchView};
 use orbment_core::{config::FileSearchConfig, i18n::tr};
 
+const SEARCH_LOGICAL_WIDTH: f32 = 900.0;
+const SEARCH_LOGICAL_HEIGHT: f32 = 620.0;
+const SEARCH_WORK_AREA_MARGIN: i32 = 32;
+
+fn popup_physical_size(dpi: u32, work_width: i32, work_height: i32) -> (i32, i32) {
+    let scale = dpi.max(96) as f32 / 96.0;
+    let desired_w = (SEARCH_LOGICAL_WIDTH * scale).round() as i32;
+    let desired_h = (SEARCH_LOGICAL_HEIGHT * scale).round() as i32;
+    let margin = (SEARCH_WORK_AREA_MARGIN as f32 * scale).round() as i32;
+    let max_w = (work_width - margin).max(320).min(work_width.max(1));
+    let max_h = (work_height - margin).max(280).min(work_height.max(1));
+    (desired_w.min(max_w), desired_h.min(max_h))
+}
+
+fn fit_popup_to_monitor(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if monitor.is_invalid() {
+            return false;
+        }
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return false;
+        }
+        let work_w = (info.rcWork.right - info.rcWork.left).max(1);
+        let work_h = (info.rcWork.bottom - info.rcWork.top).max(1);
+        let dpi = GetDpiForWindow(hwnd);
+        let (target_w, target_h) = popup_physical_size(dpi, work_w, work_h);
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_ok()
+            && rect.right - rect.left == target_w
+            && rect.bottom - rect.top == target_h
+        {
+            return false;
+        }
+        SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            target_w,
+            target_h,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+        .is_ok()
+    }
+}
+
+fn prepare_search_refresh(state: &SharedFileToolsState) {
+    if let Ok(mut state) = state.lock() {
+        state.search_query = None;
+    }
+}
+
 /// Search shares the host's IME, popup placement, focus-loss and graphics lifecycle.
 pub struct SearchPopupWindow {
     graphics: RefCell<Rc<D2dContext>>,
@@ -73,6 +133,10 @@ impl SearchPopupWindow {
         let native = self.native.borrow();
         let native = native.as_ref().context("Search popup was not created")?;
         native.0.position_popup()?;
+        if fit_popup_to_monitor(native.hwnd()) {
+            native.0.position_popup()?;
+        }
+        prepare_search_refresh(&self.state);
         self.lifecycle.hidden.set(None);
         native
             .0
@@ -150,5 +214,38 @@ impl SearchPopupWindow {
 impl Drop for SearchPopupWindow {
     fn drop(&mut self) {
         self.hide();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FileToolsState;
+    use std::sync::Mutex;
+
+    #[test]
+    fn popup_physical_size_scales_for_high_dpi_and_clamps_to_small_work_area() {
+        assert_eq!(popup_physical_size(96, 1920, 1040), (900, 620));
+        assert_eq!(popup_physical_size(144, 2560, 1380), (1350, 930));
+        let (small_w, small_h) = popup_physical_size(144, 1024, 540);
+        assert!((320..=1024 - 48).contains(&small_w));
+        assert!((280..=540 - 48).contains(&small_h));
+        let (hidpi_w, hidpi_h) = popup_physical_size(192, 1280, 720);
+        assert!(hidpi_w <= 1280 - 64 && hidpi_h <= 720 - 64);
+    }
+
+    #[test]
+    fn prepare_search_refresh_clears_stale_query_only() {
+        let state = Arc::new(Mutex::new(FileToolsState {
+            search_query: Some(String::new()),
+            busy: false,
+            error: Some("keep-error".into()),
+            ..Default::default()
+        }));
+        prepare_search_refresh(&state);
+        let guard = state.lock().unwrap();
+        assert!(guard.search_query.is_none());
+        assert!(!guard.busy);
+        assert_eq!(guard.error.as_deref(), Some("keep-error"));
     }
 }

@@ -29,26 +29,26 @@ struct NotificationClient {
 }
 
 impl NotificationClient {
-    fn changed(&self) {
+    fn changed(&self, icon_changed: bool) {
         // COM may invoke this on any RPC thread; only the worker touches endpoints.
-        let _ = self.sender.send(Command::DevicesChanged);
+        let _ = self.sender.send(Command::DevicesChanged { icon_changed });
     }
 }
 
 #[allow(non_snake_case)]
 impl IMMNotificationClient_Impl for NotificationClient_Impl {
     fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> windows::core::Result<()> {
-        self.changed();
+        self.changed(false);
         Ok(())
     }
 
     fn OnDeviceAdded(&self, _: &PCWSTR) -> windows::core::Result<()> {
-        self.changed();
+        self.changed(false);
         Ok(())
     }
 
     fn OnDeviceRemoved(&self, _: &PCWSTR) -> windows::core::Result<()> {
-        self.changed();
+        self.changed(false);
         Ok(())
     }
 
@@ -59,14 +59,14 @@ impl IMMNotificationClient_Impl for NotificationClient_Impl {
         _: &PCWSTR,
     ) -> windows::core::Result<()> {
         if role == eConsole {
-            self.changed();
+            self.changed(false);
         }
         Ok(())
     }
 
     fn OnPropertyValueChanged(&self, _: &PCWSTR, key: &PROPERTYKEY) -> windows::core::Result<()> {
         if *key == PKEY_Device_FriendlyName || *key == PKEY_DeviceClass_IconPath {
-            self.changed();
+            self.changed(*key == PKEY_DeviceClass_IconPath);
         }
         Ok(())
     }

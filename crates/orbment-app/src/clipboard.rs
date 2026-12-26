@@ -1,10 +1,10 @@
 use anyhow::{Context, Result, bail, ensure};
 use orbment_clipboard::{
-    ClipboardQuery, ClipboardService, DeleteOptions, WriteContent, WriteOptions,
+    ClipboardQuery, ClipboardService, ClipboardStore, DeleteOptions, WriteContent, WriteOptions,
 };
 use orbment_core::{
     i18n::tr,
-    ipc::PendingRequest,
+    ipc::{ActionRequest, PendingRequest},
     lifecycle::{ActivateTrigger, CoreContext, OrbmentModule, ServiceState, UiSurfaceState},
     ocr::OcrDecision,
 };
@@ -14,12 +14,12 @@ use orbment_ui::{
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
     path::PathBuf,
     rc::Rc,
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, TryRecvError},
     },
     time::Instant,
@@ -43,13 +43,148 @@ pub struct ClipboardModule {
     changed: Arc<AtomicBool>,
     applied_config: Option<Value>,
     query: ClipboardQuery,
-    generation: u64,
+    search: Option<PopupSearch>,
+    history: Arc<Mutex<HistoryBatch>>,
     ocr_requests: Option<Receiver<i64>>,
     pending_ocr_requests: BTreeSet<i64>,
     ocr_decision: Option<OcrDecision>,
     ocr_prompt_pending: bool,
     operations: Vec<PendingOperation>,
+    pin_requests: Vec<Value>,
     device_lost: bool,
+}
+
+enum SearchUpdate {
+    Page {
+        offset: usize,
+        rows: Vec<ClipboardRow>,
+        total: Option<usize>,
+    },
+    Total(usize),
+    Groups(Vec<ClipboardGroup>),
+}
+
+struct PopupSearch {
+    requests: mpsc::Sender<(u64, ClipboardQuery)>,
+    results: Receiver<(u64, usize, Result<SearchUpdate>)>,
+    latest: Arc<AtomicU64>,
+}
+
+impl Drop for PopupSearch {
+    fn drop(&mut self) {
+        // Generation zero is reserved. Closing the sender also wakes an idle worker.
+        self.latest.store(0, Ordering::Release);
+    }
+}
+
+impl PopupSearch {
+    fn start(store: ClipboardStore, hwnd: usize) -> Result<Self> {
+        let (requests, queue) = mpsc::channel::<(u64, ClipboardQuery)>();
+        let (send, results) = mpsc::channel();
+        let latest = Arc::new(AtomicU64::new(0));
+        let requested = latest.clone();
+        std::thread::Builder::new()
+            .name("clipboard-search".into())
+            .spawn(move || {
+                let active = Arc::new(AtomicU64::new(0));
+                let reader = {
+                    let active = active.clone();
+                    let requested = requested.clone();
+                    store.popup_reader(move || {
+                        active.load(Ordering::Relaxed) != requested.load(Ordering::Acquire)
+                    })
+                };
+                let mut total = None;
+                for (generation, query) in queue {
+                    if requested.load(Ordering::Acquire) != generation {
+                        continue;
+                    }
+                    if active.swap(generation, Ordering::Relaxed) != generation {
+                        total = None;
+                    }
+                    let publish = |update| {
+                        if requested.load(Ordering::Acquire) == generation
+                            && send
+                                .send((generation, query.offset as usize, update))
+                                .is_ok()
+                        {
+                            orbment_ui::wake(HWND(hwnd as *mut _));
+                        }
+                    };
+                    let result = (|| -> Result<()> {
+                        let store = reader
+                            .as_ref()
+                            .map_err(|error| anyhow::anyhow!("{error:#}"))?;
+                        let rows = popup_rows(store, &query)?;
+                        let offset = query.offset as usize;
+                        let first = total.is_none();
+                        // A short page proves the exact total, except beyond the last row.
+                        if first
+                            && rows.len() < query.limit as usize
+                            && (offset == 0 || !rows.is_empty())
+                        {
+                            total = Some(offset + rows.len());
+                        }
+                        publish(Ok(SearchUpdate::Page {
+                            offset,
+                            rows,
+                            total,
+                        }));
+                        if !first || requested.load(Ordering::Acquire) != generation {
+                            return Ok(());
+                        }
+                        let groups = store
+                            .groups()?
+                            .into_iter()
+                            .map(|group| ClipboardGroup {
+                                id: group.id,
+                                name: group.name,
+                                is_hidden: group.is_hidden,
+                            })
+                            .collect();
+                        publish(Ok(SearchUpdate::Groups(groups)));
+                        if total.is_none() && requested.load(Ordering::Acquire) == generation {
+                            let count = usize::try_from(store.count(&query)?)?;
+                            total = Some(count);
+                            publish(Ok(SearchUpdate::Total(count)));
+                        }
+                        Ok(())
+                    })();
+                    if let Err(error) = result {
+                        publish(Err(error));
+                    }
+                }
+            })?;
+        Ok(Self {
+            requests,
+            results,
+            latest,
+        })
+    }
+}
+
+fn popup_rows(store: &ClipboardStore, query: &ClipboardQuery) -> Result<Vec<ClipboardRow>> {
+    store
+        .query(query)?
+        .into_iter()
+        .map(|item| {
+            Ok(ClipboardRow {
+                id: item.seq.to_string(),
+                image_path: store.media_path(&item)?,
+                content: item.content,
+                kind: item.kind,
+                summary: item.summary,
+                note: item.note,
+                is_sensitive: item.is_sensitive,
+                is_favorite: item.is_favorite,
+                is_pinned: item.is_pinned,
+                group_ids: item.group_ids,
+                source: item.source_app_name,
+                size: item.size.and_then(|size| u64::try_from(size).ok()),
+                created_at: Some(item.created_at),
+            })
+        })
+        .collect()
 }
 
 struct PendingOperation {
@@ -58,6 +193,99 @@ struct PendingOperation {
     value: Value,
     hide_on_success: bool,
     sound_on_success: bool,
+}
+
+#[derive(Default)]
+struct HistoryBatch {
+    running: bool,
+    pending: VecDeque<PendingRequest>,
+}
+
+struct HistoryRunGuard<'a> {
+    batch: &'a Mutex<HistoryBatch>,
+    active: bool,
+}
+
+impl Drop for HistoryRunGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut guard = lock_history(self.batch);
+            guard.running = false;
+            let remaining = std::mem::take(&mut guard.pending);
+            drop(guard);
+            fail_history(remaining, tr("clipboard.operation_failed"));
+        }
+    }
+}
+
+fn lock_history(batch: &Mutex<HistoryBatch>) -> MutexGuard<'_, HistoryBatch> {
+    batch.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn fail_history(pending: VecDeque<PendingRequest>, message: impl std::fmt::Display) {
+    for request in pending {
+        if !request.is_cancelled() {
+            request.reply(Err(anyhow::anyhow!("{message}")));
+        }
+    }
+}
+
+fn abort_history(batch: &Mutex<HistoryBatch>) {
+    let pending = std::mem::take(&mut lock_history(batch).pending);
+    fail_history(pending, tr("clipboard.error.stopped"));
+}
+
+fn enqueue_history<F>(
+    batch: &Arc<Mutex<HistoryBatch>>,
+    pending: PendingRequest,
+    prepare: impl FnOnce() -> F,
+) where
+    F: FnMut(&ActionRequest) -> Result<Value> + Send + 'static,
+{
+    if pending.is_cancelled() {
+        return;
+    }
+    let mut guard = lock_history(batch);
+    guard.pending.push_back(pending);
+    if std::mem::replace(&mut guard.running, true) {
+        return;
+    }
+    drop(guard);
+    let mut run = prepare();
+    let worker_batch = Arc::clone(batch);
+    if let Err(error) = std::thread::Builder::new()
+        .name("clipboard-history".into())
+        .spawn(move || {
+            let mut active = HistoryRunGuard {
+                batch: &worker_batch,
+                active: true,
+            };
+            loop {
+                let mut guard = lock_history(&worker_batch);
+                let Some(pending) = guard.pending.pop_front() else {
+                    guard.running = false;
+                    active.active = false;
+                    return;
+                };
+                drop(guard);
+                if !pending.is_cancelled() {
+                    let result = run(&pending.request);
+                    if !pending.is_cancelled() {
+                        pending.reply(result);
+                    }
+                }
+            }
+        })
+    {
+        let mut guard = lock_history(batch);
+        guard.running = false;
+        let failed = std::mem::take(&mut guard.pending);
+        drop(guard);
+        fail_history(
+            failed,
+            format!("{}: {error}", tr("clipboard.operation_failed")),
+        );
+    }
 }
 
 impl ClipboardModule {
@@ -70,12 +298,14 @@ impl ClipboardModule {
             changed: Arc::new(AtomicBool::new(false)),
             applied_config: None,
             query: ClipboardQuery::default(),
-            generation: 0,
+            search: None,
+            history: Arc::new(Mutex::new(HistoryBatch::default())),
             ocr_requests: None,
             pending_ocr_requests: BTreeSet::new(),
             ocr_decision: None,
             ocr_prompt_pending: false,
             operations: Vec::new(),
+            pin_requests: Vec::new(),
             device_lost: false,
         }
     }
@@ -84,30 +314,56 @@ impl ClipboardModule {
         self.service.as_ref().context(tr("clipboard.unavailable"))
     }
 
+    fn reset_history(&mut self) {
+        let previous = std::mem::replace(
+            &mut self.history,
+            Arc::new(Mutex::new(HistoryBatch::default())),
+        );
+        abort_history(&previous);
+    }
+
     pub fn apply_config(&mut self, ctx: &CoreContext) -> Result<()> {
         if !ctx.config.clipboard.enabled {
             return self.stop_service(ctx);
         }
-        let decision = ctx.ocr.decision(&ctx.config.app.ocr_engine_tier)?;
+        let (decision, engine) = ctx.ocr.select(&ctx.config.app.ocr_engine_tier)?;
+        let config = &ctx.config.clipboard;
+        let content = &config.content;
+        // The listener and store own immutable capture, persistence and deletion rules.
+        // Presentation, paste preferences and hotkeys use the live config.
         let snapshot = json!({
-            "clipboard": ctx.config.clipboard,
-            "ocr_engine_tier": ctx.config.app.ocr_engine_tier,
-            "offline_available": ctx.ocr.decision("OfflineOnnx")? == OcrDecision::OfflineOnnx,
+            "capture": config.capture,
+            "filters": config.filters,
+            "history": config.history,
+            "sensitive": config.sensitive,
+            "content": [
+                content.delete_confirm,
+                content.delete_favorite_items,
+                content.delete_favorite_items_confirm,
+                content.delete_favorite_items_only_in_fav_group,
+                content.delete_pinned_items,
+                content.delete_pinned_items_confirm,
+                content.auto_favorite,
+                content.update_on_reuse,
+            ],
+            "sort": content.sort,
             "vision_ocr": ctx.config.vision.ocr,
             "ocr_idle_unload_seconds": ctx.config.app.ocr_idle_unload_seconds,
         });
-        if self.applied_config.as_ref() == Some(&snapshot) && self.service.is_some() {
+        if self.applied_config.as_ref() == Some(&snapshot)
+            && self.ocr_decision == Some(decision)
+            && self.service.is_some()
+        {
+            self.popup.sync_config(config);
             return Ok(());
         }
         let previous_decision = self.ocr_decision;
         let previous_pending = self.pending_ocr_requests.len();
-        let engine = match decision {
-            OcrDecision::ChooseEngine | OcrDecision::OfflineUnavailable => None,
-            _ => Some(ctx.ocr.resolve(&ctx.config.app.ocr_engine_tier)?),
-        };
         self.state = ServiceState::Unavailable {
             reason: "clipboard_start_failed",
         };
+        self.search = None;
+        self.reset_history();
         if let Some(service) = self.service.take() {
             self.pending_ocr_requests.extend(service.stop());
         }
@@ -139,7 +395,6 @@ impl ClipboardModule {
             self.ocr_prompt_pending = !self.pending_ocr_requests.is_empty();
         }
         self.applied_config = Some(snapshot);
-        self.changed.store(true, Ordering::Release);
         self.state = ServiceState::Running;
         self.popup.sync_config(&ctx.config.clipboard);
         if self.popup.ui_state() == UiSurfaceState::Visible {
@@ -148,7 +403,7 @@ impl ClipboardModule {
         Ok(())
     }
 
-    fn collect_ocr_requests(&mut self) -> bool {
+    fn collect_ocr_requests(&mut self) {
         let previous = self.pending_ocr_requests.len();
         if let Some(requests) = &self.ocr_requests {
             self.pending_ocr_requests.extend(requests.try_iter());
@@ -157,7 +412,6 @@ impl ClipboardModule {
         if changed && self.ocr_decision == Some(OcrDecision::ChooseEngine) {
             self.ocr_prompt_pending = true;
         }
-        changed
     }
 
     pub fn needs_ocr_choice(&mut self) -> bool {
@@ -168,24 +422,19 @@ impl ClipboardModule {
 
     pub fn resume_ocr_requests(&mut self) -> Result<()> {
         self.collect_ocr_requests();
-        if !matches!(
-            self.ocr_decision,
-            Some(OcrDecision::WindowsNative | OcrDecision::OfflineOnnx)
-        ) {
+        if self.pending_ocr_requests.is_empty()
+            || !matches!(
+                self.ocr_decision,
+                Some(OcrDecision::WindowsNative | OcrDecision::OfflineOnnx)
+            )
+        {
             return Ok(());
         }
         let service = self.service()?;
-        let store = service.store();
         let mut completed = Vec::new();
         let mut failure = None;
         for &seq in &self.pending_ocr_requests {
-            let result = (|| -> Result<()> {
-                if store.get(seq)?.is_some_and(|item| item.kind == "image") {
-                    service.recognize_item(seq)?;
-                }
-                Ok(())
-            })();
-            match result {
+            match service.resume_image_ocr(seq) {
                 Ok(()) => completed.push(seq),
                 Err(error) => {
                     failure.get_or_insert(error);
@@ -225,6 +474,29 @@ impl ClipboardModule {
             }
             _ => bail!(tr("clipboard.invalid_action")),
         }
+    }
+
+    // Only the authorized external IPC path dispatches these requests. Never
+    // start the listener, read the system clipboard, trigger OCR or record use.
+    pub fn request_history(&self, pending: PendingRequest) {
+        if pending.is_cancelled() {
+            return;
+        }
+        let service = match self.service() {
+            Ok(service) => service,
+            Err(error) => return pending.reply(Err(error)),
+        };
+        enqueue_history(&self.history, pending, || {
+            let store = service.store();
+            move |request| {
+                let params = request.params.clone();
+                match request.action.as_str() {
+                    "clipboard.history_search" => store.history_search(params),
+                    "clipboard.history_get" => store.history_get(params),
+                    _ => Err(anyhow::anyhow!("Unknown clipboard history action")),
+                }
+            }
+        });
     }
 
     pub fn request(&mut self, pending: PendingRequest, ctx: &CoreContext) {
@@ -406,6 +678,10 @@ impl ClipboardModule {
         }
     }
 
+    pub fn take_pin_requests(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.pin_requests)
+    }
+
     pub fn maintenance(&mut self, ctx: &CoreContext) -> Result<()> {
         let mut failure = self.complete_operations().err();
         if self.service.is_none() {
@@ -417,19 +693,37 @@ impl ClipboardModule {
                 failure.get_or_insert(error);
             }
         }
-        let new_requests = self.collect_ocr_requests();
         if let Err(error) = self.resume_ocr_requests() {
             failure.get_or_insert(error);
         }
-        if new_requests
-            && self.ocr_decision == Some(OcrDecision::OfflineUnavailable)
-            && let Err(error) = ctx.ocr.resolve(&ctx.config.app.ocr_engine_tier)
-        {
-            failure.get_or_insert(error);
-        }
         let changed = self.changed.swap(false, Ordering::AcqRel);
-        if changed && self.popup.ui_state() == UiSurfaceState::Visible {
+        if self.popup.ui_state() != UiSurfaceState::Visible {
+            self.search = None;
+        } else if changed {
+            self.search = None;
             self.popup.refresh();
+        } else if let Some(search) = &self.search {
+            for (generation, offset, result) in search.results.try_iter() {
+                if generation != search.latest.load(Ordering::Acquire) {
+                    continue;
+                }
+                match result {
+                    Ok(SearchUpdate::Page {
+                        offset,
+                        rows,
+                        total,
+                    }) => match total {
+                        Some(total) => self.popup.set_page(generation, total, offset, rows),
+                        None => self.popup.set_first_page(generation, offset, rows),
+                    },
+                    Ok(SearchUpdate::Total(total)) => self.popup.set_total(generation, total),
+                    Ok(SearchUpdate::Groups(groups)) => self.popup.set_groups(groups),
+                    Err(error) => {
+                        self.popup.query_failed(generation, offset);
+                        failure.get_or_insert(error);
+                    }
+                }
+            }
         }
         match failure {
             Some(error) => Err(error),
@@ -440,9 +734,21 @@ impl ClipboardModule {
     fn handle_event(&mut self, event: ClipboardPopupEvent, ctx: &CoreContext) -> Result<()> {
         match event {
             ClipboardPopupEvent::Query { generation, query } => {
-                self.generation = generation;
                 self.query = store_query(query)?;
-                self.refresh_page()?;
+                if self.search.is_none() {
+                    self.search = Some(PopupSearch::start(self.service()?.store(), self.hwnd)?);
+                }
+                if let Some(search) = &self.search {
+                    search.latest.store(generation, Ordering::Release);
+                    search
+                        .requests
+                        .send((generation, self.query.clone()))
+                        .map_err(|_| anyhow::anyhow!(tr("clipboard.error.stopped")))?;
+                }
+            }
+            ClipboardPopupEvent::Action { id, action, .. } if action == "desktopPin" => {
+                let params = desktop_pin_params(&self.service()?.store(), &id)?;
+                self.pin_requests.push(params);
             }
             ClipboardPopupEvent::Action {
                 id,
@@ -478,8 +784,9 @@ impl ClipboardModule {
                     sound_on_success: ctx.config.clipboard.feedback.copy_sound,
                 });
             }
-            ClipboardPopupEvent::Hidden => {}
+            ClipboardPopupEvent::Hidden => self.search = None,
             ClipboardPopupEvent::Reclaimed => {
+                self.search = None;
                 self.service()?.store().checkpoint()?;
             }
             ClipboardPopupEvent::DeviceLost => self.device_lost = true,
@@ -487,44 +794,6 @@ impl ClipboardModule {
                 bail!("{}: {error}", tr("clipboard.operation_failed"));
             }
         }
-        Ok(())
-    }
-
-    fn refresh_page(&mut self) -> Result<()> {
-        let store = self.service()?.store();
-        let total = usize::try_from(store.count(&self.query)?)?;
-        let rows = store
-            .query(&self.query)?
-            .into_iter()
-            .map(|item| {
-                Ok(ClipboardRow {
-                    id: item.seq.to_string(),
-                    image_path: store.media_path(&item)?,
-                    content: item.content,
-                    kind: item.kind,
-                    summary: item.summary,
-                    note: item.note,
-                    is_sensitive: item.is_sensitive,
-                    is_favorite: item.is_favorite,
-                    is_pinned: item.is_pinned,
-                    source: item.source_app_name,
-                    size: item.size.and_then(|size| u64::try_from(size).ok()),
-                    created_at: Some(item.created_at),
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let groups = store
-            .groups()?
-            .into_iter()
-            .map(|group| ClipboardGroup {
-                id: group.id,
-                name: group.name,
-                is_hidden: group.is_hidden,
-            })
-            .collect();
-        self.popup.set_groups(groups);
-        self.popup
-            .set_page(self.generation, total, self.query.offset as usize, rows);
         Ok(())
     }
 
@@ -588,6 +857,18 @@ impl ClipboardModule {
                         store.set_note(seq, value.context(tr("clipboard.invalid_parameters"))?)?
                     }
                     "moveGroup" => store.set_group(seq, value.filter(|value| !value.is_empty()))?,
+                    "addFavoriteGroup" => {
+                        let group_id = value
+                            .filter(|value| !value.trim().is_empty())
+                            .context(tr("clipboard.invalid_parameters"))?;
+                        store.add_favorite_group(seq, group_id)?;
+                    }
+                    "removeFavoriteGroup" => {
+                        let group_id = value
+                            .filter(|value| !value.trim().is_empty())
+                            .context(tr("clipboard.invalid_parameters"))?;
+                        store.remove_favorite_group(seq, group_id)?;
+                    }
                     "delete" => {
                         store.delete(
                             &[seq],
@@ -636,7 +917,6 @@ impl ClipboardModule {
         }
         match action {
             "copy" | "copyPlain" if !ctx.config.clipboard.content.update_on_reuse => {}
-            "star" | "pinItem" | "note" | "moveGroup" | "delete" => self.refresh_page()?,
             _ => self.changed.store(true, Ordering::Release),
         }
         Ok(())
@@ -683,9 +963,12 @@ impl OrbmentModule for ClipboardModule {
     }
 
     fn stop_service(&mut self, _: &CoreContext) -> Result<()> {
+        self.pin_requests.clear();
         self.popup.unload();
         self.popup.take_events();
         self.device_lost = false;
+        self.search = None;
+        self.reset_history();
         self.service.take();
         self.ocr_requests.take();
         self.pending_ocr_requests.clear();
@@ -695,6 +978,12 @@ impl OrbmentModule for ClipboardModule {
         self.changed.store(false, Ordering::Release);
         self.state = ServiceState::Disabled;
         self.complete_operations()
+    }
+}
+
+impl Drop for ClipboardModule {
+    fn drop(&mut self) {
+        abort_history(&self.history);
     }
 }
 
@@ -759,6 +1048,24 @@ fn parameters<T: DeserializeOwned>(params: Value) -> Result<T> {
         .context(tr("clipboard.invalid_parameters"))
 }
 
+// Local preview gesture only. Never take text or a media path from an IPC caller.
+fn desktop_pin_params(store: &ClipboardStore, id: &str) -> Result<Value> {
+    let item = store
+        .get(item_id(id)?)?
+        .context(tr("clipboard.item_missing"))?;
+    ensure!(!item.is_sensitive, "{}", tr("clipboard.sensitive"));
+    match item.kind.as_str() {
+        "text" => Ok(json!({"text": item.content})),
+        "image" => {
+            let path = store
+                .media_path(&item)?
+                .context(tr("clipboard.image_unavailable"))?;
+            Ok(json!({"image_path": path}))
+        }
+        _ => bail!(tr("clipboard.invalid_target")),
+    }
+}
+
 fn item_id(id: &str) -> Result<i64> {
     id.parse().context(tr("clipboard.invalid_parameters"))
 }
@@ -774,7 +1081,7 @@ fn store_query(query: PopupQuery) -> Result<ClipboardQuery> {
         favorites_only: query.category == "favorite",
         group_id: query.group_id,
         offset: u32::try_from(query.offset)?,
-        limit: u32::try_from(query.limit)?,
+        limit: u32::try_from(query.limit)?.clamp(1, 128),
     })
 }
 
@@ -858,4 +1165,281 @@ pub fn copy_image(hwnd: HWND, image: &orbment_vision::CapturedImage) -> Result<(
         std::mem::forget(dib);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::atomic::AtomicUsize, time::Duration};
+
+    fn pending_request(
+        action: &str,
+        params: Value,
+    ) -> (PendingRequest, Arc<AtomicBool>, Receiver<Result<Value>>) {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::sync_channel(1);
+        let request = PendingRequest::new(
+            ActionRequest::new(action, params),
+            Arc::clone(&cancelled),
+            move |result| {
+                let _ = tx.send(result);
+            },
+        );
+        (request, cancelled, rx)
+    }
+
+    fn wait_idle(batch: &Mutex<HistoryBatch>) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while lock_history(batch).running {
+            assert!(Instant::now() < deadline, "history worker did not exit");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn history_batch_merges_burst_onto_one_worker_and_exits_when_idle() -> Result<()> {
+        let batch = Arc::new(Mutex::new(HistoryBatch::default()));
+        let starts = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let seen_threads = Arc::new(Mutex::new(Vec::new()));
+
+        let make_run =
+            |starts: &Arc<AtomicUsize>,
+             started_tx: &mpsc::SyncSender<()>,
+             release_rx: &Arc<Mutex<Receiver<()>>>,
+             seen_threads: &Arc<Mutex<Vec<std::thread::ThreadId>>>| {
+                starts.fetch_add(1, Ordering::AcqRel);
+                let started_tx = started_tx.clone();
+                let release_rx = Arc::clone(release_rx);
+                let seen_threads = Arc::clone(seen_threads);
+                move |request: &ActionRequest| -> Result<Value> {
+                    seen_threads
+                        .lock()
+                        .unwrap()
+                        .push(std::thread::current().id());
+                    if request.params["block"] == json!(true) {
+                        let _ = started_tx.send(());
+                        let _ = release_rx.lock().unwrap().recv();
+                    }
+                    if request.params["fail"] == json!(true) {
+                        bail!("query failed");
+                    }
+                    Ok(request.params.clone())
+                }
+            };
+
+        let (r1, _, rx1) =
+            pending_request("clipboard.history_search", json!({"id": 1, "block": true}));
+        let (r2, _, rx2) = pending_request("clipboard.history_get", json!({"id": 2, "fail": true}));
+        let (r3, _, rx3) = pending_request("clipboard.history_get", json!({"id": 3}));
+
+        enqueue_history(&batch, r1, || {
+            make_run(&starts, &started_tx, &release_rx, &seen_threads)
+        });
+        started_rx.recv_timeout(Duration::from_secs(2))?;
+        enqueue_history(&batch, r2, || {
+            make_run(&starts, &started_tx, &release_rx, &seen_threads)
+        });
+        enqueue_history(&batch, r3, || {
+            make_run(&starts, &started_tx, &release_rx, &seen_threads)
+        });
+        release_tx.send(())?;
+
+        assert_eq!(rx1.recv_timeout(Duration::from_secs(2))??["id"], 1);
+        assert!(rx2.recv_timeout(Duration::from_secs(2))?.is_err());
+        assert_eq!(rx3.recv_timeout(Duration::from_secs(2))??["id"], 3);
+        assert_eq!(starts.load(Ordering::Acquire), 1);
+        {
+            let threads = seen_threads.lock().unwrap();
+            assert_eq!(threads.len(), 3);
+            assert!(threads.iter().all(|id| *id == threads[0]));
+        }
+
+        wait_idle(&batch);
+        let (r4, _, rx4) = pending_request("clipboard.history_get", json!({"id": 4}));
+        enqueue_history(&batch, r4, || {
+            make_run(&starts, &started_tx, &release_rx, &seen_threads)
+        });
+        assert_eq!(rx4.recv_timeout(Duration::from_secs(2))??["id"], 4);
+        assert_eq!(starts.load(Ordering::Acquire), 2);
+        wait_idle(&batch);
+        Ok(())
+    }
+
+    #[test]
+    fn history_batch_skips_cancelled_requests() -> Result<()> {
+        let batch = Arc::new(Mutex::new(HistoryBatch::default()));
+        let starts = Arc::new(AtomicUsize::new(0));
+        let (r0, cancel0, rx0) = pending_request("clipboard.history_get", json!({"id": 0}));
+        cancel0.store(true, Ordering::Release);
+        enqueue_history(&batch, r0, || {
+            starts.fetch_add(1, Ordering::AcqRel);
+            |request: &ActionRequest| Ok(request.params.clone())
+        });
+        assert_eq!(starts.load(Ordering::Acquire), 0);
+        assert!(matches!(rx0.try_recv(), Err(TryRecvError::Disconnected)));
+
+        let (started_tx, started_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let executed = Arc::new(Mutex::new(Vec::new()));
+        let executed_worker = Arc::clone(&executed);
+
+        let (r1, _, rx1) = pending_request("clipboard.history_get", json!({"id": 1}));
+        let (r2, cancel2, rx2) = pending_request("clipboard.history_get", json!({"id": 2}));
+        let (r3, _, rx3) = pending_request("clipboard.history_get", json!({"id": 3}));
+
+        enqueue_history(&batch, r1, || {
+            move |request: &ActionRequest| {
+                let id = request.params["id"].as_i64().unwrap();
+                executed_worker.lock().unwrap().push(id);
+                if id == 1 {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.recv();
+                }
+                Ok(request.params.clone())
+            }
+        });
+        started_rx.recv_timeout(Duration::from_secs(2))?;
+        enqueue_history(&batch, r2, || {
+            |_: &ActionRequest| -> Result<Value> { unreachable!() }
+        });
+        enqueue_history(&batch, r3, || {
+            |_: &ActionRequest| -> Result<Value> { unreachable!() }
+        });
+        cancel2.store(true, Ordering::Release);
+        release_tx.send(())?;
+
+        assert_eq!(rx1.recv_timeout(Duration::from_secs(2))??["id"], 1);
+        assert_eq!(rx3.recv_timeout(Duration::from_secs(2))??["id"], 3);
+        assert!(matches!(rx2.try_recv(), Err(TryRecvError::Disconnected)));
+        assert_eq!(*executed.lock().unwrap(), vec![1, 3]);
+        wait_idle(&batch);
+        Ok(())
+    }
+
+    #[test]
+    fn history_batch_abort_fails_queued_requests_and_isolates_new_batch() -> Result<()> {
+        let old_batch = Arc::new(Mutex::new(HistoryBatch::default()));
+        let (started_tx, started_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let executed = Arc::new(Mutex::new(Vec::new()));
+        let executed_worker = Arc::clone(&executed);
+
+        let (r1, _, rx1) = pending_request("clipboard.history_get", json!({"id": 1}));
+        let (r2, _, rx2) = pending_request("clipboard.history_get", json!({"id": 2}));
+        let (r3, cancel3, rx3) = pending_request("clipboard.history_get", json!({"id": 3}));
+
+        enqueue_history(&old_batch, r1, || {
+            move |request: &ActionRequest| {
+                let id = request.params["id"].as_i64().unwrap();
+                executed_worker.lock().unwrap().push(id);
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+                Ok(request.params.clone())
+            }
+        });
+        started_rx.recv_timeout(Duration::from_secs(2))?;
+        enqueue_history(&old_batch, r2, || {
+            |_: &ActionRequest| -> Result<Value> { unreachable!() }
+        });
+        enqueue_history(&old_batch, r3, || {
+            |_: &ActionRequest| -> Result<Value> { unreachable!() }
+        });
+        cancel3.store(true, Ordering::Release);
+
+        abort_history(&old_batch);
+        assert!(rx2.recv_timeout(Duration::from_secs(2))?.is_err());
+        assert!(matches!(rx3.try_recv(), Err(TryRecvError::Disconnected)));
+
+        let new_batch = Arc::new(Mutex::new(HistoryBatch::default()));
+        let (r4, _, rx4) = pending_request("clipboard.history_get", json!({"id": 4}));
+        enqueue_history(&new_batch, r4, || {
+            |request: &ActionRequest| Ok(request.params.clone())
+        });
+        assert_eq!(rx4.recv_timeout(Duration::from_secs(2))??["id"], 4);
+
+        release_tx.send(())?;
+        assert_eq!(rx1.recv_timeout(Duration::from_secs(2))??["id"], 1);
+        assert_eq!(*executed.lock().unwrap(), vec![1]);
+        wait_idle(&old_batch);
+        wait_idle(&new_batch);
+        Ok(())
+    }
+
+    #[test]
+    fn history_batch_recovers_after_worker_panic() -> Result<()> {
+        let batch = Arc::new(Mutex::new(HistoryBatch::default()));
+        let (started_tx, started_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+
+        let (r1, _, _rx1) = pending_request("clipboard.history_get", json!({"id": 1}));
+        let (r2, _, rx2) = pending_request("clipboard.history_get", json!({"id": 2}));
+
+        enqueue_history(&batch, r1, || {
+            move |_: &ActionRequest| -> Result<Value> {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+                panic!("boom");
+            }
+        });
+        started_rx.recv_timeout(Duration::from_secs(2))?;
+        enqueue_history(&batch, r2, || {
+            |_: &ActionRequest| -> Result<Value> { unreachable!() }
+        });
+        release_tx.send(())?;
+
+        assert!(rx2.recv_timeout(Duration::from_secs(2))?.is_err());
+        let (r3, _, rx3) = pending_request("clipboard.history_get", json!({"id": 3}));
+        enqueue_history(&batch, r3, || {
+            |request: &ActionRequest| Ok(request.params.clone())
+        });
+        assert_eq!(rx3.recv_timeout(Duration::from_secs(2))??["id"], 3);
+        wait_idle(&batch);
+        Ok(())
+    }
+
+    #[test]
+    fn popup_rows_fill_group_ids_and_clamp_page_limit() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "orbment-app-popup-groups-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        let result = (|| -> Result<()> {
+            let store =
+                ClipboardStore::open(&dir, &orbment_core::config::ClipboardConfig::default())?;
+            let g1 = store.create_group("Work", "")?;
+            let g2 = store.create_group("Refs", "")?;
+            let seq = store.insert_text("popup multi-group row")?.unwrap();
+            store.set_group(seq, Some(&g1.id))?;
+            store.add_favorite_group(seq, &g2.id)?;
+
+            let clamped = store_query(PopupQuery {
+                text: String::new(),
+                category: "all".into(),
+                group_id: Some(g2.id.clone()),
+                offset: 0,
+                limit: 512,
+            })?;
+            assert_eq!(clamped.limit, 128);
+
+            let rows = popup_rows(&store, &clamped)?;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].id, seq.to_string());
+            assert!(rows[0].is_favorite);
+            assert_eq!(rows[0].group_ids, vec![g1.id, g2.id]);
+            assert_eq!(
+                desktop_pin_params(&store, &rows[0].id)?,
+                json!({"text":"popup multi-group row"})
+            );
+            assert!(desktop_pin_params(&store, "not-an-id").is_err());
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(dir);
+        result
+    }
 }

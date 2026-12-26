@@ -33,10 +33,17 @@ pub fn run_if_requested() -> Option<Result<()>> {
     }
     attach_parent_console();
     Some(if command == "mcp" {
-        if args.next().is_some() {
-            Err(anyhow::anyhow!("mcp does not accept arguments"))
-        } else {
-            orbment_mcp::run_stdio()
+        match args.next().as_deref() {
+            None => orbment_mcp::run_stdio(),
+            Some("--clipboard-history-only") if args.next().is_none() => {
+                orbment_mcp::run_history_stdio()
+            }
+            Some("--history-and-files") if args.next().is_none() => {
+                orbment_mcp::run_history_and_files_stdio()
+            }
+            _ => Err(anyhow::anyhow!(
+                "usage: orbment mcp [--clipboard-history-only|--history-and-files]"
+            )),
         }
     } else {
         orbment_mcp::run_cli(&args.collect::<Vec<_>>())

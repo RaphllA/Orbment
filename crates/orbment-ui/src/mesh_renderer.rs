@@ -22,6 +22,7 @@ float4 ps_main(Out v) : SV_TARGET { return v.color * tex.Sample(smp,v.uv); }
 "#;
 
 #[repr(C)]
+#[derive(Default)]
 struct Vertex {
     position: [f32; 2],
     uv: [f32; 2],
@@ -34,7 +35,84 @@ struct Texture {
     options: egui::TextureOptions,
     view: Option<ID3D11ShaderResourceView>,
     sampler: Option<ID3D11SamplerState>,
-    dirty: bool,
+    dirty: Option<D3D11_BOX>,
+}
+
+impl Texture {
+    fn invalidate(&mut self, [x, y]: [usize; 2], [width, height]: [usize; 2]) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let region = D3D11_BOX {
+            left: x as u32,
+            top: y as u32,
+            front: 0,
+            right: (x + width) as u32,
+            bottom: (y + height) as u32,
+            back: 1,
+        };
+        let dirty = self.dirty.get_or_insert(region);
+        dirty.left = dirty.left.min(region.left);
+        dirty.top = dirty.top.min(region.top);
+        dirty.right = dirty.right.max(region.right);
+        dirty.bottom = dirty.bottom.max(region.bottom);
+    }
+}
+
+#[derive(Default)]
+struct Stream<T> {
+    data: Vec<T>,
+    gpu: Option<ID3D11Buffer>,
+    capacity: u32,
+}
+
+impl<T> Stream<T> {
+    fn upload(
+        &mut self,
+        device: &ID3D11Device,
+        ctx: &ID3D11DeviceContext,
+        binding: D3D11_BIND_FLAG,
+    ) -> Result<()> {
+        let bytes = u32::try_from(std::mem::size_of_val(self.data.as_slice()))?;
+        ensure!(bytes > 0, "Empty D3D11 mesh buffer");
+        unsafe {
+            if bytes > self.capacity {
+                let capacity = bytes.checked_next_power_of_two().unwrap_or(bytes);
+                let mut gpu = None;
+                device.CreateBuffer(
+                    &D3D11_BUFFER_DESC {
+                        ByteWidth: capacity,
+                        Usage: D3D11_USAGE_DYNAMIC,
+                        BindFlags: binding.0 as u32,
+                        CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                        ..Default::default()
+                    },
+                    None,
+                    Some(&mut gpu),
+                )?;
+                self.gpu = Some(gpu.context("CreateBuffer returned null")?);
+                self.capacity = capacity;
+            }
+            let gpu = self.gpu.as_ref().context("Missing mesh buffer")?;
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            ctx.Map(gpu, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))?;
+            std::ptr::copy_nonoverlapping(
+                self.data.as_ptr().cast::<u8>(),
+                mapped.pData.cast(),
+                bytes as usize,
+            );
+            ctx.Unmap(gpu, 0);
+        }
+        Ok(())
+    }
+}
+
+struct Draw {
+    clip: RECT,
+    texture: TextureId,
+    start: u32,
+    count: u32,
+    base: i32,
 }
 
 /// GPU objects are disposable; the active texture atlas remains recoverable on CPU.
@@ -48,6 +126,9 @@ pub(crate) struct MeshRenderer {
     rasterizer: ID3D11RasterizerState,
     constants: ID3D11Buffer,
     textures: HashMap<TextureId, Texture>,
+    vertices: Stream<Vertex>,
+    indices: Stream<u32>,
+    draws: Vec<Draw>,
 }
 
 impl MeshRenderer {
@@ -116,6 +197,9 @@ impl MeshRenderer {
                 rasterizer: rasterizer.context("CreateRasterizerState returned null")?,
                 constants,
                 textures: HashMap::new(),
+                vertices: Stream::default(),
+                indices: Stream::default(),
+                draws: Vec::new(),
             })
         }
     }
@@ -125,7 +209,7 @@ impl MeshRenderer {
         for texture in self.textures.values_mut() {
             texture.view = None;
             texture.sampler = None;
-            texture.dirty = true;
+            texture.invalidate([0, 0], texture.size);
         }
         next.textures = std::mem::take(&mut self.textures);
         *self = next;
@@ -135,49 +219,74 @@ impl MeshRenderer {
 
     pub fn update(&mut self, id: TextureId, delta: &ImageDelta) -> Result<()> {
         let size = delta.image.size();
-        let pixels: Vec<[u8; 4]> = match &delta.image {
-            ImageData::Color(image) => image.pixels.iter().map(|pixel| pixel.to_array()).collect(),
-            ImageData::Font(image) => image
-                .srgba_pixels(None)
-                .map(|pixel| pixel.to_array())
-                .collect(),
-        };
-        if let Some([x, y]) = delta.pos {
-            let texture = self
+        let [x, y] = delta.pos.unwrap_or_default();
+        if delta.pos.is_none()
+            && self
                 .textures
-                .get_mut(&id)
-                .context("Texture patch has no base image")?;
+                .get(&id)
+                .is_none_or(|texture| texture.size != size)
+        {
             ensure!(
-                x + size[0] <= texture.size[0] && y + size[1] <= texture.size[1],
-                "Texture patch exceeds image"
+                size[0] > 0
+                    && size[1] > 0
+                    && size
+                        .iter()
+                        .all(|&d| d <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION as usize),
+                "Invalid texture size"
             );
-            for row in 0..size[1] {
-                let start = (y + row) * texture.size[0] + x;
-                texture.pixels[start..start + size[0]]
-                    .copy_from_slice(&pixels[row * size[0]..(row + 1) * size[0]]);
-            }
-            texture.options = delta.options;
-            texture.dirty = true;
-        } else {
             self.textures.insert(
                 id,
                 Texture {
                     size,
-                    pixels,
+                    pixels: vec![[0; 4]; size[0] * size[1]],
                     options: delta.options,
                     view: None,
                     sampler: None,
-                    dirty: true,
+                    dirty: None,
                 },
             );
         }
+        let texture = self
+            .textures
+            .get_mut(&id)
+            .context("Texture patch has no base image")?;
+        ensure!(
+            x.checked_add(size[0])
+                .is_some_and(|right| right <= texture.size[0])
+                && y.checked_add(size[1])
+                    .is_some_and(|bottom| bottom <= texture.size[1]),
+            "Texture patch exceeds image"
+        );
+        if size.contains(&0) {
+            return Ok(());
+        }
+        let mut copy = |pixels: &mut dyn Iterator<Item = egui::Color32>| {
+            for row in y..y + size[1] {
+                let start = row * texture.size[0] + x;
+                for dst in &mut texture.pixels[start..start + size[0]] {
+                    *dst = pixels.next().expect("ImageDelta pixel count").to_array();
+                }
+            }
+        };
+        match &delta.image {
+            ImageData::Color(image) => copy(&mut image.pixels.iter().copied()),
+            ImageData::Font(image) => copy(&mut image.srgba_pixels(None)),
+        }
+        if texture.options != delta.options {
+            texture.options = delta.options;
+            texture.sampler = None;
+        }
+        texture.invalidate([x, y], size);
         Ok(())
     }
 
     pub fn upload_pending(&mut self) -> Result<()> {
-        for texture in self.textures.values_mut().filter(|texture| texture.dirty) {
-            upload(&self.device, texture)?;
-            texture.dirty = false;
+        for texture in self.textures.values_mut() {
+            let Some(region) = texture.dirty else {
+                continue;
+            };
+            upload(&self.device, &self.context, texture, region)?;
+            texture.dirty = None;
         }
         Ok(())
     }
@@ -189,12 +298,59 @@ impl MeshRenderer {
     }
 
     pub fn paint(
-        &self,
+        &mut self,
         target: &ID3D11RenderTargetView,
         size: [u32; 2],
         scale: f32,
         meshes: &[ClippedPrimitive],
     ) -> Result<()> {
+        self.draws.clear();
+        self.vertices.data.clear();
+        self.indices.data.clear();
+        for primitive in meshes {
+            let Primitive::Mesh(mesh) = &primitive.primitive else {
+                anyhow::bail!("Custom egui callbacks require the Direct2D canvas API");
+            };
+            if mesh.indices.is_empty() {
+                continue;
+            }
+            let rect = primitive.clip_rect;
+            let clip = RECT {
+                left: (rect.min.x * scale).floor().clamp(0.0, size[0] as f32) as i32,
+                top: (rect.min.y * scale).floor().clamp(0.0, size[1] as f32) as i32,
+                right: (rect.max.x * scale).ceil().clamp(0.0, size[0] as f32) as i32,
+                bottom: (rect.max.y * scale).ceil().clamp(0.0, size[1] as f32) as i32,
+            };
+            if clip.right <= clip.left || clip.bottom <= clip.top {
+                continue;
+            }
+
+            ensure!(
+                self.textures.contains_key(&mesh.texture_id),
+                "Mesh references an unavailable texture"
+            );
+            self.draws.push(Draw {
+                clip,
+                texture: mesh.texture_id,
+                start: u32::try_from(self.indices.data.len())?,
+                count: u32::try_from(mesh.indices.len())?,
+                base: i32::try_from(self.vertices.data.len())?,
+            });
+            self.vertices
+                .data
+                .extend(mesh.vertices.iter().map(|v| Vertex {
+                    position: [v.pos.x, v.pos.y],
+                    uv: [v.uv.x, v.uv.y],
+                    color: v.color.to_array(),
+                }));
+            self.indices.data.extend_from_slice(&mesh.indices);
+        }
+        if !self.draws.is_empty() {
+            self.vertices
+                .upload(&self.device, &self.context, D3D11_BIND_VERTEX_BUFFER)?;
+            self.indices
+                .upload(&self.device, &self.context, D3D11_BIND_INDEX_BUFFER)?;
+        }
         unsafe {
             let ctx = &self.context;
             let constants = [size[0] as f32 / scale, size[1] as f32 / scale, 0.0, 0.0];
@@ -216,50 +372,22 @@ impl MeshRenderer {
             ctx.VSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
             ctx.PSSetShader(&self.pixel, None);
             ctx.GSSetShader(None, None);
-            for primitive in meshes {
-                let Primitive::Mesh(mesh) = &primitive.primitive else {
-                    anyhow::bail!("Custom egui callbacks require the Direct2D canvas API");
-                };
-                if mesh.indices.is_empty() {
-                    continue;
-                }
-                let texture = self
-                    .textures
-                    .get(&mesh.texture_id)
-                    .context("Mesh references an unavailable texture")?;
-                let vertices: Vec<Vertex> = mesh
-                    .vertices
-                    .iter()
-                    .map(|v| Vertex {
-                        position: [v.pos.x, v.pos.y],
-                        uv: [v.uv.x, v.uv.y],
-                        color: v.color.to_array(),
-                    })
-                    .collect();
-                let vertex = Some(buffer(&self.device, &vertices, D3D11_BIND_VERTEX_BUFFER)?);
-                let index = buffer(&self.device, &mesh.indices, D3D11_BIND_INDEX_BUFFER)?;
+            if !self.draws.is_empty() {
                 ctx.IASetVertexBuffers(
                     0,
                     1,
-                    Some(&vertex),
+                    Some(&self.vertices.gpu),
                     Some(&(size_of::<Vertex>() as u32)),
                     Some(&0),
                 );
-                ctx.IASetIndexBuffer(&index, DXGI_FORMAT_R32_UINT, 0);
-                ctx.PSSetShaderResources(0, Some(std::slice::from_ref(&texture.view)));
-                ctx.PSSetSamplers(0, Some(std::slice::from_ref(&texture.sampler)));
-                let rect = primitive.clip_rect;
-                let clip = RECT {
-                    left: (rect.min.x * scale).floor().clamp(0.0, size[0] as f32) as i32,
-                    top: (rect.min.y * scale).floor().clamp(0.0, size[1] as f32) as i32,
-                    right: (rect.max.x * scale).ceil().clamp(0.0, size[0] as f32) as i32,
-                    bottom: (rect.max.y * scale).ceil().clamp(0.0, size[1] as f32) as i32,
-                };
-                if clip.right <= clip.left || clip.bottom <= clip.top {
-                    continue;
+                ctx.IASetIndexBuffer(self.indices.gpu.as_ref().unwrap(), DXGI_FORMAT_R32_UINT, 0);
+                for draw in &self.draws {
+                    let texture = &self.textures[&draw.texture];
+                    ctx.PSSetShaderResources(0, Some(std::slice::from_ref(&texture.view)));
+                    ctx.PSSetSamplers(0, Some(std::slice::from_ref(&texture.sampler)));
+                    ctx.RSSetScissorRects(Some(&[draw.clip]));
+                    ctx.DrawIndexed(draw.count, draw.start, draw.base);
                 }
-                ctx.RSSetScissorRects(Some(&[clip]));
-                ctx.DrawIndexed(mesh.indices.len() as u32, 0, 0);
             }
             // Release immediate-context references so closing a host releases all its resources.
             ctx.ClearState();
@@ -293,33 +421,54 @@ fn buffer<T>(device: &ID3D11Device, data: &[T], binding: D3D11_BIND_FLAG) -> Res
     result.context("CreateBuffer returned null")
 }
 
-fn upload(device: &ID3D11Device, texture: &mut Texture) -> Result<()> {
+fn upload(
+    device: &ID3D11Device,
+    ctx: &ID3D11DeviceContext,
+    texture: &mut Texture,
+    region: D3D11_BOX,
+) -> Result<()> {
     unsafe {
-        let mut image = None;
-        device.CreateTexture2D(
-            &D3D11_TEXTURE2D_DESC {
-                Width: texture.size[0] as u32,
-                Height: texture.size[1] as u32,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
+        if let Some(view) = &texture.view {
+            let image = view.GetResource()?;
+            let offset = region.top as usize * texture.size[0] + region.left as usize;
+            ctx.UpdateSubresource(
+                &image,
+                0,
+                Some(&region),
+                texture.pixels[offset..].as_ptr().cast(),
+                texture.size[0] as u32 * 4,
+                0,
+            );
+        } else {
+            let mut image = None;
+            device.CreateTexture2D(
+                &D3D11_TEXTURE2D_DESC {
+                    Width: texture.size[0] as u32,
+                    Height: texture.size[1] as u32,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                    ..Default::default()
                 },
-                Usage: D3D11_USAGE_IMMUTABLE,
-                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                ..Default::default()
-            },
-            Some(&D3D11_SUBRESOURCE_DATA {
-                pSysMem: texture.pixels.as_ptr().cast(),
-                SysMemPitch: texture.size[0] as u32 * 4,
-                ..Default::default()
-            }),
-            Some(&mut image),
-        )?;
-        let image = image.context("CreateTexture2D returned null")?;
-        device.CreateShaderResourceView(&image, None, Some(&mut texture.view))?;
+                Some(&D3D11_SUBRESOURCE_DATA {
+                    pSysMem: texture.pixels.as_ptr().cast(),
+                    SysMemPitch: texture.size[0] as u32 * 4,
+                    ..Default::default()
+                }),
+                Some(&mut image),
+            )?;
+            let image = image.context("CreateTexture2D returned null")?;
+            device.CreateShaderResourceView(&image, None, Some(&mut texture.view))?;
+        }
+        if texture.sampler.is_some() {
+            return Ok(());
+        }
         let address = match texture.options.wrap_mode {
             egui::TextureWrapMode::ClampToEdge => D3D11_TEXTURE_ADDRESS_CLAMP,
             egui::TextureWrapMode::Repeat => D3D11_TEXTURE_ADDRESS_WRAP,

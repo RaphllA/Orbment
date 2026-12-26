@@ -144,8 +144,17 @@ impl TransientPopupWindow {
         *self.lifecycle.config.borrow_mut() = config.clone();
         self.with_view(|view| view.config = config.clone());
     }
+    pub fn set_first_page(&self, generation: u64, offset: usize, rows: Vec<ClipboardRow>) {
+        self.with_view(|view| view.set_first_page(generation, offset, rows));
+    }
+    pub fn set_total(&self, generation: u64, total: usize) {
+        self.with_view(|view| view.set_total(generation, total));
+    }
     pub fn set_page(&self, generation: u64, total: usize, offset: usize, rows: Vec<ClipboardRow>) {
         self.with_view(|view| view.set_page(generation, total, offset, rows));
+    }
+    pub fn query_failed(&self, generation: u64, offset: usize) {
+        self.with_view(|view| view.query_failed(generation, offset));
     }
     pub fn set_groups(&self, groups: Vec<ClipboardGroup>) {
         self.with_view(|view| view.set_groups(groups));
@@ -284,8 +293,7 @@ impl Host {
                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
             )?;
             let scale = GetDpiForWindow(self.hwnd.get()).max(96) as f32 / 96.0;
-            let width = ((420.0 * scale) as i32).min(area.right - area.left).max(1);
-            let height = ((620.0 * scale) as i32).min(area.bottom - area.top).max(1);
+            let (width, height) = popup_logical_size(area, scale, POPUP_NARROW_WIDTH, POPUP_HEIGHT);
             let (mut x, mut y) = match config.window.position.as_str() {
                 "center" => (
                     area.left + (area.right - area.left - width) / 2,
@@ -330,29 +338,32 @@ impl Host {
                     let mut rect = RECT::default();
                     if GetWindowRect(self.hwnd.get(), &mut rect).is_ok() {
                         let scale = GetDpiForWindow(self.hwnd.get()).max(96) as f32 / 96.0;
-                        let monitor = MonitorFromPoint(
-                            POINT {
-                                x: rect.left,
-                                y: rect.top,
-                            },
-                            MONITOR_DEFAULTTONEAREST,
-                        );
+                        let center = POINT {
+                            x: rect.left + (rect.right - rect.left) / 2,
+                            y: rect.top + (rect.bottom - rect.top) / 2,
+                        };
+                        let monitor = MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST);
                         let mut info = MONITORINFO {
                             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                             ..Default::default()
                         };
                         if GetMonitorInfoW(monitor, &mut info).as_bool() {
-                            let width = (((if open { 720.0 } else { 420.0 }) * scale) as i32)
-                                .min(info.rcWork.right - info.rcWork.left);
+                            let dock_right = self
+                                .popup
+                                .as_ref()
+                                .is_some_and(|popup| is_right_docked(&popup.config.borrow()));
+                            let target =
+                                preview_window_rect(rect, info.rcWork, scale, open, dock_right);
                             let _ = SetWindowPos(
                                 self.hwnd.get(),
                                 None,
-                                rect.left.clamp(info.rcWork.left, info.rcWork.right - width),
-                                rect.top,
-                                width,
-                                rect.bottom - rect.top,
+                                target.left,
+                                target.top,
+                                target.right - target.left,
+                                target.bottom - target.top,
                                 SWP_NOACTIVATE | SWP_NOZORDER,
                             );
+                            self.request_repaint();
                         }
                     }
                 },
@@ -416,6 +427,56 @@ impl Host {
                 }
             }
         }
+    }
+}
+
+const POPUP_NARROW_WIDTH: f32 = 420.0;
+const POPUP_WIDE_WIDTH: f32 = 720.0;
+const POPUP_HEIGHT: f32 = 620.0;
+
+fn is_right_docked(config: &ClipboardConfig) -> bool {
+    config.window.position == "dock"
+        && !matches!(config.window.dock_edge.as_str(), "left" | "top" | "bottom")
+}
+
+fn popup_logical_size(work: RECT, scale: f32, width: f32, height: f32) -> (i32, i32) {
+    let scale = scale.max(1.0);
+    let work_width = (work.right - work.left).max(1);
+    let work_height = (work.bottom - work.top).max(1);
+    (
+        ((width * scale).round() as i32).clamp(1, work_width),
+        ((height * scale).round() as i32).clamp(1, work_height),
+    )
+}
+
+fn preview_window_rect(
+    current: RECT,
+    work: RECT,
+    scale: f32,
+    open: bool,
+    dock_right: bool,
+) -> RECT {
+    let target_width = if open {
+        POPUP_WIDE_WIDTH
+    } else {
+        POPUP_NARROW_WIDTH
+    };
+    let (width, _) = popup_logical_size(work, scale, target_width, POPUP_HEIGHT);
+    let work_height = (work.bottom - work.top).max(1);
+    let height = (current.bottom - current.top).clamp(1, work_height);
+    let anchor_right = dock_right || (!open && current.right >= work.right - 1);
+    let desired_left = if anchor_right {
+        current.right.min(work.right) - width
+    } else {
+        current.left
+    };
+    let left = desired_left.clamp(work.left, work.right - width);
+    let top = current.top.clamp(work.top, work.bottom - height);
+    RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
     }
 }
 
@@ -515,6 +576,92 @@ mod tests {
         assert_eq!(
             popup_anchor(&config, Some(remembered), cursor),
             POINT { x: -1000, y: 40 },
+        );
+    }
+
+    #[test]
+    fn preview_window_rect_handles_high_dpi_edge_avoidance_and_collapse() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let left_side = RECT {
+            left: 200,
+            top: 100,
+            right: 620,
+            bottom: 720,
+        };
+        let expanded = preview_window_rect(left_side, work, 1.0, true, false);
+        assert_eq!((expanded.left, expanded.right), (200, 920));
+        assert_eq!((expanded.top, expanded.bottom), (100, 720));
+        let collapsed = preview_window_rect(expanded, work, 1.0, false, false);
+        assert_eq!((collapsed.left, collapsed.right), (200, 620));
+
+        // Expanding near the right edge avoids overflow, and collapsing stays anchored on the right.
+        let near_right = RECT {
+            left: 1480,
+            top: 100,
+            right: 1900,
+            bottom: 720,
+        };
+        let expanded_right = preview_window_rect(near_right, work, 1.0, true, false);
+        assert_eq!((expanded_right.left, expanded_right.right), (1200, 1920));
+        let collapsed_right = preview_window_rect(expanded_right, work, 1.0, false, false);
+        assert_eq!((collapsed_right.left, collapsed_right.right), (1500, 1920));
+
+        // High-DPI (150%) scales 420/720 to 630/1080 and respects right docking.
+        let docked = RECT {
+            left: 1290,
+            top: 0,
+            right: 1920,
+            bottom: 930,
+        };
+        let docked_wide = preview_window_rect(docked, work, 1.5, true, true);
+        assert_eq!((docked_wide.left, docked_wide.right), (840, 1920));
+        let docked_narrow = preview_window_rect(docked_wide, work, 1.5, false, true);
+        assert_eq!((docked_narrow.left, docked_narrow.right), (1290, 1920));
+
+        // Secondary monitor with negative coordinates and small work area clamping.
+        let left_monitor = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1040,
+        };
+        let neg_near_right = RECT {
+            left: -450,
+            top: 50,
+            right: -30,
+            bottom: 670,
+        };
+        let neg_wide = preview_window_rect(neg_near_right, left_monitor, 1.0, true, false);
+        assert_eq!((neg_wide.left, neg_wide.right), (-720, 0));
+        let neg_narrow = preview_window_rect(neg_wide, left_monitor, 1.0, false, false);
+        assert_eq!((neg_narrow.left, neg_narrow.right), (-420, 0));
+
+        let tiny = RECT {
+            left: 0,
+            top: 0,
+            right: 600,
+            bottom: 500,
+        };
+        let clamped = preview_window_rect(
+            RECT {
+                left: 50,
+                top: 80,
+                right: 470,
+                bottom: 700,
+            },
+            tiny,
+            1.0,
+            true,
+            false,
+        );
+        assert_eq!(
+            (clamped.left, clamped.top, clamped.right, clamped.bottom),
+            (0, 0, 600, 500)
         );
     }
 }

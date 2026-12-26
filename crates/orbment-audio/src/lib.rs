@@ -108,12 +108,31 @@ pub(crate) enum Operation {
 pub(crate) enum Command {
     Execute(Operation, SyncSender<Result<()>>),
     Snapshot(SyncSender<Result<AudioSnapshot>>),
-    DevicesChanged,
+    DevicesChanged { icon_changed: bool },
     MicrophoneChanged,
     ForegroundChanged(u32),
     ProcessStarted(u32),
     WatcherFailed(String),
     Stop,
+}
+
+// Keep the first unrelated command in FIFO order.
+fn next_command(
+    receiver: &mpsc::Receiver<Command>,
+    pending: &mut Option<Command>,
+) -> Option<Command> {
+    let mut command = pending.take().or_else(|| receiver.recv().ok())?;
+    if let Command::DevicesChanged { icon_changed } = &mut command {
+        while let Ok(next) = receiver.try_recv() {
+            if let Command::DevicesChanged { icon_changed: icon } = next {
+                *icon_changed |= icon;
+            } else {
+                *pending = Some(next);
+                break;
+            }
+        }
+    }
+    Some(command)
 }
 
 pub struct AudioService {
@@ -166,7 +185,8 @@ impl AudioService {
                 if let Err(error) = state.apply_running_rules() {
                     state.report(error);
                 }
-                while let Ok(command) = receiver.recv() {
+                let mut pending = None;
+                while let Some(command) = next_command(&receiver, &mut pending) {
                     let result = match command {
                         Command::Stop => break,
                         Command::Execute(operation, reply) => {
@@ -179,7 +199,7 @@ impl AudioService {
                             let _ = reply.send(state.snapshot());
                             continue;
                         }
-                        Command::DevicesChanged => state.refresh(true),
+                        Command::DevicesChanged { icon_changed } => state.refresh(icon_changed),
                         Command::MicrophoneChanged => state.sync_microphone(),
                         Command::ForegroundChanged(pid) => state.process_event(pid, false),
                         Command::ProcessStarted(pid) => state.process_event(pid, true),
@@ -353,11 +373,19 @@ struct Worker {
     playback: Vec<AudioDeviceSelection>,
     recording: Vec<AudioDeviceSelection>,
     microphone_muted: Option<bool>,
+    defaults: Option<(Option<String>, Option<String>)>,
     menu_foreground: Option<u32>,
     sender: Sender<Command>,
     notify: Box<dyn Fn(AudioEvent) + Send>,
     // COM interfaces and callbacks must be released before the apartment.
     _apartment: Apartment,
+}
+
+fn endpoint_defaults(enumerator: &Enumerator) -> Result<(Option<String>, Option<String>)> {
+    Ok((
+        enumerator.default_id(eRender)?,
+        enumerator.default_id(eCapture)?,
+    ))
 }
 
 impl Worker {
@@ -374,6 +402,7 @@ impl Worker {
         playback.reconcile(&mut config.selected_playback_devices);
         recording.reconcile(&mut config.selected_recording_devices);
         let mut state = Self {
+            defaults: endpoint_defaults(&enumerator).ok(),
             microphone: None,
             process_watcher: None,
             foreground_watcher: None,
@@ -520,7 +549,7 @@ impl Worker {
         }
     }
 
-    fn refresh(&mut self, notify: bool) -> Result<()> {
+    fn refresh(&mut self, icon_changed: bool) -> Result<()> {
         let playback = self.enumerator.endpoints(eRender)?;
         let recording = self.enumerator.endpoints(eCapture)?;
         let mut changed = playback.reconcile(&mut self.config.selected_playback_devices);
@@ -545,12 +574,24 @@ impl Worker {
                 &mut self.config.selected_recording_devices,
             );
         }
+        // Icons are separate metadata. An unreadable default must not suppress a refresh.
+        let defaults = endpoint_defaults(&self.enumerator).ok();
+        let notify = icon_changed
+            || defaults.is_none()
+            || defaults != self.defaults
+            || self.playback != playback.connected
+            || self.recording != recording.connected;
+        self.defaults = defaults;
         self.playback = playback.connected;
         self.recording = recording.connected;
         if notify || changed {
             self.emit(AudioEvent::DevicesChanged);
         }
-        self.sync_microphone()?;
+        if let Some((_, recording)) = &self.defaults {
+            self.sync_microphone_id(recording.clone())?;
+        } else {
+            self.sync_microphone()?;
+        }
         if arrived && let Err(error) = self.apply_running_rules() {
             self.report(error);
         }
@@ -559,6 +600,10 @@ impl Worker {
 
     fn sync_microphone(&mut self) -> Result<()> {
         let id = self.enumerator.default_id(eCapture)?;
+        self.sync_microphone_id(id)
+    }
+
+    fn sync_microphone_id(&mut self, id: Option<String>) -> Result<()> {
         let changed_device = self.microphone.as_ref().map(|observer| &observer.id) != id.as_ref();
         if changed_device {
             self.microphone = None;
@@ -863,6 +908,44 @@ fn add_new_devices(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_bursts_keep_icons_and_command_boundaries() {
+        use Command::*;
+        let (tx, rx) = mpsc::channel();
+        let device = |icon_changed| DevicesChanged { icon_changed };
+        let (reply, _) = mpsc::sync_channel(1);
+        for command in [
+            device(false),
+            device(true),
+            MicrophoneChanged,
+            device(false),
+            Execute(Operation::Update(Box::default()), reply),
+            device(false),
+            Stop,
+        ] {
+            tx.send(command).unwrap();
+        }
+        drop(tx);
+        let mut pending = None;
+        let mut next = || next_command(&rx, &mut pending).unwrap();
+        assert!(matches!(next(), DevicesChanged { icon_changed: true }));
+        assert!(matches!(next(), MicrophoneChanged));
+        assert!(matches!(
+            next(),
+            DevicesChanged {
+                icon_changed: false
+            }
+        ));
+        assert!(matches!(next(), Execute(..)));
+        assert!(matches!(
+            next(),
+            DevicesChanged {
+                icon_changed: false
+            }
+        ));
+        assert!(matches!(next(), Stop));
+    }
 
     #[test]
     fn foreground_routing_never_targets_our_own_process() {

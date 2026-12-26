@@ -366,8 +366,7 @@ impl RecordingSession {
         let worker_finished = finished.clone();
         let dropped = Arc::new(AtomicU64::new(0));
         let worker_dropped = dropped.clone();
-        let mouse = options.record_mouse && !options.quick;
-        let keyboard = options.record_keyboard && !options.quick;
+        let tracks = EventTrackConfig::from_options(&options);
         let worker = thread::Builder::new()
             .name("orbment-recorder".into())
             .spawn(move || {
@@ -399,12 +398,13 @@ impl RecordingSession {
                     clock,
                     dropped,
                     paused,
-                    mouse,
-                    keyboard,
+                    mouse: tracks.pointer,
+                    keyboard: tracks.keyboard,
                 },
             }),
             error => {
                 stop.store(true, Ordering::Release);
+                worker.thread().unpark();
                 let result = worker
                     .join()
                     .map_err(|_| anyhow::anyhow!("recording initialization panicked"))?;
@@ -415,6 +415,9 @@ impl RecordingSession {
     }
     pub fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::Release);
+        if let Some(worker) = &self.worker {
+            worker.thread().unpark();
+        }
     }
     pub fn is_paused(&self) -> bool {
         self.paused.load(Ordering::Acquire)
@@ -436,6 +439,7 @@ impl RecordingSession {
             .take()
             .context("recording already stopped")
             .and_then(|worker| {
+                worker.thread().unpark();
                 worker
                     .join()
                     .map_err(|_| anyhow::anyhow!("recording worker panicked"))?
@@ -463,6 +467,7 @@ impl Drop for RecordingSession {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(worker) = self.worker.take() {
+            worker.thread().unpark();
             let _ = worker.join();
         }
     }
@@ -502,9 +507,8 @@ impl RecordedSession {
         Ok(())
     }
 
-    /// Runs on an MTA worker. Preview and export use the identical effect compositor.
     #[cfg(windows)]
-    pub fn preview_frame(&self, time_100ns: i64, options: &EffectOptions) -> Result<CapturedImage> {
+    fn validate_preview_frame(&self, time_100ns: i64, options: &EffectOptions) -> Result<()> {
         ensure!(
             !self.exported,
             "recording session already exported or cancelled"
@@ -514,19 +518,15 @@ impl RecordedSession {
             "preview timestamp outside recording"
         );
         options.validate()?;
-        let _com = media::ComApartment::new()?;
-        let mut image = export::read_frame(self, time_100ns)?;
-        effects::compose(&mut image, &self.timeline.at(time_100ns, options), options)?;
-        Ok(image)
+        Ok(())
     }
-    /// Stereo f32/48k blocks for the playback surface's audio renderer.
     #[cfg(windows)]
-    pub fn preview_audio(
+    fn validate_preview_audio(
         &self,
         time_100ns: i64,
         frames: usize,
         options: &EffectOptions,
-    ) -> Result<Vec<f32>> {
+    ) -> Result<()> {
         ensure!(
             !self.exported && !self.manifest.quick,
             "no editable audio tracks in this session"
@@ -536,6 +536,55 @@ impl RecordedSession {
             "preview audio request exceeds recording or ten-second buffer limit"
         );
         options.validate()?;
+        Ok(())
+    }
+
+    /// Create thread-affine reusable preview state (COM MTA scope, video decoder, audio mixer).
+    #[cfg(windows)]
+    pub fn preview_session(&self) -> Result<SessionPreview> {
+        ensure!(
+            !self.exported,
+            "recording session already exported or cancelled"
+        );
+        SessionPreview::new()
+    }
+
+    /// Runs on an MTA worker. Preview and export use the identical effect compositor.
+    #[cfg(windows)]
+    pub fn preview_frame(&self, time_100ns: i64, options: &EffectOptions) -> Result<CapturedImage> {
+        self.validate_preview_frame(time_100ns, options)?;
+        let _com = media::ComApartment::new()?;
+        let mut image = export::read_frame(self, time_100ns)?;
+        effects::compose(&mut image, &self.timeline.at(time_100ns, options), options)?;
+        Ok(image)
+    }
+
+    /// Preview a frame using a reusable `SessionPreview` without borrowing `RecordedSession`.
+    #[cfg(windows)]
+    pub fn preview_frame_with(
+        &self,
+        preview: &mut SessionPreview,
+        time_100ns: i64,
+        options: &EffectOptions,
+    ) -> Result<CapturedImage> {
+        if self.exported {
+            preview.reset();
+        }
+        self.validate_preview_frame(time_100ns, options)?;
+        let mut image = preview.decoder.at(self, time_100ns)?;
+        effects::compose(&mut image, &self.timeline.at(time_100ns, options), options)?;
+        Ok(image)
+    }
+
+    /// Stereo f32/48k blocks for the playback surface's audio renderer.
+    #[cfg(windows)]
+    pub fn preview_audio(
+        &self,
+        time_100ns: i64,
+        frames: usize,
+        options: &EffectOptions,
+    ) -> Result<Vec<f32>> {
+        self.validate_preview_audio(time_100ns, frames, options)?;
         let first = (i128::from(time_100ns) * 48_000 / i128::from(TICKS_PER_SECOND)) as u64;
         audio::TrackMixer::open(
             &self.directory.path,
@@ -543,6 +592,42 @@ impl RecordedSession {
             options.microphone_gain,
         )?
         .read(first, frames)
+    }
+
+    /// Preview audio using a reusable `SessionPreview` without reopening track files per chunk.
+    #[cfg(windows)]
+    pub fn preview_audio_with(
+        &self,
+        preview: &mut SessionPreview,
+        time_100ns: i64,
+        frames: usize,
+        options: &EffectOptions,
+    ) -> Result<Vec<f32>> {
+        if self.exported {
+            preview.reset();
+        }
+        self.validate_preview_audio(time_100ns, frames, options)?;
+        let first = (i128::from(time_100ns) * 48_000 / i128::from(TICKS_PER_SECOND)) as u64;
+        let dir = self.directory.path.as_path();
+        let need_open = preview
+            .mixer
+            .as_ref()
+            .is_none_or(|(path, _)| path.as_path() != dir);
+        if need_open {
+            preview.mixer = None;
+            let mixer =
+                audio::TrackMixer::open(dir, options.system_audio_gain, options.microphone_gain)?;
+            preview.mixer = Some((dir.to_path_buf(), mixer));
+        }
+        let (_, mixer) = preview.mixer.as_mut().expect("preview mixer opened");
+        mixer.set_gains(options.system_audio_gain, options.microphone_gain)?;
+        match mixer.read(first, frames) {
+            Ok(samples) => Ok(samples),
+            Err(error) => {
+                preview.mixer = None;
+                Err(error)
+            }
+        }
     }
     #[cfg(windows)]
     pub fn export(
@@ -601,6 +686,60 @@ impl RecordedSession {
         self.directory.cleanup()?;
         self.exported = true;
         Ok(())
+    }
+}
+
+/// Reusable thread-affine preview state (COM MTA scope, video decoder, and audio mixer).
+/// Holds no reference to `RecordedSession`, so callers can pass a fresh `&RecordedSession` per
+/// call (including from a `MutexGuard`) and release file handles on pause, edit, or before export.
+#[cfg(windows)]
+pub struct SessionPreview {
+    mixer: Option<(PathBuf, audio::TrackMixer)>,
+    decoder: export::FrameDecoder,
+    // Drop COM last so Media Foundation objects in `decoder` are released while COM is active.
+    _com: media::ComApartment,
+}
+#[cfg(windows)]
+impl SessionPreview {
+    pub fn new() -> Result<Self> {
+        let _com = media::ComApartment::new()?;
+        Ok(Self {
+            mixer: None,
+            decoder: export::FrameDecoder::new(),
+            _com,
+        })
+    }
+    /// Close active video/audio file handles while retaining the COM scope, Media Foundation
+    /// runtime, and last decoded frame for paused effect edits.
+    pub fn release_handles(&mut self) {
+        self.mixer = None;
+        self.decoder.release_handles();
+    }
+    /// Close open audio track handles (e.g. when preview audio is paused or muted).
+    pub fn release_audio(&mut self) {
+        self.mixer = None;
+    }
+    /// Close all file handles and clear cached frame state (e.g. before export or after errors).
+    pub fn reset(&mut self) {
+        self.mixer = None;
+        self.decoder.reset();
+    }
+    pub fn preview_frame(
+        &mut self,
+        session: &RecordedSession,
+        time_100ns: i64,
+        options: &EffectOptions,
+    ) -> Result<CapturedImage> {
+        session.preview_frame_with(self, time_100ns, options)
+    }
+    pub fn preview_audio(
+        &mut self,
+        session: &RecordedSession,
+        time_100ns: i64,
+        frames: usize,
+        options: &EffectOptions,
+    ) -> Result<Vec<f32>> {
+        session.preview_audio_with(self, time_100ns, frames, options)
     }
 }
 
@@ -664,10 +803,12 @@ fn record_worker(
         None
     };
     let clock = Clock::start()?;
-    let capture = CaptureStream::start_with_options(
+    let capture = CaptureStream::start_for_recorder(
         CaptureSource::Desktop(region),
         options.fps,
         options.show_cursor,
+        thread::current(),
+        paused.clone(),
     )?;
     let system = if options.system_audio {
         Some(audio::AudioCapture::start(true, clock).context("start system loopback audio")?)
@@ -694,8 +835,8 @@ fn record_worker(
         None
     };
     let mut live_mix = audio::LiveMixer::new();
-    let mut pointer_events = BufWriter::new(File::create(directory.path.join("pointer.jsonl"))?);
-    let mut key_events = BufWriter::new(File::create(directory.path.join("keyboard.jsonl"))?);
+    let tracks = EventTrackConfig::from_options(&options);
+    let mut event_tracks = EventTrackWriters::create(&directory.path, tracks)?;
     let manifest = SessionManifest {
         width,
         height,
@@ -714,7 +855,7 @@ fn record_worker(
     };
     let mut video = video::VideoTrack::new(&directory.path, manifest, runtime, writer);
     let mut recorded_events = Vec::new();
-    if options.record_mouse && !options.quick {
+    if tracks.pointer {
         let mut point = windows::Win32::Foundation::POINT::default();
         unsafe {
             windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point)?;
@@ -727,10 +868,15 @@ fn record_worker(
                 action: PointerAction::Move,
             },
         };
-        serde_json::to_writer(&mut pointer_events, &event)?;
-        pointer_events.write_all(b"\n")?;
-        recorded_events.push(event);
+        if event_tracks.write(&event)? {
+            recorded_events.push(event);
+        }
     }
+    let pacer = WorkerPacer::new(
+        options.fps,
+        options.system_audio || options.microphone,
+        tracks.any(),
+    );
     let mut announced = false;
     let mut pause_started = None;
     let mut paused_ticks = 0;
@@ -750,7 +896,10 @@ fn record_worker(
             if stop.load(Ordering::Acquire) {
                 break;
             }
-            thread::sleep(Duration::from_millis(10));
+            if !paused.load(Ordering::Acquire) {
+                continue;
+            }
+            park_wait(pacer.paused_wait());
             continue;
         }
         if let Some(started) = pause_started.take() {
@@ -770,9 +919,8 @@ fn record_worker(
                 .map_err(|_| anyhow::anyhow!("recording startup receiver disappeared"))?;
             announced = true;
         }
-        let initial_deadline = 20_000_000 + 4 * TICKS_PER_SECOND / i64::from(options.fps);
         ensure!(
-            video.has_frame() || now < initial_deadline,
+            video.has_frame() || now < pacer.initial_deadline(),
             "screen capture produced no initial frame before its staging deadline"
         );
         video.advance_static(now)?;
@@ -815,13 +963,9 @@ fn record_worker(
                     continue;
                 }
             }
-            let output = match event.event {
-                InputEvent::Pointer { .. } => &mut pointer_events,
-                InputEvent::Key { .. } => &mut key_events,
-            };
-            serde_json::to_writer(&mut *output, &event)?;
-            output.write_all(b"\n")?;
-            recorded_events.push(event);
+            if event_tracks.write(&event)? {
+                recorded_events.push(event);
+            }
         }
         ensure!(
             dropped.load(Ordering::Relaxed) == 0,
@@ -830,7 +974,12 @@ fn record_worker(
         if stop.load(Ordering::Acquire) && video.has_frame() {
             break;
         }
-        thread::sleep(Duration::from_millis(2));
+        if paused.load(Ordering::Acquire) {
+            continue;
+        }
+        let after_now = clock.now()? - paused_ticks;
+        let wait = pacer.active_wait(now, after_now, video.has_frame());
+        park_wait(Some(wait));
     }
     let raw_end = clock.now()?;
     let duration = video.end_time(pause_started.unwrap_or(raw_end) - paused_ticks);
@@ -847,12 +996,8 @@ fn record_worker(
     if let Some(track) = microphone_track {
         track.finish(duration)?;
     }
-    pointer_events.flush()?;
-    key_events.flush()?;
-    serde_json::to_writer_pretty(
-        File::create(directory.path.join("session.json"))?,
-        &manifest,
-    )?;
+    event_tracks.flush()?;
+    write_session_manifest(&directory.path, &manifest, tracks)?;
     Ok(RecordedSession {
         directory,
         manifest,
@@ -861,10 +1006,215 @@ fn record_worker(
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EventTrackConfig {
+    pointer: bool,
+    keyboard: bool,
+}
+impl EventTrackConfig {
+    #[cfg(windows)]
+    fn from_options(options: &RecordingOptions) -> Self {
+        Self {
+            pointer: options.record_mouse && !options.quick,
+            keyboard: options.record_keyboard && !options.quick,
+        }
+    }
+    #[cfg(windows)]
+    fn any(self) -> bool {
+        self.pointer || self.keyboard
+    }
+}
+
+#[cfg(windows)]
+struct EventTrackWriters {
+    pointer: Option<BufWriter<File>>,
+    keyboard: Option<BufWriter<File>>,
+}
+#[cfg(windows)]
+impl EventTrackWriters {
+    fn create(directory: &Path, config: EventTrackConfig) -> Result<Self> {
+        let pointer = if config.pointer {
+            Some(BufWriter::new(File::create(
+                directory.join("pointer.jsonl"),
+            )?))
+        } else {
+            None
+        };
+        let keyboard = if config.keyboard {
+            Some(BufWriter::new(File::create(
+                directory.join("keyboard.jsonl"),
+            )?))
+        } else {
+            None
+        };
+        Ok(Self { pointer, keyboard })
+    }
+    fn write(&mut self, event: &TimedEvent) -> Result<bool> {
+        let output = match event.event {
+            InputEvent::Pointer { .. } => self.pointer.as_mut(),
+            InputEvent::Key { .. } => self.keyboard.as_mut(),
+        };
+        let Some(output) = output else {
+            return Ok(false);
+        };
+        serde_json::to_writer(&mut *output, event)?;
+        output.write_all(b"\n")?;
+        Ok(true)
+    }
+    fn flush(&mut self) -> Result<()> {
+        if let Some(pointer) = &mut self.pointer {
+            pointer.flush()?;
+        }
+        if let Some(keyboard) = &mut self.keyboard {
+            keyboard.flush()?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+#[derive(Serialize)]
+struct PersistedSessionManifest<'a> {
+    #[serde(flatten)]
+    manifest: &'a SessionManifest,
+    pointer_track: bool,
+    keyboard_track: bool,
+}
+
+#[derive(Deserialize)]
+struct PersistedEventTracks {
+    #[serde(default)]
+    pointer_track: Option<bool>,
+    #[serde(default)]
+    keyboard_track: Option<bool>,
+}
+
+#[cfg(windows)]
+fn write_session_manifest(
+    directory: &Path,
+    manifest: &SessionManifest,
+    tracks: EventTrackConfig,
+) -> Result<()> {
+    serde_json::to_writer_pretty(
+        File::create(directory.join("session.json"))?,
+        &PersistedSessionManifest {
+            manifest,
+            pointer_track: tracks.pointer,
+            keyboard_track: tracks.keyboard,
+        },
+    )?;
+    Ok(())
+}
+
+fn expected_event_tracks(directory: &Path) -> Result<EventTrackConfig> {
+    match File::open(directory.join("session.json")) {
+        Ok(file) => {
+            let meta: PersistedEventTracks = serde_json::from_reader(BufReader::new(file))
+                .context("parse recording session manifest for event tracks")?;
+            Ok(EventTrackConfig {
+                pointer: meta.pointer_track.unwrap_or(true),
+                keyboard: meta.keyboard_track.unwrap_or(true),
+            })
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(EventTrackConfig {
+            pointer: true,
+            keyboard: true,
+        }),
+        Err(error) => Err(error).context("open recording session manifest for event tracks"),
+    }
+}
+
+#[cfg(windows)]
+const AUDIO_DRAIN_INTERVAL_100NS: i64 = 500_000;
+#[cfg(windows)]
+const EVENT_DRAIN_INTERVAL_100NS: i64 = 1_000_000;
+#[cfg(windows)]
+const MIN_FRAME_FALLBACK_100NS: i64 = 500_000;
+#[cfg(windows)]
+const MAX_FRAME_FALLBACK_100NS: i64 = TICKS_PER_SECOND;
+
+#[cfg(windows)]
+fn ticks_to_duration(ticks: i64) -> Duration {
+    if ticks <= 0 {
+        Duration::ZERO
+    } else {
+        Duration::from_nanos((ticks as u64).saturating_mul(100))
+    }
+}
+
+#[cfg(windows)]
+fn park_wait(wait: Option<Duration>) {
+    match wait {
+        None => thread::park(),
+        Some(duration) if !duration.is_zero() => thread::park_timeout(duration),
+        Some(_) => {}
+    }
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug)]
+struct WorkerPacer {
+    initial_deadline: i64,
+    active_fallback: i64,
+    has_audio: bool,
+    has_events: bool,
+}
+#[cfg(windows)]
+impl WorkerPacer {
+    fn new(fps: u32, has_audio: bool, has_events: bool) -> Self {
+        let fps = i64::from(fps.max(1));
+        let frame_period = TICKS_PER_SECOND / fps;
+        let mut active_fallback = frame_period
+            .saturating_mul(2)
+            .clamp(MIN_FRAME_FALLBACK_100NS, MAX_FRAME_FALLBACK_100NS);
+        if has_audio {
+            active_fallback = active_fallback.min(AUDIO_DRAIN_INTERVAL_100NS);
+        }
+        if has_events {
+            active_fallback = active_fallback.min(EVENT_DRAIN_INTERVAL_100NS);
+        }
+        Self {
+            initial_deadline: 20_000_000 + 4 * frame_period,
+            active_fallback,
+            has_audio,
+            has_events,
+        }
+    }
+    fn initial_deadline(&self) -> i64 {
+        self.initial_deadline
+    }
+    fn paused_wait(&self) -> Option<Duration> {
+        self.has_audio
+            .then(|| ticks_to_duration(AUDIO_DRAIN_INTERVAL_100NS))
+    }
+    fn active_wait(&self, now_start: i64, now_end: i64, has_frame: bool) -> Duration {
+        let wake_at = if !has_frame {
+            let mut deadline = self.initial_deadline;
+            if self.has_audio {
+                deadline = deadline.min(now_start + AUDIO_DRAIN_INTERVAL_100NS);
+            }
+            if self.has_events {
+                deadline = deadline.min(now_start + EVENT_DRAIN_INTERVAL_100NS);
+            }
+            deadline
+        } else {
+            now_start + self.active_fallback
+        };
+        ticks_to_duration(wake_at - now_end)
+    }
+}
+
 /// Read persisted event tracks for an external playback surface; no hooks are needed during replay.
 pub fn read_event_tracks(directory: &Path) -> Result<Timeline> {
+    let tracks = expected_event_tracks(directory)?;
     let mut events = Vec::new();
-    for name in ["pointer.jsonl", "keyboard.jsonl"] {
+    for (enabled, name) in [
+        (tracks.pointer, "pointer.jsonl"),
+        (tracks.keyboard, "keyboard.jsonl"),
+    ] {
+        if !enabled {
+            continue;
+        }
         for line in BufReader::new(File::open(directory.join(name))?).lines() {
             events.push(serde_json::from_str::<TimedEvent>(&line?)?);
         }
@@ -875,7 +1225,72 @@ pub fn read_event_tracks(directory: &Path) -> Result<Timeline> {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
-    use std::os::windows::fs::OpenOptionsExt;
+    use std::{os::windows::fs::OpenOptionsExt, time::Instant};
+
+    struct TestDir(PathBuf);
+    impl TestDir {
+        fn new(label: &str) -> Result<Self> {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "orbment-recorder-{label}-{}-{}-{}",
+                std::process::id(),
+                SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),
+                NEXT.fetch_add(1, Ordering::Relaxed),
+            ));
+            fs::create_dir_all(&path)?;
+            Ok(Self(path))
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn sample_manifest(quick: bool) -> SessionManifest {
+        SessionManifest {
+            width: 1280,
+            height: 720,
+            fps: 24,
+            bitrate: 8_000_000,
+            origin: [0.0, 0.0],
+            duration_100ns: TICKS_PER_SECOND,
+            quick,
+            qpc_epoch: 0,
+            qpc_frequency: TICKS_PER_SECOND,
+            audio_sample_rate: 48_000,
+            audio_channels: 2,
+            segments: Vec::new(),
+            still_frames: Vec::new(),
+            media_unavailable: None,
+        }
+    }
+
+    fn sample_pointer(time_100ns: i64) -> TimedEvent {
+        TimedEvent {
+            time_100ns,
+            event: InputEvent::Pointer {
+                x: 12.0,
+                y: 34.0,
+                action: PointerAction::Down(PointerButton::Left),
+            },
+        }
+    }
+
+    fn sample_key(time_100ns: i64) -> TimedEvent {
+        TimedEvent {
+            time_100ns,
+            event: InputEvent::Key {
+                virtual_key: 0x41,
+                scan_code: 0x1E,
+                down: true,
+                modifiers: 0,
+            },
+        }
+    }
 
     #[test]
     fn cancelling_failed_recording_retries_cleanup_after_worker_handles_close() {
@@ -960,6 +1375,469 @@ mod tests {
         assert!(session.record_event(event.clone()));
         assert_eq!(receiver.try_recv()?.event, event);
         assert_eq!(session.events.dropped.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn pacer_adapts_to_low_and_high_fps_and_audio_or_event_budgets() {
+        let init = WorkerPacer::new(1, false, false);
+        let deadline = init.initial_deadline();
+        assert_eq!(deadline, 60_000_000);
+        assert_eq!(init.active_wait(0, 0, false), Duration::from_secs(6));
+        assert_eq!(
+            init.active_wait(deadline - 15_000, deadline - 15_000, false),
+            Duration::from_micros(1500)
+        );
+        assert_eq!(init.active_wait(deadline, deadline, false), Duration::ZERO);
+
+        let init_audio = WorkerPacer::new(1, true, false);
+        assert_eq!(
+            init_audio.active_wait(0, 0, false),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            init_audio.active_wait(deadline - 15_000, deadline - 15_000, false),
+            Duration::from_micros(1500)
+        );
+
+        let init_events = WorkerPacer::new(1, false, true);
+        assert_eq!(
+            init_events.active_wait(0, 0, false),
+            Duration::from_millis(100)
+        );
+
+        let low_idle = WorkerPacer::new(1, false, false);
+        assert_eq!(low_idle.active_wait(0, 0, true), Duration::from_secs(1));
+        assert_eq!(low_idle.paused_wait(), None);
+
+        let low_events = WorkerPacer::new(1, false, true);
+        assert_eq!(
+            low_events.active_wait(0, 0, true),
+            Duration::from_millis(100)
+        );
+        assert_eq!(low_events.paused_wait(), None);
+
+        let low_audio = WorkerPacer::new(1, true, true);
+        assert_eq!(low_audio.active_wait(0, 0, true), Duration::from_millis(50));
+        assert_eq!(low_audio.paused_wait(), Some(Duration::from_millis(50)));
+
+        let default_idle = WorkerPacer::new(24, false, false);
+        assert_eq!(
+            default_idle.active_wait(0, 0, true),
+            Duration::from_nanos(83_333_200)
+        );
+        let default_audio = WorkerPacer::new(24, true, true);
+        assert_eq!(
+            default_audio.active_wait(0, 0, true),
+            Duration::from_millis(50)
+        );
+
+        let high = WorkerPacer::new(240, true, true);
+        assert_eq!(high.initial_deadline(), 20_166_664);
+        assert_eq!(high.active_wait(0, 10_000, true), Duration::from_millis(49));
+        assert_eq!(high.active_wait(0, 600_000, true), Duration::ZERO);
+
+        let high_idle = WorkerPacer::new(240, false, false);
+        assert_eq!(high_idle.active_wait(0, 0, true), Duration::from_millis(50));
+        assert_eq!(high_idle.paused_wait(), None);
+    }
+
+    #[test]
+    fn pause_resume_stop_and_drop_unpark_recording_worker() -> Result<()> {
+        let spawn_synthetic = |dir: PathBuf| -> (
+            RecordingSession,
+            mpsc::Receiver<&'static str>,
+            Arc<AtomicU64>,
+        ) {
+            let stop = Arc::new(AtomicBool::new(false));
+            let paused = Arc::new(AtomicBool::new(false));
+            let wakeups = Arc::new(AtomicU64::new(0));
+            let (state_tx, state_rx) = mpsc::channel();
+            let (worker_stop, worker_paused, worker_wakeups) =
+                (stop.clone(), paused.clone(), wakeups.clone());
+            let worker = thread::spawn(move || -> Result<RecordedSession> {
+                let pacer = WorkerPacer::new(1, false, false);
+                let mut now = 0i64;
+                loop {
+                    worker_wakeups.fetch_add(1, Ordering::Relaxed);
+                    if worker_paused.load(Ordering::Acquire) {
+                        let _ = state_tx.send("paused");
+                        if worker_stop.load(Ordering::Acquire) {
+                            bail!("synthetic stop");
+                        }
+                        if !worker_paused.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        park_wait(pacer.paused_wait());
+                        continue;
+                    }
+                    let _ = state_tx.send("active");
+                    if worker_stop.load(Ordering::Acquire) {
+                        bail!("synthetic stop");
+                    }
+                    if worker_paused.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let wait = pacer.active_wait(now, now, true);
+                    now += 10_000;
+                    park_wait(Some(wait));
+                }
+            });
+            let (sender, _receiver) = mpsc::sync_channel(1);
+            let session = RecordingSession {
+                stop,
+                paused: paused.clone(),
+                finished: Arc::new(AtomicBool::new(false)),
+                directory: dir,
+                worker: Some(worker),
+                events: EventSink {
+                    sender,
+                    clock: Clock {
+                        epoch: 0,
+                        frequency: 1,
+                    },
+                    dropped: Arc::new(AtomicU64::new(0)),
+                    paused,
+                    mouse: false,
+                    keyboard: false,
+                },
+            };
+            (session, state_rx, wakeups)
+        };
+
+        let stop_dir = TestDir::new("unpark-stop")?;
+        let (session, states, wakeups) = spawn_synthetic(stop_dir.path().to_path_buf());
+        assert_eq!(states.recv_timeout(Duration::from_millis(400))?, "active");
+        thread::sleep(Duration::from_millis(15));
+
+        let t = Instant::now();
+        session.set_paused(true);
+        assert_eq!(states.recv_timeout(Duration::from_millis(400))?, "paused");
+        assert!(t.elapsed() < Duration::from_millis(400));
+        thread::sleep(Duration::from_millis(15));
+
+        let t = Instant::now();
+        session.set_paused(false);
+        assert_eq!(states.recv_timeout(Duration::from_millis(400))?, "active");
+        assert!(t.elapsed() < Duration::from_millis(400));
+        thread::sleep(Duration::from_millis(15));
+
+        session.set_paused(true);
+        assert_eq!(states.recv_timeout(Duration::from_millis(400))?, "paused");
+        thread::sleep(Duration::from_millis(15));
+
+        let t = Instant::now();
+        let error = session
+            .stop()
+            .err()
+            .expect("failed worker must report its error");
+        assert_eq!(error.to_string(), "synthetic stop");
+        assert!(t.elapsed() < Duration::from_millis(400));
+        assert!(wakeups.load(Ordering::Relaxed) <= 10);
+
+        let drop_dir = TestDir::new("unpark-drop")?;
+        let (session, states, _) = spawn_synthetic(drop_dir.path().to_path_buf());
+        assert_eq!(states.recv_timeout(Duration::from_millis(400))?, "active");
+        session.set_paused(true);
+        assert_eq!(states.recv_timeout(Duration::from_millis(400))?, "paused");
+        thread::sleep(Duration::from_millis(15));
+
+        let t = Instant::now();
+        drop(session);
+        assert!(t.elapsed() < Duration::from_millis(400));
+        Ok(())
+    }
+
+    #[test]
+    fn capture_frame_delivery_and_error_unpark_active_and_paused_worker() -> Result<()> {
+        use crate::capture_overlay::CaptureStream;
+
+        let sample_frame = |timestamp: i64| {
+            (
+                timestamp,
+                CapturedImage {
+                    width: 1,
+                    height: 1,
+                    pixels: vec![0, 0, 0, 255],
+                },
+            )
+        };
+
+        let paused = Arc::new(AtomicBool::new(false));
+        let wakeups = Arc::new(AtomicU64::new(0));
+        let (pub_tx, pub_rx) = mpsc::sync_channel(1);
+        let (event_tx, event_rx) = mpsc::channel();
+        let (worker_paused, worker_wakeups) = (paused.clone(), wakeups.clone());
+        let worker = thread::spawn(move || -> Result<()> {
+            let (capture, publisher) =
+                CaptureStream::synthetic_for_recorder(thread::current(), worker_paused.clone());
+            pub_tx.send(publisher).expect("send synthetic publisher");
+            let pacer = WorkerPacer::new(1, false, false);
+            let mut has_frame = false;
+            loop {
+                worker_wakeups.fetch_add(1, Ordering::Relaxed);
+                if let Some(error) = capture.take_error() {
+                    bail!("screen capture stopped: {error}");
+                }
+                if worker_paused.load(Ordering::Acquire) {
+                    let _ = capture.latest_timed();
+                    let _ = event_tx.send(("paused", 0));
+                    if !worker_paused.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    park_wait(pacer.paused_wait());
+                    continue;
+                }
+                if let Some((captured_at, _)) = capture.latest_timed() {
+                    has_frame = true;
+                    let _ = event_tx.send(("frame", captured_at));
+                }
+                if worker_paused.load(Ordering::Acquire) {
+                    continue;
+                }
+                let wait = pacer.active_wait(0, 0, has_frame);
+                park_wait(Some(wait));
+            }
+        });
+        let publisher = pub_rx.recv_timeout(Duration::from_millis(400))?;
+        thread::sleep(Duration::from_millis(15));
+
+        let t = Instant::now();
+        publisher.publish_frame(sample_frame(100));
+        assert_eq!(
+            event_rx.recv_timeout(Duration::from_millis(400))?,
+            ("frame", 100)
+        );
+        assert!(t.elapsed() < Duration::from_millis(400));
+        thread::sleep(Duration::from_millis(15));
+
+        let t = Instant::now();
+        publisher.publish_frame(sample_frame(200));
+        assert_eq!(
+            event_rx.recv_timeout(Duration::from_millis(400))?,
+            ("frame", 200)
+        );
+        assert!(t.elapsed() < Duration::from_millis(400));
+        thread::sleep(Duration::from_millis(15));
+
+        // While paused with no audio, new frames must not unpark the worker.
+        paused.store(true, Ordering::Release);
+        worker.thread().unpark();
+        assert_eq!(
+            event_rx.recv_timeout(Duration::from_millis(400))?,
+            ("paused", 0)
+        );
+        thread::sleep(Duration::from_millis(15));
+        let wakeups_while_paused = wakeups.load(Ordering::Relaxed);
+        for ts in [300, 400, 500] {
+            publisher.publish_frame(sample_frame(ts));
+        }
+        thread::sleep(Duration::from_millis(20));
+        assert_eq!(wakeups.load(Ordering::Relaxed), wakeups_while_paused);
+
+        // Capture errors must still unpark the paused worker from infinite park.
+        let t = Instant::now();
+        publisher.publish_error("device lost".into());
+        let error = worker
+            .join()
+            .expect("worker panicked")
+            .expect_err("capture error must stop paused worker");
+        assert_eq!(error.to_string(), "screen capture stopped: device lost");
+        assert!(t.elapsed() < Duration::from_millis(400));
+
+        // Capture errors also unpark an active worker waiting on a long fallback.
+        let active_paused = Arc::new(AtomicBool::new(false));
+        let (active_pub_tx, active_pub_rx) = mpsc::sync_channel(1);
+        let active_worker = thread::spawn(move || -> Result<()> {
+            let (capture, publisher) =
+                CaptureStream::synthetic_for_recorder(thread::current(), active_paused);
+            active_pub_tx
+                .send(publisher)
+                .expect("send active synthetic publisher");
+            let pacer = WorkerPacer::new(1, false, false);
+            loop {
+                if let Some(error) = capture.take_error() {
+                    bail!("screen capture stopped: {error}");
+                }
+                let wait = pacer.active_wait(0, 0, true);
+                park_wait(Some(wait));
+            }
+        });
+        let active_publisher = active_pub_rx.recv_timeout(Duration::from_millis(400))?;
+        thread::sleep(Duration::from_millis(15));
+
+        let t = Instant::now();
+        active_publisher.publish_error("active failure".into());
+        let error = active_worker
+            .join()
+            .expect("active worker panicked")
+            .expect_err("capture error must stop active worker");
+        assert_eq!(error.to_string(), "screen capture stopped: active failure");
+        assert!(t.elapsed() < Duration::from_millis(400));
+        Ok(())
+    }
+
+    #[test]
+    fn event_tracks_skip_disabled_and_quick_files_and_keep_empty_enabled_tracks() -> Result<()> {
+        let pointer = sample_pointer(100);
+        let key = sample_key(200);
+
+        let quick_dir = TestDir::new("tracks-quick")?;
+        let quick_options = RecordingOptions {
+            quick: true,
+            record_mouse: true,
+            record_keyboard: true,
+            ..Default::default()
+        };
+        let quick_tracks = EventTrackConfig::from_options(&quick_options);
+        assert_eq!(
+            quick_tracks,
+            EventTrackConfig {
+                pointer: false,
+                keyboard: false,
+            }
+        );
+        let mut writers = EventTrackWriters::create(quick_dir.path(), quick_tracks)?;
+        assert!(!writers.write(&pointer)?);
+        assert!(!writers.write(&key)?);
+        writers.flush()?;
+        drop(writers);
+        write_session_manifest(quick_dir.path(), &sample_manifest(true), quick_tracks)?;
+        assert!(!quick_dir.path().join("pointer.jsonl").exists());
+        assert!(!quick_dir.path().join("keyboard.jsonl").exists());
+        assert!(read_event_tracks(quick_dir.path())?.events().is_empty());
+
+        let mouse_only_dir = TestDir::new("tracks-mouse-only")?;
+        let mouse_only = EventTrackConfig::from_options(&RecordingOptions {
+            record_mouse: true,
+            record_keyboard: false,
+            quick: false,
+            ..Default::default()
+        });
+        let mut writers = EventTrackWriters::create(mouse_only_dir.path(), mouse_only)?;
+        assert!(writers.write(&pointer)?);
+        assert!(!writers.write(&key)?);
+        writers.flush()?;
+        drop(writers);
+        write_session_manifest(mouse_only_dir.path(), &sample_manifest(false), mouse_only)?;
+        assert!(mouse_only_dir.path().join("pointer.jsonl").exists());
+        assert!(!mouse_only_dir.path().join("keyboard.jsonl").exists());
+        let timeline = read_event_tracks(mouse_only_dir.path())?;
+        assert_eq!(timeline.events().len(), 1);
+        assert_eq!(timeline.events()[0].event, pointer.event);
+
+        let empty_key_dir = TestDir::new("tracks-empty-key")?;
+        let key_only = EventTrackConfig::from_options(&RecordingOptions {
+            record_mouse: false,
+            record_keyboard: true,
+            quick: false,
+            ..Default::default()
+        });
+        let mut writers = EventTrackWriters::create(empty_key_dir.path(), key_only)?;
+        writers.flush()?;
+        drop(writers);
+        write_session_manifest(empty_key_dir.path(), &sample_manifest(false), key_only)?;
+        assert!(!empty_key_dir.path().join("pointer.jsonl").exists());
+        assert!(empty_key_dir.path().join("keyboard.jsonl").exists());
+        assert!(read_event_tracks(empty_key_dir.path())?.events().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn read_event_tracks_keeps_legacy_compat_and_rejects_missing_corrupt_or_locked_files()
+    -> Result<()> {
+        let pointer = sample_pointer(100);
+        let key = sample_key(200);
+        let both = EventTrackConfig {
+            pointer: true,
+            keyboard: true,
+        };
+
+        // Legacy session.json without track flags still requires and loads both tracks.
+        let legacy_dir = TestDir::new("tracks-legacy")?;
+        let mut writers = EventTrackWriters::create(legacy_dir.path(), both)?;
+        assert!(writers.write(&pointer)?);
+        assert!(writers.write(&key)?);
+        writers.flush()?;
+        drop(writers);
+        serde_json::to_writer_pretty(
+            File::create(legacy_dir.path().join("session.json"))?,
+            &sample_manifest(false),
+        )?;
+        assert_eq!(read_event_tracks(legacy_dir.path())?.events().len(), 2);
+
+        // Missing file in a legacy session must not be silently ignored.
+        fs::remove_file(legacy_dir.path().join("keyboard.jsonl"))?;
+        assert!(read_event_tracks(legacy_dir.path()).is_err());
+
+        // Legacy directory without session.json loads both tracks, and fails if one disappears.
+        let no_manifest_dir = TestDir::new("tracks-no-manifest")?;
+        let mut writers = EventTrackWriters::create(no_manifest_dir.path(), both)?;
+        assert!(writers.write(&pointer)?);
+        assert!(writers.write(&key)?);
+        writers.flush()?;
+        drop(writers);
+        assert_eq!(read_event_tracks(no_manifest_dir.path())?.events().len(), 2);
+        fs::remove_file(no_manifest_dir.path().join("keyboard.jsonl"))?;
+        assert!(read_event_tracks(no_manifest_dir.path()).is_err());
+
+        // Missing enabled track in a new session must fail.
+        let missing_enabled_dir = TestDir::new("tracks-missing-enabled")?;
+        write_session_manifest(
+            missing_enabled_dir.path(),
+            &sample_manifest(false),
+            EventTrackConfig {
+                pointer: true,
+                keyboard: false,
+            },
+        )?;
+        assert!(read_event_tracks(missing_enabled_dir.path()).is_err());
+
+        // Corrupted track jsonl must fail.
+        let corrupt_track_dir = TestDir::new("tracks-corrupt-jsonl")?;
+        fs::write(corrupt_track_dir.path().join("pointer.jsonl"), "{corrupt\n")?;
+        write_session_manifest(
+            corrupt_track_dir.path(),
+            &sample_manifest(false),
+            EventTrackConfig {
+                pointer: true,
+                keyboard: false,
+            },
+        )?;
+        assert!(read_event_tracks(corrupt_track_dir.path()).is_err());
+
+        // Corrupted session.json must fail.
+        let corrupt_manifest_dir = TestDir::new("tracks-corrupt-manifest")?;
+        fs::write(corrupt_manifest_dir.path().join("session.json"), "{broken")?;
+        assert!(read_event_tracks(corrupt_manifest_dir.path()).is_err());
+
+        // Unreadable / exclusively locked track or manifest must fail.
+        let locked_dir = TestDir::new("tracks-locked")?;
+        let mouse_only = EventTrackConfig {
+            pointer: true,
+            keyboard: false,
+        };
+        let mut writers = EventTrackWriters::create(locked_dir.path(), mouse_only)?;
+        assert!(writers.write(&pointer)?);
+        writers.flush()?;
+        drop(writers);
+        write_session_manifest(locked_dir.path(), &sample_manifest(false), mouse_only)?;
+
+        let lock_pointer = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(locked_dir.path().join("pointer.jsonl"))?;
+        assert!(read_event_tracks(locked_dir.path()).is_err());
+        drop(lock_pointer);
+
+        let lock_manifest = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(locked_dir.path().join("session.json"))?;
+        assert!(read_event_tracks(locked_dir.path()).is_err());
+        drop(lock_manifest);
         Ok(())
     }
 }
