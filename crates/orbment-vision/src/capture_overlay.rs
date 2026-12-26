@@ -5483,6 +5483,980 @@ fn draw_pixel_label(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecordingControl {
+    SystemAudio,
+    Microphone,
+    Format,
+    Begin,
+    Pause,
+    Stop,
+    Cancel,
+}
+
+struct RecordingToolbarLayout {
+    scale: f64,
+    card: Rect,
+    status: Rect,
+    buttons: Vec<(Rect, RecordingControl)>,
+    separators: Vec<f64>,
+}
+
+fn recording_tooltip_bounds(
+    text: &tiny_skia::Pixmap,
+    button: Rect,
+    card: Rect,
+    scale: f64,
+    work: Rect,
+) -> Rect {
+    let mut bounds = tooltip_bounds(
+        text,
+        Point {
+            x: button.x + button.width / 2.,
+            y: card.y,
+        },
+        scale,
+        work,
+    );
+    if card.y - bounds.height - 6. * scale < work.y + 4. * scale {
+        bounds.y = card.y + card.height + 6. * scale;
+    }
+    bounds
+}
+
+struct RecordingHudState {
+    region: Rect,
+    work: Rect,
+    scale: f64,
+    frame: HWND,
+    toolbar: HWND,
+    system_audio: bool,
+    microphone: bool,
+    encode_format: u32,
+    active: bool,
+    pending: bool,
+    closed: bool,
+    started: Option<Instant>,
+    pause_started: Option<Instant>,
+    paused_elapsed: Duration,
+    position: Option<Point>,
+    drag: Option<(POINT, Point)>,
+    pressed: Option<RecordingControl>,
+    hovered: Option<RecordingControl>,
+    card: Rect,
+    buttons: Vec<(Rect, RecordingControl)>,
+    events: Vec<crate::VisionEvent>,
+    wake: Option<isize>,
+}
+
+pub(crate) struct RecordingHud {
+    state: Box<RefCell<RecordingHudState>>,
+}
+
+impl RecordingHud {
+    pub(crate) fn new(
+        region: Rect,
+        system_audio: bool,
+        microphone: bool,
+        encode_format: u32,
+        wake: Option<isize>,
+    ) -> Result<Self> {
+        let region = region.validate()?;
+        ensure!(
+            region.width >= 2. && region.height >= 2.,
+            "Recording region is too small"
+        );
+        ensure!(
+            encode_format <= 2,
+            "Recording format must be MP4, GIF or WebP"
+        );
+        let displays = monitors()?;
+        let monitor = displays
+            .iter()
+            .max_by(|a, b| {
+                let overlap = |m: &Monitor| {
+                    region
+                        .intersection(m.bounds)
+                        .map_or(0., |r| r.width * r.height)
+                };
+                overlap(a).total_cmp(&overlap(b))
+            })
+            .context("No recording monitor")?;
+        ensure!(
+            region.intersection(monitor.bounds).is_some(),
+            "Recording region is off-screen"
+        );
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe {
+            ensure!(
+                GetMonitorInfoW(HMONITOR(monitor.handle as *mut _), &mut info).as_bool(),
+                "Cannot read recording monitor"
+            );
+        }
+        let hud = Self {
+            state: Box::new(RefCell::new(RecordingHudState {
+                region,
+                work: rectangle(info.rcWork),
+                scale: (f64::from(monitor.dpi) / 96.).max(1.25),
+                frame: HWND::default(),
+                toolbar: HWND::default(),
+                system_audio,
+                microphone,
+                encode_format,
+                active: false,
+                pending: false,
+                closed: false,
+                started: None,
+                pause_started: None,
+                paused_elapsed: Duration::ZERO,
+                position: None,
+                drag: None,
+                pressed: None,
+                hovered: None,
+                card: Rect::default(),
+                buttons: Vec::new(),
+                events: Vec::new(),
+                wake,
+            })),
+        };
+        unsafe {
+            let previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let creation = (|| -> Result<()> {
+                let instance = GetModuleHandleW(None)?;
+                RegisterClassW(&WNDCLASSW {
+                    lpfnWndProc: Some(recording_hud_proc),
+                    hInstance: instance.into(),
+                    hCursor: LoadCursorW(None, IDC_ARROW)?,
+                    lpszClassName: w!("OrbmentRecordingHud"),
+                    ..Default::default()
+                });
+                for is_frame in [true, false] {
+                    let hwnd = CreateWindowExW(
+                        WS_EX_LAYERED
+                            | WS_EX_TOPMOST
+                            | WS_EX_TOOLWINDOW
+                            | if is_frame {
+                                WS_EX_TRANSPARENT | WS_EX_NOACTIVATE
+                            } else {
+                                WINDOW_EX_STYLE(0)
+                            },
+                        w!("OrbmentRecordingHud"),
+                        if is_frame {
+                            w!("Orbment Recording Region")
+                        } else {
+                            w!("Orbment Recording Controls")
+                        },
+                        WS_POPUP,
+                        region.x as i32,
+                        region.y as i32,
+                        1,
+                        1,
+                        None,
+                        None,
+                        Some(instance.into()),
+                        None,
+                    )?;
+                    {
+                        let mut state = hud.state.borrow_mut();
+                        if is_frame {
+                            state.frame = hwnd;
+                        } else {
+                            state.toolbar = hwnd;
+                        }
+                    }
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, &*hud.state as *const _ as isize);
+                    SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)?;
+                }
+                {
+                    let mut state = hud.state.borrow_mut();
+                    state.draw_frame()?;
+                    state.draw_toolbar()?;
+                    ensure!(
+                        SetTimer(Some(state.toolbar), 1, 250, None) != 0,
+                        "Cannot start recording HUD timer"
+                    );
+                }
+                for hwnd in hud.handles() {
+                    let _ = ShowWindow(HWND(hwnd as *mut _), SW_SHOWNOACTIVATE);
+                }
+                Ok(())
+            })();
+            SetThreadDpiAwarenessContext(previous);
+            creation?;
+        }
+        Ok(hud)
+    }
+    pub(crate) fn handles(&self) -> [isize; 2] {
+        let state = self.state.borrow();
+        [state.frame.0 as isize, state.toolbar.0 as isize]
+    }
+    pub(crate) fn set_wake_hwnd(&mut self, hwnd: isize) {
+        self.state.borrow_mut().wake = Some(hwnd);
+    }
+    pub(crate) fn set_active(&mut self, active: bool) {
+        let mut state = self.state.borrow_mut();
+        let changed = state.active != active;
+        if changed {
+            state.started = active.then(Instant::now);
+            state.pause_started = None;
+            state.paused_elapsed = Duration::ZERO;
+            state.cancel_pointer();
+            state.hovered = None;
+        }
+        state.active = active;
+        state.pending = false;
+        if let Err(error) = state.draw_frame().and_then(|_| state.draw_toolbar()) {
+            state.emit(crate::VisionEvent::Error(format!(
+                "Recording controls: {error:#}"
+            )));
+        }
+        let toolbar = state.toolbar;
+        drop(state);
+        if changed {
+            unsafe {
+                if GetCapture() == toolbar {
+                    let _ = ReleaseCapture();
+                }
+            }
+        }
+    }
+    pub(crate) fn poll(&mut self) -> Vec<crate::VisionEvent> {
+        std::mem::take(&mut self.state.borrow_mut().events)
+    }
+    pub(crate) fn closed(&self) -> bool {
+        self.state.borrow().closed
+    }
+}
+
+impl Drop for RecordingHud {
+    fn drop(&mut self) {
+        for handle in self.handles() {
+            let hwnd = HWND(handle as *mut _);
+            if !hwnd.is_invalid() {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), 1);
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
+        }
+    }
+}
+
+impl RecordingHudState {
+    fn emit(&mut self, event: crate::VisionEvent) {
+        self.events.push(event);
+        if let Some(wake) = self.wake {
+            orbment_ui::wake(HWND(wake as *mut _));
+        }
+    }
+    fn elapsed(&self) -> Duration {
+        self.started.map_or(Duration::ZERO, |start| {
+            self.pause_started
+                .unwrap_or_else(Instant::now)
+                .saturating_duration_since(start)
+                .saturating_sub(self.paused_elapsed)
+        })
+    }
+    fn draw_frame(&self) -> Result<()> {
+        let width = self.region.width.ceil() as u32 + 8;
+        let height = self.region.height.ceil() as u32 + 8;
+        let color = if self.active { 0xfff5222d } else { 0xff1677ff };
+        let mut ui = UiCanvas::new(width, height)?;
+        let desktop = virtual_desktop();
+        let origin = Point {
+            x: self.region.x.floor() - 4.,
+            y: self.region.y.floor() - 4.,
+        };
+        // Keep the border visible even when a selection touches the desktop edge.
+        let left = 2f64.max(desktop.x - origin.x + 2.);
+        let top = 2f64.max(desktop.y - origin.y + 2.);
+        let right = (f64::from(width) - 2.).min(desktop.x + desktop.width - origin.x - 2.);
+        let bottom = (f64::from(height) - 2.).min(desktop.y + desktop.height - origin.y - 2.);
+        ui.rounded(
+            ui_rect(left, top, right - left, bottom - top),
+            0.,
+            color,
+            Some(3.),
+        );
+        let length = (22. * self.scale).min((right - left).min(bottom - top).max(0.) / 2.);
+        for (x, y, dx, dy) in [
+            (left, top, 1., 1.),
+            (right, top, -1., 1.),
+            (left, bottom, 1., -1.),
+            (right, bottom, -1., -1.),
+        ] {
+            ui.line(
+                &[(x, y + length * dy), (x, y), (x + length * dx, y)],
+                color,
+                4.,
+            );
+        }
+        unsafe {
+            SetWindowPos(
+                self.frame,
+                Some(HWND_TOPMOST),
+                self.region.x.floor() as i32 - 4,
+                self.region.y.floor() as i32 - 4,
+                width as i32,
+                height as i32,
+                SWP_NOACTIVATE,
+            )?;
+        }
+        ui.present_layered(self.frame)
+    }
+    fn draw_toolbar(&mut self) -> Result<()> {
+        let mut monitor = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe {
+            let dpi = GetDpiForWindow(self.toolbar);
+            if dpi != 0 {
+                self.scale = (f64::from(dpi) / 96.).max(1.25);
+            }
+            if GetMonitorInfoW(
+                MonitorFromWindow(self.toolbar, MONITOR_DEFAULTTONEAREST),
+                &mut monitor,
+            )
+            .as_bool()
+            {
+                self.work = rectangle(monitor.rcWork);
+            }
+        }
+        let (ui, bounds) = self.toolbar_canvas()?;
+        unsafe {
+            SetWindowPos(
+                self.toolbar,
+                Some(HWND_TOPMOST),
+                bounds.x as i32,
+                bounds.y as i32,
+                bounds.width as i32,
+                bounds.height as i32,
+                SWP_NOACTIVATE,
+            )?;
+        }
+        ui.present_layered(self.toolbar)
+    }
+    fn toolbar_layout(&self, status_width: f64) -> RecordingToolbarLayout {
+        let controls: &[RecordingControl] = if self.active {
+            &[
+                RecordingControl::Pause,
+                RecordingControl::Stop,
+                RecordingControl::Cancel,
+            ]
+        } else {
+            &[
+                RecordingControl::SystemAudio,
+                RecordingControl::Microphone,
+                RecordingControl::Format,
+                RecordingControl::Begin,
+                RecordingControl::Cancel,
+            ]
+        };
+        let logical_status = (status_width / self.scale + 40.).max(104.);
+        // Preserve DPI-sized controls when wrapping suffices; compact only on tiny work areas.
+        let mut s = self.scale.min(self.work.width / 80.);
+        let (status_width, width, height, mut buttons, mut separators) = loop {
+            let available = self.work.width - 8. * s;
+            let status_width = (logical_status * s).min(available - 12. * s);
+            let mut x = 6. * s + status_width + 16. * s;
+            let mut separators = vec![x - 8. * s];
+            let mut buttons = Vec::new();
+            for &control in controls {
+                if control == RecordingControl::Begin {
+                    separators.push(x + 4. * s);
+                    x += 12. * s;
+                }
+                let width = if control == RecordingControl::Format {
+                    56. * s
+                } else {
+                    40. * s
+                };
+                buttons.push((ui_rect(x, 6. * s, width, 40. * s), control));
+                x += width + 4. * s;
+            }
+            let (width, height) = if x + 2. * s <= available {
+                (x + 2. * s, 52. * s)
+            } else {
+                separators.clear();
+                let mut x = 6. * s;
+                let mut y = 50. * s;
+                let mut width = status_width + 12. * s;
+                for (button, _) in &mut buttons {
+                    if x + button.width + 6. * s > available {
+                        x = 6. * s;
+                        y += 44. * s;
+                    }
+                    button.x = x;
+                    button.y = y;
+                    x += button.width + 4. * s;
+                    width = width.max(x + 2. * s);
+                }
+                (width, y + 46. * s)
+            };
+            if height + 8. * s <= self.work.height {
+                break (status_width, width, height, buttons, separators);
+            }
+            s *= 0.99 * self.work.height / (height + 8. * s);
+        };
+        let preferred = self.position.unwrap_or_else(|| {
+            let below = self.region.y + self.region.height + 10. * s;
+            Point {
+                x: self.region.x + self.region.width - width,
+                y: if below + height <= self.work.y + self.work.height {
+                    below
+                } else if self.region.y - height - 10. * s >= self.work.y {
+                    self.region.y - height - 10. * s
+                } else {
+                    self.work.y + self.work.height - height
+                },
+            }
+        });
+        let origin = Point {
+            x: preferred.x.clamp(
+                self.work.x + 4. * s,
+                (self.work.x + self.work.width - width - 4. * s).max(self.work.x + 4. * s),
+            ),
+            y: preferred.y.clamp(
+                self.work.y + 4. * s,
+                (self.work.y + self.work.height - height - 4. * s).max(self.work.y + 4. * s),
+            ),
+        };
+        for (rect, _) in &mut buttons {
+            rect.x += origin.x;
+            rect.y += origin.y;
+        }
+        for x in &mut separators {
+            *x += origin.x;
+        }
+        RecordingToolbarLayout {
+            scale: s,
+            card: ui_rect(origin.x, origin.y, width, height),
+            status: ui_rect(origin.x + 6. * s, origin.y + 10. * s, status_width, 32. * s),
+            buttons,
+            separators,
+        }
+    }
+    fn control_title(&self, control: RecordingControl) -> String {
+        match control {
+            RecordingControl::SystemAudio if self.system_audio => "系统声音: 已开启".into(),
+            RecordingControl::SystemAudio => "系统声音: 已关闭".into(),
+            RecordingControl::Microphone if self.microphone => "麦克风: 已开启".into(),
+            RecordingControl::Microphone => "麦克风: 已关闭".into(),
+            RecordingControl::Format => format!(
+                "导出格式: {} (点击切换)",
+                ["MP4", "GIF", "WebP"][self.encode_format as usize],
+            ),
+            RecordingControl::Begin if self.pending => "正在准备…".into(),
+            RecordingControl::Begin => "开始区域录屏".into(),
+            RecordingControl::Pause if self.pause_started.is_some() => "继续录屏".into(),
+            RecordingControl::Pause => "暂停录屏".into(),
+            RecordingControl::Stop if self.pending => "正在保存…".into(),
+            RecordingControl::Stop => "完成并保存录屏".into(),
+            RecordingControl::Cancel => "取消录屏 (Esc)".into(),
+        }
+    }
+    fn control_enabled(&self, control: RecordingControl) -> bool {
+        !self.closed
+            && (!self.pending || control == RecordingControl::Cancel)
+            && match control {
+                RecordingControl::Pause | RecordingControl::Stop => self.active,
+                RecordingControl::Cancel => true,
+                _ => !self.active,
+            }
+    }
+    fn control_at(&self, point: Point) -> Option<RecordingControl> {
+        self.buttons
+            .iter()
+            .find(|(rect, _)| rect.contains(point))
+            .map(|(_, control)| *control)
+    }
+    fn press_control(&mut self, point: Point) {
+        self.pressed = self
+            .control_at(point)
+            .filter(|control| self.control_enabled(*control));
+        self.hovered = self.control_at(point);
+    }
+    fn release_control(&mut self, point: Point) -> Option<RecordingControl> {
+        self.drag = None;
+        self.pressed.take().filter(|control| {
+            self.control_at(point) == Some(*control) && self.control_enabled(*control)
+        })
+    }
+    fn cancel_pointer(&mut self) -> bool {
+        let dragging = self.drag.take().is_some();
+        let pressing = self.pressed.take().is_some();
+        dragging || pressing
+    }
+    fn toolbar_canvas(&mut self) -> Result<(UiCanvas, Rect)> {
+        let s = self.scale;
+        let label = if self.active {
+            let seconds = self.elapsed().as_secs();
+            format!("{:02}:{:02}", seconds / 60, seconds % 60)
+        } else {
+            format!(
+                "{} × {} px",
+                self.region.width as u32, self.region.height as u32
+            )
+        };
+        let text = render_ui_text(&label, 15. * s, true, 0xff1e293b)?;
+        let layout = self.toolbar_layout(f64::from(text.width()));
+        let s = layout.scale;
+        let label_scale =
+            ((layout.status.width - 30. * s) / f64::from(text.width())).min(s / self.scale);
+        let text = render_ui_text(&label, 15. * self.scale * label_scale, true, 0xff1e293b)?;
+        if self.position.is_some() {
+            self.position = Some(Point {
+                x: layout.card.x,
+                y: layout.card.y,
+            });
+        }
+        let mut parts = vec![layout.card];
+        let mut tooltips = Vec::new();
+        for &(button, control) in &layout.buttons {
+            let text = render_ui_text(&self.control_title(control), 16. * s, true, 0xffffffff)?;
+            let bounds = recording_tooltip_bounds(&text, button, layout.card, s, self.work);
+            parts.push(bounds);
+            tooltips.push((control, text, bounds));
+        }
+        // Reserve every tooltip even when idle, so hover never moves the window or its hit targets.
+        let bounds = local_canvas_bounds(&parts, self.work, 6. * s)
+            .context("Recording toolbar is outside its monitor")?;
+        let offset = |r: Rect| ui_rect(r.x - bounds.x, r.y - bounds.y, r.width, r.height);
+        let mut ui = UiCanvas::new(bounds.width as u32, bounds.height as u32)?;
+        self.card = offset(layout.card);
+        ui.panel_scaled(self.card, 10. * s, s);
+        let status = offset(layout.status);
+        ui.rounded(status, 7. * s, 0xffe2e8f0, None);
+        let radius = if self.active && self.pause_started.is_none() {
+            (4. + 0.8 * (self.elapsed().as_secs_f64() * std::f64::consts::PI).sin()) * s
+        } else {
+            4. * s
+        };
+        ui.circle(
+            status.x + 13. * s,
+            status.y + status.height / 2.,
+            radius,
+            if !self.active {
+                0xff1677ff
+            } else if self.pause_started.is_some() {
+                0xfff59e0b
+            } else {
+                0xfff5222d
+            },
+            None,
+        );
+        ui.centered(
+            &text,
+            ui_rect(
+                status.x + 24. * s,
+                status.y,
+                status.width - 30. * s,
+                status.height,
+            ),
+        );
+        for x in layout.separators {
+            ui.line(
+                &[
+                    (x - bounds.x, self.card.y + 14. * s),
+                    (x - bounds.x, self.card.y + 38. * s),
+                ],
+                0xffcbd5e1,
+                s as f32,
+            );
+        }
+        self.buttons = layout
+            .buttons
+            .iter()
+            .map(|&(r, c)| (offset(r), c))
+            .collect();
+        for &(cell, control) in &self.buttons {
+            let enabled = self.control_enabled(control);
+            let selected = match control {
+                RecordingControl::SystemAudio => self.system_audio,
+                RecordingControl::Microphone => self.microphone,
+                RecordingControl::Stop => true,
+                RecordingControl::Pause => self.pause_started.is_some(),
+                _ => false,
+            };
+            let hovered = self.hovered == Some(control);
+            let background = if enabled && hovered && self.pressed == Some(control) {
+                Some(0xffcbd5e1)
+            } else if enabled && hovered {
+                Some(0xffe2e8f0)
+            } else if control == RecordingControl::Begin {
+                Some(0xfffee2e2)
+            } else if selected {
+                Some(0xffdbeafe)
+            } else if control == RecordingControl::Format {
+                Some(0xffe2e8f0)
+            } else {
+                None
+            };
+            if let Some(color) = background {
+                let background_rect = if control == RecordingControl::Format {
+                    ui_rect(cell.x, cell.y + 2. * s, cell.width, 36. * s)
+                } else {
+                    cell
+                };
+                ui.rounded(background_rect, 6. * s, color, None);
+            }
+            let color = if !enabled {
+                0xffcbd5e1
+            } else if control == RecordingControl::Begin {
+                0xfff5222d
+            } else if selected {
+                0xff1677ff
+            } else {
+                0xff334155
+            };
+            if control == RecordingControl::Format {
+                ui.centered(
+                    &render_ui_text(
+                        ["MP4", "GIF", "WebP"][self.encode_format as usize],
+                        14. * s,
+                        true,
+                        if enabled { 0xff1e293b } else { 0xff94a3b8 },
+                    )?,
+                    cell,
+                );
+            } else {
+                self.control_icon(&mut ui, control, cell.x + 8. * s, cell.y + 8. * s, color, s);
+            }
+        }
+        if let Some((_, text, rect)) = tooltips
+            .iter()
+            .find(|(control, _, _)| self.hovered == Some(*control))
+            && self.drag.is_none()
+        {
+            ui.tooltip_box(text, offset(*rect), s);
+        }
+        Ok((ui, bounds))
+    }
+    fn control_icon(
+        &self,
+        ui: &mut UiCanvas,
+        action: RecordingControl,
+        x: f64,
+        y: f64,
+        color: u32,
+        s: f64,
+    ) {
+        let line = |ui: &mut UiCanvas, points: &[(f64, f64)]| {
+            ui.line(
+                &points
+                    .iter()
+                    .map(|(a, b)| (x + a * s, y + b * s))
+                    .collect::<Vec<_>>(),
+                color,
+                2.1 * s as f32,
+            );
+        };
+        match action {
+            RecordingControl::Begin => ui.circle(x + 12. * s, y + 12. * s, 7. * s, color, None),
+            RecordingControl::Cancel => ui.icon_scaled(ToolbarIcon::Cancel, x, y, s, color),
+            RecordingControl::Stop => ui.rounded(
+                ui_rect(x + 5. * s, y + 5. * s, 14. * s, 14. * s),
+                2. * s,
+                color,
+                None,
+            ),
+            RecordingControl::Pause if self.pause_started.is_some() => {
+                let mut path = tiny_skia::PathBuilder::new();
+                path.move_to((x + 7. * s) as f32, (y + 4. * s) as f32);
+                path.line_to((x + 20. * s) as f32, (y + 12. * s) as f32);
+                path.line_to((x + 7. * s) as f32, (y + 20. * s) as f32);
+                path.close();
+                if let Some(path) = path.finish() {
+                    ui.path(path, color, None);
+                }
+            }
+            RecordingControl::Pause => {
+                for dx in [6., 14.] {
+                    ui.rounded(
+                        ui_rect(x + dx * s, y + 5. * s, 4. * s, 14. * s),
+                        s,
+                        color,
+                        None,
+                    );
+                }
+            }
+            RecordingControl::SystemAudio => {
+                line(
+                    ui,
+                    &[
+                        (3., 9.),
+                        (7., 9.),
+                        (12., 5.),
+                        (12., 19.),
+                        (7., 15.),
+                        (3., 15.),
+                        (3., 9.),
+                    ],
+                );
+                if self.system_audio {
+                    line(ui, &[(16., 8.), (18., 12.), (16., 16.)]);
+                    line(ui, &[(19., 5.), (22., 12.), (19., 19.)]);
+                } else {
+                    line(ui, &[(3., 3.), (21., 21.)]);
+                }
+            }
+            RecordingControl::Microphone => {
+                ui.rounded(
+                    ui_rect(x + 9. * s, y + 3. * s, 6. * s, 12. * s),
+                    3. * s,
+                    color,
+                    Some(2.1 * s as f32),
+                );
+                line(
+                    ui,
+                    &[(5., 11.), (6., 16.), (12., 19.), (18., 16.), (19., 11.)],
+                );
+                line(ui, &[(12., 19.), (12., 22.)]);
+                if !self.microphone {
+                    line(ui, &[(3., 3.), (21., 21.)]);
+                }
+            }
+            RecordingControl::Format => {}
+        }
+    }
+    fn activate(&mut self, control: RecordingControl) -> Result<()> {
+        if !self.control_enabled(control) {
+            return Ok(());
+        }
+        match control {
+            RecordingControl::SystemAudio => self.system_audio = !self.system_audio,
+            RecordingControl::Microphone => self.microphone = !self.microphone,
+            RecordingControl::Format => self.encode_format = (self.encode_format + 1) % 3,
+            RecordingControl::Begin => {
+                self.pending = true;
+                self.emit(crate::VisionEvent::RecordBegin {
+                    region: self.region,
+                    system_audio: self.system_audio,
+                    microphone: self.microphone,
+                    encode_format: self.encode_format,
+                });
+            }
+            RecordingControl::Pause => {
+                if let Some(start) = self.pause_started.take() {
+                    self.paused_elapsed += start.elapsed();
+                } else {
+                    self.pause_started = Some(Instant::now());
+                }
+                self.emit(crate::VisionEvent::RecordPause(
+                    self.pause_started.is_some(),
+                ));
+            }
+            RecordingControl::Stop => {
+                self.pending = true;
+                self.emit(crate::VisionEvent::RecordStop);
+            }
+            RecordingControl::Cancel => {
+                self.closed = true;
+                self.cancel_pointer();
+                self.hovered = None;
+                self.emit(crate::VisionEvent::RecordCancel);
+                unsafe {
+                    let _ = KillTimer(Some(self.toolbar), 1);
+                    let _ = ShowWindow(self.frame, SW_HIDE);
+                    let _ = ShowWindow(self.toolbar, SW_HIDE);
+                }
+                return Ok(());
+            }
+        }
+        self.draw_toolbar()
+    }
+}
+
+unsafe extern "system" fn recording_hud_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<RecordingHudState>;
+        if ptr.is_null() {
+            return DefWindowProcW(hwnd, message, wparam, lparam);
+        }
+        let Ok(mut state) = (*ptr).try_borrow_mut() else {
+            return DefWindowProcW(hwnd, message, wparam, lparam);
+        };
+        if hwnd == state.frame {
+            return match message {
+                WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+                WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+                _ => DefWindowProcW(hwnd, message, wparam, lparam),
+            };
+        }
+        if state.closed {
+            drop(state);
+            return DefWindowProcW(hwnd, message, wparam, lparam);
+        }
+        if message == WM_NCHITTEST {
+            let mut point = POINT {
+                x: lparam.0 as u16 as i16 as i32,
+                y: (lparam.0 >> 16) as u16 as i16 as i32,
+            };
+            let _ = ScreenToClient(hwnd, &mut point);
+            return LRESULT(
+                if state.card.contains(Point {
+                    x: f64::from(point.x),
+                    y: f64::from(point.y),
+                }) {
+                    HTCLIENT as isize
+                } else {
+                    HTTRANSPARENT as isize
+                },
+            );
+        }
+        let point = Point {
+            x: (lparam.0 as u16 as i16) as f64,
+            y: ((lparam.0 >> 16) as u16 as i16) as f64,
+        };
+        let mut release_capture = false;
+        let result = (|| -> Result<bool> {
+            match message {
+                WM_TIMER if wparam.0 == 1 => {
+                    if !state.closed {
+                        state.draw_toolbar()?;
+                    }
+                }
+                WM_PAINT => {
+                    let mut paint = PAINTSTRUCT::default();
+                    BeginPaint(hwnd, &mut paint);
+                    let result = state.draw_toolbar();
+                    let _ = EndPaint(hwnd, &paint);
+                    result?;
+                }
+                WM_LBUTTONDOWN => {
+                    if !state.card.contains(point) {
+                        return Ok(true);
+                    }
+                    let _ = SetForegroundWindow(hwnd);
+                    let _ = SetFocus(Some(hwnd));
+                    state.press_control(point);
+                    if state.control_at(point).is_none() {
+                        let mut cursor = POINT::default();
+                        let mut rect = RECT::default();
+                        GetCursorPos(&mut cursor)?;
+                        GetWindowRect(hwnd, &mut rect)?;
+                        state.drag = Some((
+                            cursor,
+                            Point {
+                                x: f64::from(rect.left) + state.card.x,
+                                y: f64::from(rect.top) + state.card.y,
+                            },
+                        ));
+                    }
+                    SetCapture(hwnd);
+                    state.draw_toolbar()?;
+                }
+                WM_MOUSEMOVE => {
+                    let mut track = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut track);
+                    if let Some((start, origin)) = state.drag {
+                        let mut cursor = POINT::default();
+                        GetCursorPos(&mut cursor)?;
+                        let position = Point {
+                            x: origin.x + f64::from(cursor.x - start.x),
+                            y: origin.y + f64::from(cursor.y - start.y),
+                        };
+                        state.position = Some(position);
+                        SetWindowPos(
+                            hwnd,
+                            None,
+                            (position.x - state.card.x).round() as i32,
+                            (position.y - state.card.y).round() as i32,
+                            0,
+                            0,
+                            SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
+                        )?;
+                        state.hovered = None;
+                        state.draw_toolbar()?;
+                    } else {
+                        let hovered = state.control_at(point);
+                        if hovered != state.hovered {
+                            state.hovered = hovered;
+                            state.draw_toolbar()?;
+                        }
+                    }
+                }
+                WM_MOUSELEAVE => {
+                    if state.hovered.take().is_some() {
+                        state.draw_toolbar()?;
+                    }
+                }
+                WM_SETCURSOR => {
+                    let cursor = if state
+                        .hovered
+                        .is_some_and(|control| state.control_enabled(control))
+                    {
+                        IDC_HAND
+                    } else {
+                        IDC_ARROW
+                    };
+                    SetCursor(Some(LoadCursorW(None, cursor)?));
+                }
+                WM_LBUTTONUP => {
+                    release_capture = true;
+                    if let Some(action) = state.release_control(point) {
+                        state.activate(action)?;
+                    } else {
+                        state.draw_toolbar()?;
+                    }
+                }
+                WM_CANCELMODE | WM_CAPTURECHANGED => {
+                    let changed = state.cancel_pointer();
+                    release_capture = message == WM_CANCELMODE;
+                    if changed {
+                        state.draw_toolbar()?;
+                    }
+                }
+                WM_KEYDOWN if wparam.0 == VK_ESCAPE.0 as usize => {
+                    release_capture = true;
+                    state.activate(RecordingControl::Cancel)?;
+                }
+                WM_CLOSE => {
+                    release_capture = true;
+                    state.activate(RecordingControl::Cancel)?;
+                }
+                WM_ERASEBKGND | WM_MOUSEACTIVATE => {}
+                _ => return Ok(false),
+            }
+            Ok(true)
+        })();
+        let handled = match result {
+            Ok(handled) => handled,
+            Err(error) => {
+                state.emit(crate::VisionEvent::Error(format!(
+                    "Recording controls: {error:#}"
+                )));
+                true
+            }
+        };
+        drop(state);
+        if release_capture && GetCapture() == hwnd {
+            let _ = ReleaseCapture();
+        }
+        match message {
+            WM_MOUSEACTIVATE => LRESULT(MA_ACTIVATE as isize),
+            WM_ERASEBKGND => LRESULT(1),
+            _ if handled => LRESULT(0),
+            _ => DefWindowProcW(hwnd, message, wparam, lparam),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7891,979 +8865,5 @@ mod tests {
         assert!(tip_rect.intersection(layout.more.unwrap()).is_none());
         assert!(tip_rect.intersection(layout.properties).is_none());
         Ok(())
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RecordingControl {
-    SystemAudio,
-    Microphone,
-    Format,
-    Begin,
-    Pause,
-    Stop,
-    Cancel,
-}
-
-struct RecordingToolbarLayout {
-    scale: f64,
-    card: Rect,
-    status: Rect,
-    buttons: Vec<(Rect, RecordingControl)>,
-    separators: Vec<f64>,
-}
-
-fn recording_tooltip_bounds(
-    text: &tiny_skia::Pixmap,
-    button: Rect,
-    card: Rect,
-    scale: f64,
-    work: Rect,
-) -> Rect {
-    let mut bounds = tooltip_bounds(
-        text,
-        Point {
-            x: button.x + button.width / 2.,
-            y: card.y,
-        },
-        scale,
-        work,
-    );
-    if card.y - bounds.height - 6. * scale < work.y + 4. * scale {
-        bounds.y = card.y + card.height + 6. * scale;
-    }
-    bounds
-}
-
-struct RecordingHudState {
-    region: Rect,
-    work: Rect,
-    scale: f64,
-    frame: HWND,
-    toolbar: HWND,
-    system_audio: bool,
-    microphone: bool,
-    encode_format: u32,
-    active: bool,
-    pending: bool,
-    closed: bool,
-    started: Option<Instant>,
-    pause_started: Option<Instant>,
-    paused_elapsed: Duration,
-    position: Option<Point>,
-    drag: Option<(POINT, Point)>,
-    pressed: Option<RecordingControl>,
-    hovered: Option<RecordingControl>,
-    card: Rect,
-    buttons: Vec<(Rect, RecordingControl)>,
-    events: Vec<crate::VisionEvent>,
-    wake: Option<isize>,
-}
-
-pub(crate) struct RecordingHud {
-    state: Box<RefCell<RecordingHudState>>,
-}
-
-impl RecordingHud {
-    pub(crate) fn new(
-        region: Rect,
-        system_audio: bool,
-        microphone: bool,
-        encode_format: u32,
-        wake: Option<isize>,
-    ) -> Result<Self> {
-        let region = region.validate()?;
-        ensure!(
-            region.width >= 2. && region.height >= 2.,
-            "Recording region is too small"
-        );
-        ensure!(
-            encode_format <= 2,
-            "Recording format must be MP4, GIF or WebP"
-        );
-        let displays = monitors()?;
-        let monitor = displays
-            .iter()
-            .max_by(|a, b| {
-                let overlap = |m: &Monitor| {
-                    region
-                        .intersection(m.bounds)
-                        .map_or(0., |r| r.width * r.height)
-                };
-                overlap(a).total_cmp(&overlap(b))
-            })
-            .context("No recording monitor")?;
-        ensure!(
-            region.intersection(monitor.bounds).is_some(),
-            "Recording region is off-screen"
-        );
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        unsafe {
-            ensure!(
-                GetMonitorInfoW(HMONITOR(monitor.handle as *mut _), &mut info).as_bool(),
-                "Cannot read recording monitor"
-            );
-        }
-        let hud = Self {
-            state: Box::new(RefCell::new(RecordingHudState {
-                region,
-                work: rectangle(info.rcWork),
-                scale: (f64::from(monitor.dpi) / 96.).max(1.25),
-                frame: HWND::default(),
-                toolbar: HWND::default(),
-                system_audio,
-                microphone,
-                encode_format,
-                active: false,
-                pending: false,
-                closed: false,
-                started: None,
-                pause_started: None,
-                paused_elapsed: Duration::ZERO,
-                position: None,
-                drag: None,
-                pressed: None,
-                hovered: None,
-                card: Rect::default(),
-                buttons: Vec::new(),
-                events: Vec::new(),
-                wake,
-            })),
-        };
-        unsafe {
-            let previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            let creation = (|| -> Result<()> {
-                let instance = GetModuleHandleW(None)?;
-                RegisterClassW(&WNDCLASSW {
-                    lpfnWndProc: Some(recording_hud_proc),
-                    hInstance: instance.into(),
-                    hCursor: LoadCursorW(None, IDC_ARROW)?,
-                    lpszClassName: w!("OrbmentRecordingHud"),
-                    ..Default::default()
-                });
-                for is_frame in [true, false] {
-                    let hwnd = CreateWindowExW(
-                        WS_EX_LAYERED
-                            | WS_EX_TOPMOST
-                            | WS_EX_TOOLWINDOW
-                            | if is_frame {
-                                WS_EX_TRANSPARENT | WS_EX_NOACTIVATE
-                            } else {
-                                WINDOW_EX_STYLE(0)
-                            },
-                        w!("OrbmentRecordingHud"),
-                        if is_frame {
-                            w!("Orbment Recording Region")
-                        } else {
-                            w!("Orbment Recording Controls")
-                        },
-                        WS_POPUP,
-                        region.x as i32,
-                        region.y as i32,
-                        1,
-                        1,
-                        None,
-                        None,
-                        Some(instance.into()),
-                        None,
-                    )?;
-                    {
-                        let mut state = hud.state.borrow_mut();
-                        if is_frame {
-                            state.frame = hwnd;
-                        } else {
-                            state.toolbar = hwnd;
-                        }
-                    }
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, &*hud.state as *const _ as isize);
-                    SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)?;
-                }
-                {
-                    let mut state = hud.state.borrow_mut();
-                    state.draw_frame()?;
-                    state.draw_toolbar()?;
-                    ensure!(
-                        SetTimer(Some(state.toolbar), 1, 250, None) != 0,
-                        "Cannot start recording HUD timer"
-                    );
-                }
-                for hwnd in hud.handles() {
-                    let _ = ShowWindow(HWND(hwnd as *mut _), SW_SHOWNOACTIVATE);
-                }
-                Ok(())
-            })();
-            SetThreadDpiAwarenessContext(previous);
-            creation?;
-        }
-        Ok(hud)
-    }
-    pub(crate) fn handles(&self) -> [isize; 2] {
-        let state = self.state.borrow();
-        [state.frame.0 as isize, state.toolbar.0 as isize]
-    }
-    pub(crate) fn set_wake_hwnd(&mut self, hwnd: isize) {
-        self.state.borrow_mut().wake = Some(hwnd);
-    }
-    pub(crate) fn set_active(&mut self, active: bool) {
-        let mut state = self.state.borrow_mut();
-        let changed = state.active != active;
-        if changed {
-            state.started = active.then(Instant::now);
-            state.pause_started = None;
-            state.paused_elapsed = Duration::ZERO;
-            state.cancel_pointer();
-            state.hovered = None;
-        }
-        state.active = active;
-        state.pending = false;
-        if let Err(error) = state.draw_frame().and_then(|_| state.draw_toolbar()) {
-            state.emit(crate::VisionEvent::Error(format!(
-                "Recording controls: {error:#}"
-            )));
-        }
-        let toolbar = state.toolbar;
-        drop(state);
-        if changed {
-            unsafe {
-                if GetCapture() == toolbar {
-                    let _ = ReleaseCapture();
-                }
-            }
-        }
-    }
-    pub(crate) fn poll(&mut self) -> Vec<crate::VisionEvent> {
-        std::mem::take(&mut self.state.borrow_mut().events)
-    }
-    pub(crate) fn closed(&self) -> bool {
-        self.state.borrow().closed
-    }
-}
-
-impl Drop for RecordingHud {
-    fn drop(&mut self) {
-        for handle in self.handles() {
-            let hwnd = HWND(handle as *mut _);
-            if !hwnd.is_invalid() {
-                unsafe {
-                    let _ = KillTimer(Some(hwnd), 1);
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                    let _ = DestroyWindow(hwnd);
-                }
-            }
-        }
-    }
-}
-
-impl RecordingHudState {
-    fn emit(&mut self, event: crate::VisionEvent) {
-        self.events.push(event);
-        if let Some(wake) = self.wake {
-            orbment_ui::wake(HWND(wake as *mut _));
-        }
-    }
-    fn elapsed(&self) -> Duration {
-        self.started.map_or(Duration::ZERO, |start| {
-            self.pause_started
-                .unwrap_or_else(Instant::now)
-                .saturating_duration_since(start)
-                .saturating_sub(self.paused_elapsed)
-        })
-    }
-    fn draw_frame(&self) -> Result<()> {
-        let width = self.region.width.ceil() as u32 + 8;
-        let height = self.region.height.ceil() as u32 + 8;
-        let color = if self.active { 0xfff5222d } else { 0xff1677ff };
-        let mut ui = UiCanvas::new(width, height)?;
-        let desktop = virtual_desktop();
-        let origin = Point {
-            x: self.region.x.floor() - 4.,
-            y: self.region.y.floor() - 4.,
-        };
-        // Keep the border visible even when a selection touches the desktop edge.
-        let left = 2f64.max(desktop.x - origin.x + 2.);
-        let top = 2f64.max(desktop.y - origin.y + 2.);
-        let right = (f64::from(width) - 2.).min(desktop.x + desktop.width - origin.x - 2.);
-        let bottom = (f64::from(height) - 2.).min(desktop.y + desktop.height - origin.y - 2.);
-        ui.rounded(
-            ui_rect(left, top, right - left, bottom - top),
-            0.,
-            color,
-            Some(3.),
-        );
-        let length = (22. * self.scale).min((right - left).min(bottom - top).max(0.) / 2.);
-        for (x, y, dx, dy) in [
-            (left, top, 1., 1.),
-            (right, top, -1., 1.),
-            (left, bottom, 1., -1.),
-            (right, bottom, -1., -1.),
-        ] {
-            ui.line(
-                &[(x, y + length * dy), (x, y), (x + length * dx, y)],
-                color,
-                4.,
-            );
-        }
-        unsafe {
-            SetWindowPos(
-                self.frame,
-                Some(HWND_TOPMOST),
-                self.region.x.floor() as i32 - 4,
-                self.region.y.floor() as i32 - 4,
-                width as i32,
-                height as i32,
-                SWP_NOACTIVATE,
-            )?;
-        }
-        ui.present_layered(self.frame)
-    }
-    fn draw_toolbar(&mut self) -> Result<()> {
-        let mut monitor = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        unsafe {
-            let dpi = GetDpiForWindow(self.toolbar);
-            if dpi != 0 {
-                self.scale = (f64::from(dpi) / 96.).max(1.25);
-            }
-            if GetMonitorInfoW(
-                MonitorFromWindow(self.toolbar, MONITOR_DEFAULTTONEAREST),
-                &mut monitor,
-            )
-            .as_bool()
-            {
-                self.work = rectangle(monitor.rcWork);
-            }
-        }
-        let (ui, bounds) = self.toolbar_canvas()?;
-        unsafe {
-            SetWindowPos(
-                self.toolbar,
-                Some(HWND_TOPMOST),
-                bounds.x as i32,
-                bounds.y as i32,
-                bounds.width as i32,
-                bounds.height as i32,
-                SWP_NOACTIVATE,
-            )?;
-        }
-        ui.present_layered(self.toolbar)
-    }
-    fn toolbar_layout(&self, status_width: f64) -> RecordingToolbarLayout {
-        let controls: &[RecordingControl] = if self.active {
-            &[
-                RecordingControl::Pause,
-                RecordingControl::Stop,
-                RecordingControl::Cancel,
-            ]
-        } else {
-            &[
-                RecordingControl::SystemAudio,
-                RecordingControl::Microphone,
-                RecordingControl::Format,
-                RecordingControl::Begin,
-                RecordingControl::Cancel,
-            ]
-        };
-        let logical_status = (status_width / self.scale + 40.).max(104.);
-        // Preserve DPI-sized controls when wrapping suffices; compact only on tiny work areas.
-        let mut s = self.scale.min(self.work.width / 80.);
-        let (status_width, width, height, mut buttons, mut separators) = loop {
-            let available = self.work.width - 8. * s;
-            let status_width = (logical_status * s).min(available - 12. * s);
-            let mut x = 6. * s + status_width + 16. * s;
-            let mut separators = vec![x - 8. * s];
-            let mut buttons = Vec::new();
-            for &control in controls {
-                if control == RecordingControl::Begin {
-                    separators.push(x + 4. * s);
-                    x += 12. * s;
-                }
-                let width = if control == RecordingControl::Format {
-                    56. * s
-                } else {
-                    40. * s
-                };
-                buttons.push((ui_rect(x, 6. * s, width, 40. * s), control));
-                x += width + 4. * s;
-            }
-            let (width, height) = if x + 2. * s <= available {
-                (x + 2. * s, 52. * s)
-            } else {
-                separators.clear();
-                let mut x = 6. * s;
-                let mut y = 50. * s;
-                let mut width = status_width + 12. * s;
-                for (button, _) in &mut buttons {
-                    if x + button.width + 6. * s > available {
-                        x = 6. * s;
-                        y += 44. * s;
-                    }
-                    button.x = x;
-                    button.y = y;
-                    x += button.width + 4. * s;
-                    width = width.max(x + 2. * s);
-                }
-                (width, y + 46. * s)
-            };
-            if height + 8. * s <= self.work.height {
-                break (status_width, width, height, buttons, separators);
-            }
-            s *= 0.99 * self.work.height / (height + 8. * s);
-        };
-        let preferred = self.position.unwrap_or_else(|| {
-            let below = self.region.y + self.region.height + 10. * s;
-            Point {
-                x: self.region.x + self.region.width - width,
-                y: if below + height <= self.work.y + self.work.height {
-                    below
-                } else if self.region.y - height - 10. * s >= self.work.y {
-                    self.region.y - height - 10. * s
-                } else {
-                    self.work.y + self.work.height - height
-                },
-            }
-        });
-        let origin = Point {
-            x: preferred.x.clamp(
-                self.work.x + 4. * s,
-                (self.work.x + self.work.width - width - 4. * s).max(self.work.x + 4. * s),
-            ),
-            y: preferred.y.clamp(
-                self.work.y + 4. * s,
-                (self.work.y + self.work.height - height - 4. * s).max(self.work.y + 4. * s),
-            ),
-        };
-        for (rect, _) in &mut buttons {
-            rect.x += origin.x;
-            rect.y += origin.y;
-        }
-        for x in &mut separators {
-            *x += origin.x;
-        }
-        RecordingToolbarLayout {
-            scale: s,
-            card: ui_rect(origin.x, origin.y, width, height),
-            status: ui_rect(origin.x + 6. * s, origin.y + 10. * s, status_width, 32. * s),
-            buttons,
-            separators,
-        }
-    }
-    fn control_title(&self, control: RecordingControl) -> String {
-        match control {
-            RecordingControl::SystemAudio if self.system_audio => "系统声音: 已开启".into(),
-            RecordingControl::SystemAudio => "系统声音: 已关闭".into(),
-            RecordingControl::Microphone if self.microphone => "麦克风: 已开启".into(),
-            RecordingControl::Microphone => "麦克风: 已关闭".into(),
-            RecordingControl::Format => format!(
-                "导出格式: {} (点击切换)",
-                ["MP4", "GIF", "WebP"][self.encode_format as usize],
-            ),
-            RecordingControl::Begin if self.pending => "正在准备…".into(),
-            RecordingControl::Begin => "开始区域录屏".into(),
-            RecordingControl::Pause if self.pause_started.is_some() => "继续录屏".into(),
-            RecordingControl::Pause => "暂停录屏".into(),
-            RecordingControl::Stop if self.pending => "正在保存…".into(),
-            RecordingControl::Stop => "完成并保存录屏".into(),
-            RecordingControl::Cancel => "取消录屏 (Esc)".into(),
-        }
-    }
-    fn control_enabled(&self, control: RecordingControl) -> bool {
-        !self.closed
-            && (!self.pending || control == RecordingControl::Cancel)
-            && match control {
-                RecordingControl::Pause | RecordingControl::Stop => self.active,
-                RecordingControl::Cancel => true,
-                _ => !self.active,
-            }
-    }
-    fn control_at(&self, point: Point) -> Option<RecordingControl> {
-        self.buttons
-            .iter()
-            .find(|(rect, _)| rect.contains(point))
-            .map(|(_, control)| *control)
-    }
-    fn press_control(&mut self, point: Point) {
-        self.pressed = self
-            .control_at(point)
-            .filter(|control| self.control_enabled(*control));
-        self.hovered = self.control_at(point);
-    }
-    fn release_control(&mut self, point: Point) -> Option<RecordingControl> {
-        self.drag = None;
-        self.pressed.take().filter(|control| {
-            self.control_at(point) == Some(*control) && self.control_enabled(*control)
-        })
-    }
-    fn cancel_pointer(&mut self) -> bool {
-        let dragging = self.drag.take().is_some();
-        let pressing = self.pressed.take().is_some();
-        dragging || pressing
-    }
-    fn toolbar_canvas(&mut self) -> Result<(UiCanvas, Rect)> {
-        let s = self.scale;
-        let label = if self.active {
-            let seconds = self.elapsed().as_secs();
-            format!("{:02}:{:02}", seconds / 60, seconds % 60)
-        } else {
-            format!(
-                "{} × {} px",
-                self.region.width as u32, self.region.height as u32
-            )
-        };
-        let text = render_ui_text(&label, 15. * s, true, 0xff1e293b)?;
-        let layout = self.toolbar_layout(f64::from(text.width()));
-        let s = layout.scale;
-        let label_scale =
-            ((layout.status.width - 30. * s) / f64::from(text.width())).min(s / self.scale);
-        let text = render_ui_text(&label, 15. * self.scale * label_scale, true, 0xff1e293b)?;
-        if self.position.is_some() {
-            self.position = Some(Point {
-                x: layout.card.x,
-                y: layout.card.y,
-            });
-        }
-        let mut parts = vec![layout.card];
-        let mut tooltips = Vec::new();
-        for &(button, control) in &layout.buttons {
-            let text = render_ui_text(&self.control_title(control), 16. * s, true, 0xffffffff)?;
-            let bounds = recording_tooltip_bounds(&text, button, layout.card, s, self.work);
-            parts.push(bounds);
-            tooltips.push((control, text, bounds));
-        }
-        // Reserve every tooltip even when idle, so hover never moves the window or its hit targets.
-        let bounds = local_canvas_bounds(&parts, self.work, 6. * s)
-            .context("Recording toolbar is outside its monitor")?;
-        let offset = |r: Rect| ui_rect(r.x - bounds.x, r.y - bounds.y, r.width, r.height);
-        let mut ui = UiCanvas::new(bounds.width as u32, bounds.height as u32)?;
-        self.card = offset(layout.card);
-        ui.panel_scaled(self.card, 10. * s, s);
-        let status = offset(layout.status);
-        ui.rounded(status, 7. * s, 0xffe2e8f0, None);
-        let radius = if self.active && self.pause_started.is_none() {
-            (4. + 0.8 * (self.elapsed().as_secs_f64() * std::f64::consts::PI).sin()) * s
-        } else {
-            4. * s
-        };
-        ui.circle(
-            status.x + 13. * s,
-            status.y + status.height / 2.,
-            radius,
-            if !self.active {
-                0xff1677ff
-            } else if self.pause_started.is_some() {
-                0xfff59e0b
-            } else {
-                0xfff5222d
-            },
-            None,
-        );
-        ui.centered(
-            &text,
-            ui_rect(
-                status.x + 24. * s,
-                status.y,
-                status.width - 30. * s,
-                status.height,
-            ),
-        );
-        for x in layout.separators {
-            ui.line(
-                &[
-                    (x - bounds.x, self.card.y + 14. * s),
-                    (x - bounds.x, self.card.y + 38. * s),
-                ],
-                0xffcbd5e1,
-                s as f32,
-            );
-        }
-        self.buttons = layout
-            .buttons
-            .iter()
-            .map(|&(r, c)| (offset(r), c))
-            .collect();
-        for &(cell, control) in &self.buttons {
-            let enabled = self.control_enabled(control);
-            let selected = match control {
-                RecordingControl::SystemAudio => self.system_audio,
-                RecordingControl::Microphone => self.microphone,
-                RecordingControl::Stop => true,
-                RecordingControl::Pause => self.pause_started.is_some(),
-                _ => false,
-            };
-            let hovered = self.hovered == Some(control);
-            let background = if enabled && hovered && self.pressed == Some(control) {
-                Some(0xffcbd5e1)
-            } else if enabled && hovered {
-                Some(0xffe2e8f0)
-            } else if control == RecordingControl::Begin {
-                Some(0xfffee2e2)
-            } else if selected {
-                Some(0xffdbeafe)
-            } else if control == RecordingControl::Format {
-                Some(0xffe2e8f0)
-            } else {
-                None
-            };
-            if let Some(color) = background {
-                let background_rect = if control == RecordingControl::Format {
-                    ui_rect(cell.x, cell.y + 2. * s, cell.width, 36. * s)
-                } else {
-                    cell
-                };
-                ui.rounded(background_rect, 6. * s, color, None);
-            }
-            let color = if !enabled {
-                0xffcbd5e1
-            } else if control == RecordingControl::Begin {
-                0xfff5222d
-            } else if selected {
-                0xff1677ff
-            } else {
-                0xff334155
-            };
-            if control == RecordingControl::Format {
-                ui.centered(
-                    &render_ui_text(
-                        ["MP4", "GIF", "WebP"][self.encode_format as usize],
-                        14. * s,
-                        true,
-                        if enabled { 0xff1e293b } else { 0xff94a3b8 },
-                    )?,
-                    cell,
-                );
-            } else {
-                self.control_icon(&mut ui, control, cell.x + 8. * s, cell.y + 8. * s, color, s);
-            }
-        }
-        if let Some((_, text, rect)) = tooltips
-            .iter()
-            .find(|(control, _, _)| self.hovered == Some(*control))
-            && self.drag.is_none()
-        {
-            ui.tooltip_box(text, offset(*rect), s);
-        }
-        Ok((ui, bounds))
-    }
-    fn control_icon(
-        &self,
-        ui: &mut UiCanvas,
-        action: RecordingControl,
-        x: f64,
-        y: f64,
-        color: u32,
-        s: f64,
-    ) {
-        let line = |ui: &mut UiCanvas, points: &[(f64, f64)]| {
-            ui.line(
-                &points
-                    .iter()
-                    .map(|(a, b)| (x + a * s, y + b * s))
-                    .collect::<Vec<_>>(),
-                color,
-                2.1 * s as f32,
-            );
-        };
-        match action {
-            RecordingControl::Begin => ui.circle(x + 12. * s, y + 12. * s, 7. * s, color, None),
-            RecordingControl::Cancel => ui.icon_scaled(ToolbarIcon::Cancel, x, y, s, color),
-            RecordingControl::Stop => ui.rounded(
-                ui_rect(x + 5. * s, y + 5. * s, 14. * s, 14. * s),
-                2. * s,
-                color,
-                None,
-            ),
-            RecordingControl::Pause if self.pause_started.is_some() => {
-                let mut path = tiny_skia::PathBuilder::new();
-                path.move_to((x + 7. * s) as f32, (y + 4. * s) as f32);
-                path.line_to((x + 20. * s) as f32, (y + 12. * s) as f32);
-                path.line_to((x + 7. * s) as f32, (y + 20. * s) as f32);
-                path.close();
-                if let Some(path) = path.finish() {
-                    ui.path(path, color, None);
-                }
-            }
-            RecordingControl::Pause => {
-                for dx in [6., 14.] {
-                    ui.rounded(
-                        ui_rect(x + dx * s, y + 5. * s, 4. * s, 14. * s),
-                        s,
-                        color,
-                        None,
-                    );
-                }
-            }
-            RecordingControl::SystemAudio => {
-                line(
-                    ui,
-                    &[
-                        (3., 9.),
-                        (7., 9.),
-                        (12., 5.),
-                        (12., 19.),
-                        (7., 15.),
-                        (3., 15.),
-                        (3., 9.),
-                    ],
-                );
-                if self.system_audio {
-                    line(ui, &[(16., 8.), (18., 12.), (16., 16.)]);
-                    line(ui, &[(19., 5.), (22., 12.), (19., 19.)]);
-                } else {
-                    line(ui, &[(3., 3.), (21., 21.)]);
-                }
-            }
-            RecordingControl::Microphone => {
-                ui.rounded(
-                    ui_rect(x + 9. * s, y + 3. * s, 6. * s, 12. * s),
-                    3. * s,
-                    color,
-                    Some(2.1 * s as f32),
-                );
-                line(
-                    ui,
-                    &[(5., 11.), (6., 16.), (12., 19.), (18., 16.), (19., 11.)],
-                );
-                line(ui, &[(12., 19.), (12., 22.)]);
-                if !self.microphone {
-                    line(ui, &[(3., 3.), (21., 21.)]);
-                }
-            }
-            RecordingControl::Format => {}
-        }
-    }
-    fn activate(&mut self, control: RecordingControl) -> Result<()> {
-        if !self.control_enabled(control) {
-            return Ok(());
-        }
-        match control {
-            RecordingControl::SystemAudio => self.system_audio = !self.system_audio,
-            RecordingControl::Microphone => self.microphone = !self.microphone,
-            RecordingControl::Format => self.encode_format = (self.encode_format + 1) % 3,
-            RecordingControl::Begin => {
-                self.pending = true;
-                self.emit(crate::VisionEvent::RecordBegin {
-                    region: self.region,
-                    system_audio: self.system_audio,
-                    microphone: self.microphone,
-                    encode_format: self.encode_format,
-                });
-            }
-            RecordingControl::Pause => {
-                if let Some(start) = self.pause_started.take() {
-                    self.paused_elapsed += start.elapsed();
-                } else {
-                    self.pause_started = Some(Instant::now());
-                }
-                self.emit(crate::VisionEvent::RecordPause(
-                    self.pause_started.is_some(),
-                ));
-            }
-            RecordingControl::Stop => {
-                self.pending = true;
-                self.emit(crate::VisionEvent::RecordStop);
-            }
-            RecordingControl::Cancel => {
-                self.closed = true;
-                self.cancel_pointer();
-                self.hovered = None;
-                self.emit(crate::VisionEvent::RecordCancel);
-                unsafe {
-                    let _ = KillTimer(Some(self.toolbar), 1);
-                    let _ = ShowWindow(self.frame, SW_HIDE);
-                    let _ = ShowWindow(self.toolbar, SW_HIDE);
-                }
-                return Ok(());
-            }
-        }
-        self.draw_toolbar()
-    }
-}
-
-unsafe extern "system" fn recording_hud_proc(
-    hwnd: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    unsafe {
-        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<RecordingHudState>;
-        if ptr.is_null() {
-            return DefWindowProcW(hwnd, message, wparam, lparam);
-        }
-        let Ok(mut state) = (*ptr).try_borrow_mut() else {
-            return DefWindowProcW(hwnd, message, wparam, lparam);
-        };
-        if hwnd == state.frame {
-            return match message {
-                WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
-                WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-                _ => DefWindowProcW(hwnd, message, wparam, lparam),
-            };
-        }
-        if state.closed {
-            drop(state);
-            return DefWindowProcW(hwnd, message, wparam, lparam);
-        }
-        if message == WM_NCHITTEST {
-            let mut point = POINT {
-                x: lparam.0 as u16 as i16 as i32,
-                y: (lparam.0 >> 16) as u16 as i16 as i32,
-            };
-            let _ = ScreenToClient(hwnd, &mut point);
-            return LRESULT(
-                if state.card.contains(Point {
-                    x: f64::from(point.x),
-                    y: f64::from(point.y),
-                }) {
-                    HTCLIENT as isize
-                } else {
-                    HTTRANSPARENT as isize
-                },
-            );
-        }
-        let point = Point {
-            x: (lparam.0 as u16 as i16) as f64,
-            y: ((lparam.0 >> 16) as u16 as i16) as f64,
-        };
-        let mut release_capture = false;
-        let result = (|| -> Result<bool> {
-            match message {
-                WM_TIMER if wparam.0 == 1 => {
-                    if !state.closed {
-                        state.draw_toolbar()?;
-                    }
-                }
-                WM_PAINT => {
-                    let mut paint = PAINTSTRUCT::default();
-                    BeginPaint(hwnd, &mut paint);
-                    let result = state.draw_toolbar();
-                    let _ = EndPaint(hwnd, &paint);
-                    result?;
-                }
-                WM_LBUTTONDOWN => {
-                    if !state.card.contains(point) {
-                        return Ok(true);
-                    }
-                    let _ = SetForegroundWindow(hwnd);
-                    let _ = SetFocus(Some(hwnd));
-                    state.press_control(point);
-                    if state.control_at(point).is_none() {
-                        let mut cursor = POINT::default();
-                        let mut rect = RECT::default();
-                        GetCursorPos(&mut cursor)?;
-                        GetWindowRect(hwnd, &mut rect)?;
-                        state.drag = Some((
-                            cursor,
-                            Point {
-                                x: f64::from(rect.left) + state.card.x,
-                                y: f64::from(rect.top) + state.card.y,
-                            },
-                        ));
-                    }
-                    SetCapture(hwnd);
-                    state.draw_toolbar()?;
-                }
-                WM_MOUSEMOVE => {
-                    let mut track = TRACKMOUSEEVENT {
-                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    let _ = TrackMouseEvent(&mut track);
-                    if let Some((start, origin)) = state.drag {
-                        let mut cursor = POINT::default();
-                        GetCursorPos(&mut cursor)?;
-                        let position = Point {
-                            x: origin.x + f64::from(cursor.x - start.x),
-                            y: origin.y + f64::from(cursor.y - start.y),
-                        };
-                        state.position = Some(position);
-                        SetWindowPos(
-                            hwnd,
-                            None,
-                            (position.x - state.card.x).round() as i32,
-                            (position.y - state.card.y).round() as i32,
-                            0,
-                            0,
-                            SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
-                        )?;
-                        state.hovered = None;
-                        state.draw_toolbar()?;
-                    } else {
-                        let hovered = state.control_at(point);
-                        if hovered != state.hovered {
-                            state.hovered = hovered;
-                            state.draw_toolbar()?;
-                        }
-                    }
-                }
-                WM_MOUSELEAVE => {
-                    if state.hovered.take().is_some() {
-                        state.draw_toolbar()?;
-                    }
-                }
-                WM_SETCURSOR => {
-                    let cursor = if state
-                        .hovered
-                        .is_some_and(|control| state.control_enabled(control))
-                    {
-                        IDC_HAND
-                    } else {
-                        IDC_ARROW
-                    };
-                    SetCursor(Some(LoadCursorW(None, cursor)?));
-                }
-                WM_LBUTTONUP => {
-                    release_capture = true;
-                    if let Some(action) = state.release_control(point) {
-                        state.activate(action)?;
-                    } else {
-                        state.draw_toolbar()?;
-                    }
-                }
-                WM_CANCELMODE | WM_CAPTURECHANGED => {
-                    let changed = state.cancel_pointer();
-                    release_capture = message == WM_CANCELMODE;
-                    if changed {
-                        state.draw_toolbar()?;
-                    }
-                }
-                WM_KEYDOWN if wparam.0 == VK_ESCAPE.0 as usize => {
-                    release_capture = true;
-                    state.activate(RecordingControl::Cancel)?;
-                }
-                WM_CLOSE => {
-                    release_capture = true;
-                    state.activate(RecordingControl::Cancel)?;
-                }
-                WM_ERASEBKGND | WM_MOUSEACTIVATE => {}
-                _ => return Ok(false),
-            }
-            Ok(true)
-        })();
-        let handled = match result {
-            Ok(handled) => handled,
-            Err(error) => {
-                state.emit(crate::VisionEvent::Error(format!(
-                    "Recording controls: {error:#}"
-                )));
-                true
-            }
-        };
-        drop(state);
-        if release_capture && GetCapture() == hwnd {
-            let _ = ReleaseCapture();
-        }
-        match message {
-            WM_MOUSEACTIVATE => LRESULT(MA_ACTIVATE as isize),
-            WM_ERASEBKGND => LRESULT(1),
-            _ if handled => LRESULT(0),
-            _ => DefWindowProcW(hwnd, message, wparam, lparam),
-        }
     }
 }
