@@ -131,6 +131,22 @@ impl Mark {
         )
     }
 
+    pub(crate) fn supports_preview_overlay(&self) -> bool {
+        matches!(
+            self.kind,
+            MarkKind::Rectangle { .. }
+                | MarkKind::RoundedRectangle { .. }
+                | MarkKind::Ellipse { .. }
+                | MarkKind::Spotlight { .. }
+                | MarkKind::Brush { .. }
+                | MarkKind::Highlighter { .. }
+                | MarkKind::Arrow { .. }
+                | MarkKind::Polyline { .. }
+                | MarkKind::Text { .. }
+                | MarkKind::Sequence { .. }
+        )
+    }
+
     pub fn points(&self) -> Option<&[Point]> {
         match &self.kind {
             MarkKind::Arrow { points, .. }
@@ -910,8 +926,55 @@ pub(crate) fn mark_label_bgra(mark: &Mark) -> Result<Option<Pixmap>> {
             mark.style.argb,
             true,
         )?)),
+        MarkKind::Sequence { number, radius, .. } => {
+            let mut font = mark.style.font.clone();
+            font.size = radius * 1.2;
+            font.bold = true;
+            Ok(Some(text_bitmap(
+                &number.to_string(),
+                &font,
+                0xffffffff,
+                true,
+            )?))
+        }
         _ => Ok(None),
     }
+}
+
+pub(crate) fn draw_overlay_marks_bgra<'a>(
+    image: &mut CapturedImage,
+    clip_size: (u32, u32),
+    overlays: impl IntoIterator<Item = (&'a Mark, Option<&'a Pixmap>)>,
+) -> Result<()> {
+    let mut canvas = PixmapMut::from_bytes(&mut image.pixels, image.width, image.height)
+        .context("Cannot wrap BGRA overlay buffer")?;
+    for (mark, label) in overlays {
+        debug_assert!(mark.supports_preview_overlay());
+        draw_mark(&mut canvas, None, mark, clip_size, label, true)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn draw_mark_preview_with_overlays_bgra<'a>(
+    image: &mut CapturedImage,
+    clip_size: (u32, u32),
+    mark: &Mark,
+    label: Option<&Pixmap>,
+    overlays: impl IntoIterator<Item = (&'a Mark, Option<&'a Pixmap>)>,
+    selected: bool,
+) -> Result<()> {
+    debug_assert!(mark.supports_incremental_preview());
+    let mut canvas = PixmapMut::from_bytes(&mut image.pixels, image.width, image.height)
+        .context("Cannot wrap BGRA preview buffer")?;
+    draw_mark(&mut canvas, None, mark, clip_size, label, true)?;
+    for (overlay, overlay_label) in overlays {
+        debug_assert!(overlay.supports_preview_overlay());
+        draw_mark(&mut canvas, None, overlay, clip_size, overlay_label, true)?;
+    }
+    if selected {
+        draw_selection_on(&mut canvas, mark, true);
+    }
+    Ok(())
 }
 
 pub(crate) fn draw_mark_preview_bgra(
@@ -921,14 +984,14 @@ pub(crate) fn draw_mark_preview_bgra(
     label: Option<&Pixmap>,
     selected: bool,
 ) -> Result<()> {
-    debug_assert!(mark.supports_incremental_preview());
-    let mut canvas = PixmapMut::from_bytes(&mut image.pixels, image.width, image.height)
-        .context("Cannot wrap BGRA preview buffer")?;
-    draw_mark(&mut canvas, None, mark, clip_size, label, true)?;
-    if selected {
-        draw_selection_on(&mut canvas, mark, true);
-    }
-    Ok(())
+    draw_mark_preview_with_overlays_bgra(
+        image,
+        clip_size,
+        mark,
+        label,
+        std::iter::empty(),
+        selected,
+    )
 }
 
 fn resized_bounds(bounds: Rect, handle: usize, point: Point) -> Rect {
@@ -1315,15 +1378,18 @@ fn draw_mark(
                     None,
                 );
             }
-            let mut font = style.font.clone();
-            font.size = radius * 1.2;
-            font.bold = true;
-            draw_label(
-                canvas,
-                &text_bitmap(&number.to_string(), &font, 0xffffffff, swap_rb)?,
-                *center,
-                0.0,
-            );
+            let owned_label;
+            let label = match precomputed_label {
+                Some(label) => label,
+                None => {
+                    let mut font = style.font.clone();
+                    font.size = radius * 1.2;
+                    font.bold = true;
+                    owned_label = text_bitmap(&number.to_string(), &font, 0xffffffff, swap_rb)?;
+                    &owned_label
+                }
+            };
+            draw_label(canvas, label, *center, 0.0);
         }
         MarkKind::Mosaic {
             bounds,
@@ -2261,6 +2327,179 @@ mod bgra_preview_tests {
                     assert_eq!(actual.pixels, expected.pixels);
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn layered_preview_preserves_z_order_and_rejects_backdrop_dependent_overlays() -> Result<()> {
+        let base = CapturedImage {
+            width: 96,
+            height: 72,
+            pixels: (0u32..96 * 72)
+                .flat_map(|i| [(i * 7) as u8, (i * 11 + 19) as u8, (i * 5 + 41) as u8, 255])
+                .collect(),
+        };
+        let mut scene = Scene::default();
+        scene.add(
+            MarkKind::Rectangle {
+                bounds: Rect {
+                    x: 4.,
+                    y: 4.,
+                    width: 40.,
+                    height: 36.,
+                },
+            },
+            MarkStyle {
+                argb: 0xc02040d0,
+                fill: true,
+                ..Default::default()
+            },
+        );
+        let mid_id = scene.add(
+            MarkKind::Rectangle {
+                bounds: Rect {
+                    x: 16.,
+                    y: 12.,
+                    width: 56.,
+                    height: 40.,
+                },
+            },
+            MarkStyle {
+                argb: 0x90e03020,
+                fill: true,
+                width: 4.,
+                ..Default::default()
+            },
+        );
+        scene.add(
+            MarkKind::Rectangle {
+                bounds: Rect {
+                    x: 34.,
+                    y: 22.,
+                    width: 44.,
+                    height: 34.,
+                },
+            },
+            MarkStyle {
+                argb: 0x8020c050,
+                fill: true,
+                ..Default::default()
+            },
+        );
+        scene.add(
+            MarkKind::Highlighter {
+                points: vec![Point { x: 12., y: 30. }, Point { x: 84., y: 34. }],
+            },
+            MarkStyle {
+                argb: 0x60ffee33,
+                width: 10.,
+                ..Default::default()
+            },
+        );
+        scene.add(
+            MarkKind::Sequence {
+                center: Point { x: 52., y: 32. },
+                number: 7,
+                radius: 11.,
+            },
+            MarkStyle {
+                argb: 0xcc186a5b,
+                ..Default::default()
+            },
+        );
+        scene.add(
+            MarkKind::Arrow {
+                points: vec![Point { x: 14., y: 56. }, Point { x: 82., y: 18. }],
+                comment: Some(ArrowComment {
+                    text: "Hi".into(),
+                    ..Default::default()
+                }),
+            },
+            MarkStyle {
+                argb: 0xb0aa22dd,
+                width: 3.,
+                ..Default::default()
+            },
+        );
+
+        let marks = scene.marks();
+        let (under, rest) = marks.split_at(1);
+        let (mid, over) = rest.split_first().unwrap();
+        assert!(mid.supports_incremental_preview());
+        assert!(over.iter().all(Mark::supports_preview_overlay));
+
+        let mut actual = Scene::render_opaque(under, base.clone(), None)?;
+        let mid_label = mark_label_bgra(mid)?;
+        let over_labels: Vec<_> = over.iter().map(mark_label_bgra).collect::<Result<_>>()?;
+        draw_mark_preview_with_overlays_bgra(
+            &mut actual,
+            (base.width, base.height),
+            mid,
+            mid_label.as_ref(),
+            over.iter()
+                .zip(&over_labels)
+                .map(|(m, label)| (m, label.as_ref())),
+            true,
+        )?;
+        let expected = scene.render_scene(&base, None, None, Some(mid_id))?;
+        assert_eq!(actual.pixels, expected.pixels);
+
+        // Lifting the dragged semi-transparent mark to the top must differ.
+        let mut wrong_order = marks.to_vec();
+        let lifted = wrong_order.remove(1);
+        wrong_order.push(lifted);
+        let lifted_render = Scene::render_opaque(&wrong_order, base, Some(mid_id))?;
+        assert_ne!(lifted_render.pixels, expected.pixels);
+
+        for kind in [
+            MarkKind::Mosaic {
+                bounds: Rect {
+                    x: 0.,
+                    y: 0.,
+                    width: 10.,
+                    height: 10.,
+                },
+                mode: MosaicMode::Pixel,
+                strength: 4.,
+            },
+            MarkKind::AutoMosaic {
+                regions: vec![Rect {
+                    x: 0.,
+                    y: 0.,
+                    width: 10.,
+                    height: 10.,
+                }],
+                mode: MosaicMode::Gaussian,
+                strength: 3.,
+            },
+            MarkKind::Eraser {
+                points: vec![Point { x: 2., y: 2. }, Point { x: 8., y: 8. }],
+            },
+            MarkKind::Magnifier {
+                center: Point { x: 20., y: 20. },
+                radius: 10.,
+                zoom: 2.,
+                source: Point { x: 10., y: 10. },
+            },
+            MarkKind::Watermark {
+                bounds: Rect {
+                    x: 0.,
+                    y: 0.,
+                    width: 20.,
+                    height: 20.,
+                },
+                text: "W".into(),
+                angle: 0.,
+                spacing: 4.,
+            },
+        ] {
+            let mark = Mark {
+                id: 99,
+                kind,
+                style: MarkStyle::default(),
+            };
+            assert!(!mark.supports_preview_overlay());
         }
         Ok(())
     }

@@ -372,14 +372,67 @@ fn large_viewport_repeating_sparse_and_small_step_edge_cases() -> Result<()> {
     Ok(())
 }
 
+fn reference_compute_edges(values: &[u8], length: usize, cross: usize) -> Vec<u8> {
+    let mut edges = vec![0u8; values.len()];
+    for along in 0..length {
+        for across in 0..cross {
+            let row = along * cross;
+            let v = values[row + across];
+            let up = values[along.saturating_sub(1) * cross + across];
+            let down = values[(along + 1).min(length - 1) * cross + across];
+            let mut e = v.abs_diff(up).max(v.abs_diff(down));
+            if cross > 1 {
+                let left = values[row + across.saturating_sub(1)];
+                let right = values[row + (across + 1).min(cross - 1)];
+                e = e.max(v.abs_diff(left)).max(v.abs_diff(right));
+            }
+            edges[row + across] = e;
+        }
+    }
+    edges
+}
+
+fn reference_compute_samples(edges: &[u8], length: usize, cross: usize) -> Vec<usize> {
+    if length == 0 || cross == 0 {
+        return Vec::new();
+    }
+    let along_step = (length / 96).max(1);
+    let across_step = (cross / 96).max(1);
+    let x_bins = cross.div_ceil(across_step);
+    let mut samples = Vec::with_capacity(length.div_ceil(along_step) * x_bins);
+    for along in (0..length).step_by(along_step) {
+        let y_end = (along + along_step).min(length);
+        for bin in 0..x_bins {
+            let x0 = bin * across_step;
+            let x1 = (x0 + across_step).min(cross);
+            let mut best_idx = along * cross + x0;
+            let mut best_edge = edges[best_idx];
+            for y in along..y_end {
+                let row_base = y * cross;
+                for x in x0..x1 {
+                    let idx = row_base + x;
+                    let edge = edges[idx];
+                    if edge > best_edge {
+                        best_edge = edge;
+                        best_idx = idx;
+                    }
+                }
+            }
+            samples.push(best_idx);
+        }
+    }
+    samples.sort_unstable();
+    samples
+}
+
 // Exhaustive unpruned reference matcher matching the original full-scan exact semantics.
 fn reference_exhaustive_match(
     previous: &CapturedImage,
     next: &CapturedImage,
     axis: Axis,
 ) -> Result<(i32, u32)> {
-    let mut prev_gray = GrayFrame::new(previous, axis);
-    let mut next_gray = GrayFrame::new(next, axis);
+    let prev_gray = GrayFrame::new(previous, axis);
+    let next_gray = GrayFrame::new(next, axis);
     let (length, cross) = match axis {
         Axis::Vertical => (prev_gray.height, prev_gray.width),
         Axis::Horizontal => (prev_gray.width, prev_gray.height),
@@ -401,12 +454,12 @@ fn reference_exhaustive_match(
             .map_or(first, |i| first + 1 + i);
         (first, last)
     };
-    prev_gray.ensure_features(length_usize, cross);
-    next_gray.ensure_features(length_usize, cross);
-    let prev_features = prev_gray.features.as_ref().expect("previous features");
-    let next_features = next_gray.features.as_ref().expect("next features");
     let previous_pixels = &prev_gray.pixels;
     let next_pixels = &next_gray.pixels;
+    let prev_edges = reference_compute_edges(previous_pixels, length_usize, cross);
+    let next_edges = reference_compute_edges(next_pixels, length_usize, cross);
+    let prev_samples = reference_compute_samples(&prev_edges, length_usize, cross);
+    let next_samples = reference_compute_samples(&next_edges, length_usize, cross);
 
     let mut dynamic = vec![0u8; previous_pixels.len()];
     let mut row_counts = vec![0u32; length_usize];
@@ -453,20 +506,22 @@ fn reference_exhaustive_match(
         }
     }
 
+    let prev_sample_edges: Vec<u8> = prev_samples.iter().map(|&i| prev_edges[i]).collect();
+    let next_sample_edges: Vec<u8> = next_samples.iter().map(|&i| next_edges[i]).collect();
     let prev_prepared = build_prepared(
-        &prev_features.samples,
+        &prev_samples,
+        &prev_sample_edges,
         previous_pixels,
-        &prev_features.edges,
-        &dynamic,
+        next_pixels,
         &row_activity,
         &column_activity,
         cross,
     );
     let next_prepared = build_prepared(
-        &next_features.samples,
+        &next_samples,
+        &next_sample_edges,
         next_pixels,
-        &next_features.edges,
-        &dynamic,
+        previous_pixels,
         &row_activity,
         &column_activity,
         cross,
@@ -482,27 +537,68 @@ fn reference_exhaustive_match(
     let effective_max_shift = max_shift.min(max_active_shift);
     let min_count = (previous_pixels.len() / 4).clamp(4, 32);
 
-    let scorer = ExactScorer {
-        previous: previous_pixels,
-        next: next_pixels,
-        previous_edges: &prev_features.edges,
-        next_edges: &next_features.edges,
-        dynamic: &dynamic,
-        row_activity: &row_activity,
-        prev_prepared: &prev_prepared,
-        next_prepared: &next_prepared,
-        prev_row_starts: &prev_row_starts,
-        next_row_starts: &next_row_starts,
-        inv_cross,
-        length,
-        cross,
-        min_count,
+    let score_reference = |shift: i32| -> Option<f64> {
+        let start = shift.max(0) as usize;
+        let stop = (length + shift.min(0)) as usize;
+        let n_start = (-shift).max(0) as usize;
+        let n_stop = (length - shift.max(0)) as usize;
+        let shift_offset = shift as isize * cross as isize;
+        let mut mismatches = 0.0;
+        let mut weight_sum = 0.0;
+        let mut sum = 0.0;
+        let mut squared = 0.0;
+        let mut count = 0usize;
+        for s in &prev_prepared[prev_row_starts[start]..prev_row_starts[stop]] {
+            let n = (s.index as isize - shift_offset) as usize;
+            if s.is_dyn == 0 && dynamic[n] == 0 {
+                continue;
+            }
+            let shifted = (s.along - shift) as usize;
+            let row_weight = s.row_act.min(row_activity[shifted]) + inv_cross;
+            let edge_weight = 1.0 + f64::from(s.edge.max(next_edges[n])) * (1.0 / 16.0);
+            let weight = row_weight * s.col_act * edge_weight;
+            count += 1;
+            weight_sum += weight;
+            let value = f64::from(s.value);
+            sum += value * weight;
+            squared += value * value * weight;
+            if s.value.abs_diff(next_pixels[n]) > 10 {
+                mismatches += weight;
+            }
+        }
+        for s in &next_prepared[next_row_starts[n_start]..next_row_starts[n_stop]] {
+            let p = (s.index as isize + shift_offset) as usize;
+            if dynamic[p] == 0 && s.is_dyn == 0 {
+                continue;
+            }
+            let along = (s.along + shift) as usize;
+            let row_weight = row_activity[along].min(s.row_act) + inv_cross;
+            let edge_weight = 1.0 + f64::from(prev_edges[p].max(s.edge)) * (1.0 / 16.0);
+            let weight = row_weight * s.col_act * edge_weight;
+            count += 1;
+            weight_sum += weight;
+            let p_val = previous_pixels[p];
+            let value = f64::from(p_val);
+            sum += value * weight;
+            squared += value * value * weight;
+            if p_val.abs_diff(s.value) > 10 {
+                mismatches += weight;
+            }
+        }
+        if count < min_count || weight_sum == 0.0 {
+            return None;
+        }
+        let mean = sum / weight_sum;
+        if squared / weight_sum - mean * mean < 9.0 {
+            return None;
+        }
+        Some(mismatches / weight_sum)
     };
 
     let mut stationary = 1.0;
     let mut candidates = Vec::new();
     for shift in -effective_max_shift..=effective_max_shift {
-        if let Some(ratio) = scorer.score_unbounded(shift) {
+        if let Some(ratio) = score_reference(shift) {
             if shift == 0 {
                 stationary = ratio;
             }
@@ -521,7 +617,7 @@ fn assert_matches_exhaustive(
 ) {
     let mut p = GrayFrame::new(previous, axis);
     let mut n = GrayFrame::new(next, axis);
-    let actual = match_frames(&mut p, &mut n, axis).map(|m| (m.shift, m.seam));
+    let actual = match_frames(&mut p, &mut n, axis, None).map(|m| (m.shift, m.seam));
     let expected = reference_exhaustive_match(previous, next, axis);
     match (actual, expected) {
         (Ok(got), Ok(want)) => assert_eq!(got, want, "{context}"),
@@ -626,27 +722,29 @@ fn bounded_scorer_preserves_exact_mathematical_invariants() -> Result<()> {
     let prev_features = prev_gray.features.as_ref().expect("previous features");
     let next_features = next_gray.features.as_ref().expect("next features");
 
-    let mut dynamic = vec![0u8; prev_gray.pixels.len()];
     let mut row_counts = vec![0u32; length_usize];
     let mut col_counts = vec![0u32; cross_usize];
     for (along, row_count) in row_counts.iter_mut().enumerate() {
         let row_start = along * cross_usize;
         let prev_row = &prev_gray.pixels[row_start..row_start + cross_usize];
         let next_row = &next_gray.pixels[row_start..row_start + cross_usize];
-        let dyn_row = &mut dynamic[row_start..row_start + cross_usize];
         let mut row_sum = 0u32;
-        for (((&p, &n), d), col_count) in prev_row
-            .iter()
-            .zip(next_row)
-            .zip(dyn_row)
-            .zip(&mut col_counts)
-        {
+        for ((&p, &n), col_count) in prev_row.iter().zip(next_row).zip(&mut col_counts) {
             let changed = u8::from(p.abs_diff(n) > 3);
-            *d = changed;
             row_sum += u32::from(changed);
             *col_count += u32::from(changed);
         }
         *row_count = row_sum;
+    }
+    let mut active_along_first = length_usize;
+    let mut active_along_last = 0usize;
+    for (y, &count) in row_counts.iter().enumerate() {
+        if count > 0 {
+            if active_along_first == length_usize {
+                active_along_first = y;
+            }
+            active_along_last = y;
+        }
     }
     let inv_cross = 1.0 / cross_usize as f64;
     let inv_length = 1.0 / f64::from(length);
@@ -661,32 +759,31 @@ fn bounded_scorer_preserves_exact_mathematical_invariants() -> Result<()> {
 
     let mut prev_prepared = build_prepared(
         &prev_features.samples,
+        &prev_features.sample_edges,
         &prev_gray.pixels,
-        &prev_features.edges,
-        &dynamic,
+        &next_gray.pixels,
         &row_activity,
         &column_activity,
         cross_usize,
     );
     let mut next_prepared = build_prepared(
         &next_features.samples,
+        &next_features.sample_edges,
         &next_gray.pixels,
-        &next_features.edges,
-        &dynamic,
+        &prev_gray.pixels,
         &row_activity,
         &column_activity,
         cross_usize,
     );
     let prev_row_starts = build_row_starts(&prev_prepared, length_usize, |s| s.along as usize);
     let next_row_starts = build_row_starts(&next_prepared, length_usize, |s| s.along as usize);
-    let prev_ub = populate_weight_ub_prefix(&mut prev_prepared, inv_cross, next_features.max_edge);
-    let next_ub = populate_weight_ub_prefix(&mut next_prepared, inv_cross, prev_features.max_edge);
+    let prev_ub =
+        populate_weight_ub_prefix(&mut prev_prepared, inv_cross, &next_features.col_max_edge);
+    let next_ub =
+        populate_weight_ub_prefix(&mut next_prepared, inv_cross, &prev_features.col_max_edge);
     let scorer = ExactScorer {
         previous: &prev_gray.pixels,
         next: &next_gray.pixels,
-        previous_edges: &prev_features.edges,
-        next_edges: &next_features.edges,
-        dynamic: &dynamic,
         row_activity: &row_activity,
         prev_prepared: &prev_prepared,
         next_prepared: &next_prepared,
@@ -694,8 +791,11 @@ fn bounded_scorer_preserves_exact_mathematical_invariants() -> Result<()> {
         next_row_starts: &next_row_starts,
         inv_cross,
         length: length as i32,
+        length_usize,
         cross: cross_usize,
         min_count: 32,
+        active_along_first,
+        active_along_last,
     };
 
     for bound in [0.005, 0.02, 0.08, 0.185, 0.25] {
@@ -843,4 +943,233 @@ fn ambiguous_and_near_ambiguous_repeated_lists_agree_with_exhaustive_oracle() ->
     );
     assert!(overlap_displacement(&almost_same_a, &almost_same_b, Axis::Vertical).is_err());
     Ok(())
+}
+
+#[test]
+fn streaming_edges_and_samples_match_full_grid_reference() {
+    for (length, cross) in [(1, 1), (1, 17), (17, 1), (64, 32), (213, 197), (480, 640)] {
+        let mut values = Vec::with_capacity(length * cross);
+        for y in 0..length {
+            for x in 0..cross {
+                let seed = ((y * 73 + x * 31) as u32).wrapping_mul(0x9e3779b9);
+                values.push(((seed ^ seed.rotate_left(11)) >> 24) as u8);
+            }
+        }
+        let ref_edges = reference_compute_edges(&values, length, cross);
+        let ref_samples = reference_compute_samples(&ref_edges, length, cross);
+        let features = compute_samples_and_edges(&values, length, cross);
+        assert_eq!(features.samples, ref_samples, "{length}x{cross} samples");
+        let expected_sample_edges: Vec<u8> = ref_samples.iter().map(|&i| ref_edges[i]).collect();
+        assert_eq!(
+            features.sample_edges, expected_sample_edges,
+            "{length}x{cross} sample_edges"
+        );
+        let mut expected_col_max = vec![0u8; cross];
+        for y in 0..length {
+            for x in 0..cross {
+                let e = ref_edges[y * cross + x];
+                expected_col_max[x] = expected_col_max[x].max(e);
+                assert_eq!(
+                    edge_at(&values, length, cross, y, x),
+                    e,
+                    "{length}x{cross} edge_at({y},{x})"
+                );
+            }
+        }
+        assert_eq!(
+            features.col_max_edge, expected_col_max,
+            "{length}x{cross} col_max_edge"
+        );
+    }
+}
+
+#[test]
+fn find_diff_bounds_matches_linear_scan_across_edge_cases() {
+    for len in [1usize, 15, 64, 65, 191, 257] {
+        let a: Vec<u8> = (0..len).map(|i| ((i * 29) % 251) as u8).collect();
+        assert_eq!(find_diff_bounds(&a, &a), None);
+
+        let mut within_tol = a.clone();
+        for v in &mut within_tol {
+            *v = v.saturating_add(10);
+        }
+        assert_eq!(find_diff_bounds(&a, &within_tol), None);
+
+        for pos in [0, len / 2, len - 1] {
+            let mut single = a.clone();
+            single[pos] = if single[pos] >= 20 {
+                single[pos] - 11
+            } else {
+                single[pos] + 11
+            };
+            assert_eq!(find_diff_bounds(&a, &single), Some((pos, pos)));
+        }
+
+        if len >= 65 {
+            let mut two = a.clone();
+            let lo = 7;
+            let hi = len - 5;
+            two[lo] = two[lo].wrapping_add(50);
+            two[hi] = two[hi].wrapping_add(50);
+            assert_eq!(find_diff_bounds(&a, &two), Some((lo, hi)));
+        }
+    }
+}
+
+#[test]
+fn hint_shift_and_manual_review_preserve_exact_results_and_image_revision() -> Result<()> {
+    let view = 720;
+    let cross = 480;
+    let base = large_synthetic_page(Axis::Vertical, 180, view, cross, Some(180), 0);
+    let next = large_synthetic_page(Axis::Vertical, 360, view, cross, Some(360), 2);
+    let expected = reference_exhaustive_match(&base, &next, Axis::Vertical)?;
+    for hint in [None, Some(180), Some(-180), Some(36), Some(-72), Some(500)] {
+        let mut p = GrayFrame::new(&base, Axis::Vertical);
+        let mut n = GrayFrame::new(&next, Axis::Vertical);
+        let m = match_frames(&mut p, &mut n, Axis::Vertical, hint)?;
+        assert_eq!((m.shift, m.seam), expected, "hint={hint:?}");
+    }
+
+    // Manual scroll: grow -> rollback (no crop) -> re-advance inside known extent ->
+    // stationary -> jumped unmatched frame -> grow past extent.
+    let mut shot = LongShot::new(
+        large_synthetic_page(Axis::Vertical, 0, view, cross, None, 0),
+        Axis::Vertical,
+        false,
+    )?;
+    assert_eq!(shot.image_revision, 0);
+
+    assert_eq!(
+        shot.push(large_synthetic_page(
+            Axis::Vertical,
+            360,
+            view,
+            cross,
+            None,
+            0
+        ))?,
+        StitchUpdate::Advanced { pixels: 360 }
+    );
+    assert_eq!(shot.image_revision, 1);
+
+    // Rollback inside known extent does not modify assembled image pixels or revision.
+    assert_eq!(
+        shot.push(large_synthetic_page(
+            Axis::Vertical,
+            144,
+            view,
+            cross,
+            None,
+            0
+        ))?,
+        StitchUpdate::RolledBack { pixels: 216 }
+    );
+    assert_eq!(shot.image_revision, 1);
+
+    // Re-advancing within known extent keeps revision unchanged and avoids duplication.
+    assert_eq!(
+        shot.push(large_synthetic_page(
+            Axis::Vertical,
+            288,
+            view,
+            cross,
+            None,
+            0
+        ))?,
+        StitchUpdate::Advanced { pixels: 144 }
+    );
+    assert_eq!(shot.image_revision, 1);
+
+    // Stationary and jumped frames keep revision and reference intact.
+    assert_eq!(
+        shot.push(large_synthetic_page(
+            Axis::Vertical,
+            288,
+            view,
+            cross,
+            None,
+            0
+        ))?,
+        StitchUpdate::Unchanged
+    );
+    assert_eq!(shot.image_revision, 1);
+    assert_eq!(
+        shot.push(large_synthetic_page(
+            Axis::Vertical,
+            1400,
+            view,
+            cross,
+            None,
+            0
+        ))?,
+        StitchUpdate::Unchanged
+    );
+    assert_eq!(shot.image_revision, 1);
+
+    // Advancing past the prior furthest extent bumps revision and matches exact pixels.
+    assert_eq!(
+        shot.push(large_synthetic_page(
+            Axis::Vertical,
+            540,
+            view,
+            cross,
+            None,
+            0
+        ))?,
+        StitchUpdate::Advanced { pixels: 252 }
+    );
+    assert_eq!(shot.image_revision, 2);
+    let expected_img = large_synthetic_page(Axis::Vertical, 0, view + 540, cross, None, 0);
+    assert!(shot.image().pixels == expected_img.pixels);
+    Ok(())
+}
+
+#[test]
+fn preview_resampler_matches_pixel_center_reference_bit_for_bit() {
+    for (src_w, src_h, dst_w, dst_h) in [
+        (384, 216, 120, 67),
+        (128, 90, 53, 37),
+        (37, 29, 71, 63),
+        (19, 411, 9, 199),
+        (1, 1, 1, 1),
+    ] {
+        let mut pixels = Vec::with_capacity((src_w * src_h * 4) as usize);
+        for y in 0..src_h {
+            for x in 0..src_w {
+                let b = ((x * 37 + y * 13) % 256) as u8;
+                let g = ((x * 17 + y * 53) % 256) as u8;
+                let r = ((x * 71 + y * 29) % 256) as u8;
+                let a = if (x + y) % 5 == 0 {
+                    ((x * 19 + y * 41) % 255) as u8
+                } else {
+                    255
+                };
+                pixels.extend_from_slice(&[b, g, r, a]);
+            }
+        }
+        let image = CapturedImage {
+            width: src_w,
+            height: src_h,
+            pixels,
+        };
+        let mut expected = vec![0u8; (dst_w * dst_h * 4) as usize];
+        for (index, destination) in expected.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let x = (2 * (index % dst_w as usize) + 1) * src_w as usize / (2 * dst_w as usize);
+            let y = (2 * (index / dst_w as usize) + 1) * src_h as usize / (2 * dst_h as usize);
+            let offset = (y * src_w as usize + x) * 4;
+            let source = &image.pixels[offset..offset + 4];
+            let alpha = u16::from(source[3]);
+            *destination = [
+                (u16::from(source[2]) * alpha / 255) as u8,
+                (u16::from(source[1]) * alpha / 255) as u8,
+                (u16::from(source[0]) * alpha / 255) as u8,
+                source[3],
+            ];
+        }
+        let mut x_indices = Vec::new();
+        fill_preview_x_indices(&mut x_indices, src_w, dst_w);
+        let mut actual = vec![0u8; (dst_w * dst_h * 4) as usize];
+        resample_preview_rgba(&image, dst_w, dst_h, &x_indices, &mut actual);
+        assert_eq!(actual, expected, "{src_w}x{src_h} -> {dst_w}x{dst_h}");
+    }
 }

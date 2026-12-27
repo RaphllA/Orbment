@@ -327,13 +327,30 @@ impl PinTransform {
         if self.is_identity() {
             return Ok(image.clone());
         }
-        match (self.grayscale, self.invert) {
-            (false, false) => apply_transform_pixels::<false, false>(self, image),
-            (true, false) => apply_transform_pixels::<true, false>(self, image),
-            (false, true) => apply_transform_pixels::<false, true>(self, image),
-            (true, true) => apply_transform_pixels::<true, true>(self, image),
-        }
+        let (width, height) = self.dimensions(image.width, image.height);
+        let mut dst = vec![0u8; image.pixels.len()];
+        write_transformed_bgra::<false>(self, image, &mut dst);
+        Ok(CapturedImage {
+            width,
+            height,
+            pixels: dst,
+        })
     }
+}
+
+const TRANSPOSE_TILE: usize = 32;
+const PARALLEL_TRANSFORM_MIN_PIXELS: usize = 1_000_000;
+const MAX_TRANSFORM_THREADS: usize = 4;
+
+fn transform_thread_count(pixel_count: usize, dst_rows: usize) -> usize {
+    if pixel_count < PARALLEL_TRANSFORM_MIN_PIXELS || dst_rows < TRANSPOSE_TILE * 2 {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(MAX_TRANSFORM_THREADS)
+        .min(dst_rows / TRANSPOSE_TILE)
+        .max(1)
 }
 
 #[inline(always)]
@@ -356,75 +373,184 @@ fn transform_pixel<const GRAY: bool, const INVERT: bool>(mut pixel: [u8; 4]) -> 
     pixel
 }
 
-fn apply_transform_pixels<const GRAY: bool, const INVERT: bool>(
+#[inline(always)]
+fn map_transform_pixel<const GRAY: bool, const INVERT: bool, const PREMUL: bool>(
+    pixel: [u8; 4],
+) -> [u8; 4] {
+    let pixel = transform_pixel::<GRAY, INVERT>(pixel);
+    if PREMUL {
+        premultiply_bgra(pixel)
+    } else {
+        pixel
+    }
+}
+
+fn write_transformed_bgra_even_band<const GRAY: bool, const INVERT: bool, const PREMUL: bool>(
+    src_pixels: &[[u8; 4]],
+    dst_band: &mut [[u8; 4]],
+    w: usize,
+    h: usize,
+    dst_y_start: usize,
+    eff_fh: bool,
+    eff_fv: bool,
+) {
+    for (local_dy, dst_row) in dst_band.chunks_exact_mut(w).enumerate() {
+        let dy = dst_y_start + local_dy;
+        let sy = if eff_fv { h - 1 - dy } else { dy };
+        let src_row = &src_pixels[sy * w..(sy + 1) * w];
+        if !eff_fh {
+            if !GRAY && !INVERT && !PREMUL {
+                dst_row.copy_from_slice(src_row);
+            } else {
+                for (dst_px, &src_px) in dst_row.iter_mut().zip(src_row) {
+                    *dst_px = map_transform_pixel::<GRAY, INVERT, PREMUL>(src_px);
+                }
+            }
+        } else {
+            for (dst_px, &src_px) in dst_row.iter_mut().zip(src_row.iter().rev()) {
+                *dst_px = map_transform_pixel::<GRAY, INVERT, PREMUL>(src_px);
+            }
+        }
+    }
+}
+
+fn write_transformed_bgra_odd_band<const GRAY: bool, const INVERT: bool, const PREMUL: bool>(
+    src_pixels: &[[u8; 4]],
+    dst_band: &mut [[u8; 4]],
+    w: usize,
+    h: usize,
+    dst_y_start: usize,
+    rev_x: bool,
+    rev_y: bool,
+) {
+    let dst_w = h;
+    let band_h = dst_band.len() / dst_w;
+    let dst_y_end = dst_y_start + band_h;
+    let (src_x_start, src_x_end) = if rev_y {
+        (w - dst_y_end, w - dst_y_start)
+    } else {
+        (dst_y_start, dst_y_end)
+    };
+    let mut tile = [[[0u8; 4]; TRANSPOSE_TILE]; TRANSPOSE_TILE];
+    for bx in (src_x_start..src_x_end).step_by(TRANSPOSE_TILE) {
+        let bw = (src_x_end - bx).min(TRANSPOSE_TILE);
+        let local_dst_y0 = if rev_y {
+            src_x_end - bx - bw
+        } else {
+            bx - src_x_start
+        };
+        for by in (0..h).step_by(TRANSPOSE_TILE) {
+            let bh = (h - by).min(TRANSPOSE_TILE);
+            let dst_x0 = if rev_x { h - by - bh } else { by };
+            for ly in 0..bh {
+                let src_start = (by + ly) * w + bx;
+                let src_row = &src_pixels[src_start..src_start + bw];
+                let tx = if rev_x { bh - 1 - ly } else { ly };
+                assert!(tx < TRANSPOSE_TILE);
+                if rev_y {
+                    for (tile_row, &src_px) in tile[..bw].iter_mut().rev().zip(src_row) {
+                        tile_row[tx] = map_transform_pixel::<GRAY, INVERT, PREMUL>(src_px);
+                    }
+                } else {
+                    for (tile_row, &src_px) in tile[..bw].iter_mut().zip(src_row) {
+                        tile_row[tx] = map_transform_pixel::<GRAY, INVERT, PREMUL>(src_px);
+                    }
+                }
+            }
+            for (ty, tile_row) in tile[..bw].iter().enumerate() {
+                let dst_start = (local_dst_y0 + ty) * dst_w + dst_x0;
+                dst_band[dst_start..dst_start + bh].copy_from_slice(&tile_row[..bh]);
+            }
+        }
+    }
+}
+
+fn write_transformed_bgra_impl<const GRAY: bool, const INVERT: bool, const PREMUL: bool>(
     transform: PinTransform,
     image: &CapturedImage,
-) -> Result<CapturedImage> {
+    dst: &mut [u8],
+) {
     let w = image.width as usize;
     let h = image.height as usize;
+    if w == 0 || h == 0 {
+        return;
+    }
     let src_pixels = image.pixels.as_chunks::<4>().0;
-    let qt = transform.quarter_turns % 4;
-    let mut dst = vec![0u8; image.pixels.len()];
     let dst_pixels = dst.as_chunks_mut::<4>().0;
+    let qt = transform.quarter_turns % 4;
     if qt.is_multiple_of(2) {
         let eff_fh = transform.flip_horizontal ^ (qt == 2);
         let eff_fv = transform.flip_vertical ^ (qt == 2);
-        for dy in 0..h {
-            let sy = if eff_fv { h - 1 - dy } else { dy };
-            let src_row = &src_pixels[sy * w..(sy + 1) * w];
-            let dst_row = &mut dst_pixels[dy * w..(dy + 1) * w];
-            if !eff_fh {
-                if !GRAY && !INVERT {
-                    dst_row.copy_from_slice(src_row);
-                } else {
-                    for (dst_px, &src_px) in dst_row.iter_mut().zip(src_row) {
-                        *dst_px = transform_pixel::<GRAY, INVERT>(src_px);
-                    }
-                }
-            } else {
-                for (dst_px, &src_px) in dst_row.iter_mut().zip(src_row.iter().rev()) {
-                    *dst_px = transform_pixel::<GRAY, INVERT>(src_px);
-                }
-            }
+        let threads = transform_thread_count(w.saturating_mul(h), h);
+        if threads <= 1 {
+            write_transformed_bgra_even_band::<GRAY, INVERT, PREMUL>(
+                src_pixels, dst_pixels, w, h, 0, eff_fh, eff_fv,
+            );
+            return;
         }
-        return Ok(CapturedImage {
-            width: image.width,
-            height: image.height,
-            pixels: dst,
+        let band_rows = h.div_ceil(threads);
+        std::thread::scope(|scope| {
+            for (band_index, dst_band) in dst_pixels.chunks_mut(band_rows * w).enumerate() {
+                let dst_y_start = band_index * band_rows;
+                scope.spawn(move || {
+                    write_transformed_bgra_even_band::<GRAY, INVERT, PREMUL>(
+                        src_pixels,
+                        dst_band,
+                        w,
+                        h,
+                        dst_y_start,
+                        eff_fh,
+                        eff_fv,
+                    );
+                });
+            }
         });
+        return;
     }
 
-    const TILE: usize = 32;
-    let mut tile = [[0u8; 4]; TILE * TILE];
     let dst_w = h;
+    let dst_h = w;
     let rev_x = (qt == 1) ^ transform.flip_vertical;
     let rev_y = (qt == 3) ^ transform.flip_horizontal;
-    for by in (0..h).step_by(TILE) {
-        let bh = (h - by).min(TILE);
-        for bx in (0..w).step_by(TILE) {
-            let bw = (w - bx).min(TILE);
-            for ly in 0..bh {
-                let src_row = &src_pixels[(by + ly) * w + bx..(by + ly) * w + bx + bw];
-                let tx = if rev_x { bh - 1 - ly } else { ly };
-                for (lx, &src_px) in src_row.iter().enumerate() {
-                    let ty = if rev_y { bw - 1 - lx } else { lx };
-                    tile[ty * bh + tx] = transform_pixel::<GRAY, INVERT>(src_px);
-                }
-            }
-            let dst_x0 = if rev_x { h - by - bh } else { by };
-            let dst_y0 = if rev_y { w - bx - bw } else { bx };
-            for ty in 0..bw {
-                let dst_start = (dst_y0 + ty) * dst_w + dst_x0;
-                dst_pixels[dst_start..dst_start + bh]
-                    .copy_from_slice(&tile[ty * bh..(ty + 1) * bh]);
-            }
-        }
+    let threads = transform_thread_count(w.saturating_mul(h), dst_h);
+    if threads <= 1 {
+        write_transformed_bgra_odd_band::<GRAY, INVERT, PREMUL>(
+            src_pixels, dst_pixels, w, h, 0, rev_x, rev_y,
+        );
+        return;
     }
-    Ok(CapturedImage {
-        width: image.height,
-        height: image.width,
-        pixels: dst,
-    })
+    let band_rows = dst_h.div_ceil(threads).div_ceil(TRANSPOSE_TILE) * TRANSPOSE_TILE;
+    std::thread::scope(|scope| {
+        for (band_index, dst_band) in dst_pixels.chunks_mut(band_rows * dst_w).enumerate() {
+            let dst_y_start = band_index * band_rows;
+            scope.spawn(move || {
+                write_transformed_bgra_odd_band::<GRAY, INVERT, PREMUL>(
+                    src_pixels,
+                    dst_band,
+                    w,
+                    h,
+                    dst_y_start,
+                    rev_x,
+                    rev_y,
+                );
+            });
+        }
+    });
+}
+
+fn write_transformed_bgra<const PREMUL: bool>(
+    transform: PinTransform,
+    image: &CapturedImage,
+    dst: &mut [u8],
+) {
+    match (transform.grayscale, transform.invert) {
+        (false, false) => {
+            write_transformed_bgra_impl::<false, false, PREMUL>(transform, image, dst)
+        }
+        (true, false) => write_transformed_bgra_impl::<true, false, PREMUL>(transform, image, dst),
+        (false, true) => write_transformed_bgra_impl::<false, true, PREMUL>(transform, image, dst),
+        (true, true) => write_transformed_bgra_impl::<true, true, PREMUL>(transform, image, dst),
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -542,6 +668,7 @@ struct PinPreviewCache {
     content: PinContentKey,
     key: PinRenderKey,
     dib: Dib,
+    needs_refine: bool,
 }
 
 struct PinRenderCache {
@@ -553,17 +680,26 @@ struct PinRenderCache {
     dib: Option<Dib>,
 }
 
+enum RefineSource {
+    Composed(Arc<CapturedImage>),
+    Base {
+        image: Arc<CapturedImage>,
+        transform: PinTransform,
+    },
+}
+
 struct RefineJob {
     generation: u64,
     content: PinContentKey,
     key: PinRenderKey,
-    source: Arc<CapturedImage>,
+    source: RefineSource,
 }
 
 struct RefineResult {
     generation: u64,
     content: PinContentKey,
     key: PinRenderKey,
+    composed: Option<Arc<CapturedImage>>,
     image: Arc<CapturedImage>,
 }
 
@@ -687,13 +823,41 @@ fn refine_worker_loop(shared: Arc<Mutex<RefineShared>>, worker_id: u64, hwnd_raw
                 }
             }
         };
-        let Ok(image) = build_refined_image(
-            &job.source,
-            job.key.width,
-            job.key.height,
-            job.key.penetrate,
-        ) else {
-            continue;
+        let (composed, image) = match &job.source {
+            RefineSource::Composed(source) => {
+                let Ok(image) =
+                    build_refined_image(source, job.key.width, job.key.height, job.key.penetrate)
+                else {
+                    continue;
+                };
+                (None, image)
+            }
+            RefineSource::Base { image, transform } => {
+                let Ok(composed) = transform.apply_ref(image) else {
+                    continue;
+                };
+                let stale = {
+                    let guard = shared
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.cancelled
+                        || guard.pending.is_some()
+                        || job.generation < guard.min_generation
+                };
+                if stale {
+                    continue;
+                }
+                let composed = Arc::new(composed);
+                let Ok(image) = build_refined_image(
+                    &composed,
+                    job.key.width,
+                    job.key.height,
+                    job.key.penetrate,
+                ) else {
+                    continue;
+                };
+                (Some(composed), image)
+            }
         };
         let notify = {
             let mut guard = shared
@@ -715,6 +879,7 @@ fn refine_worker_loop(shared: Arc<Mutex<RefineShared>>, worker_id: u64, hwnd_raw
                 generation: job.generation,
                 content: job.content,
                 key: job.key,
+                composed,
                 image,
             });
             true
@@ -810,7 +975,11 @@ impl PinWindow {
                 });
                 return;
             }
-            visible && state.preview_cache.is_some()
+            visible
+                && state
+                    .preview_cache
+                    .as_ref()
+                    .is_some_and(|preview| preview.needs_refine)
         };
         let host = self.hwnd;
         let toolbar = self.toolbar;
@@ -1984,33 +2153,53 @@ fn elide_ui_text(
 
 #[inline(always)]
 fn premultiply_bgra(mut pixel: [u8; 4]) -> [u8; 4] {
-    match pixel[3] {
-        255 => pixel,
-        0 => [0, 0, 0, 0],
-        alpha => {
-            let alpha = u16::from(alpha);
-            pixel[0] = (u16::from(pixel[0]) * alpha / 255) as u8;
-            pixel[1] = (u16::from(pixel[1]) * alpha / 255) as u8;
-            pixel[2] = (u16::from(pixel[2]) * alpha / 255) as u8;
-            pixel
-        }
+    if pixel[3] == 255 {
+        return pixel;
+    }
+    let alpha = u16::from(pixel[3]);
+    pixel[0] = (u16::from(pixel[0]) * alpha / 255) as u8;
+    pixel[1] = (u16::from(pixel[1]) * alpha / 255) as u8;
+    pixel[2] = (u16::from(pixel[2]) * alpha / 255) as u8;
+    pixel
+}
+
+fn fill_transformed_premultiplied_bgra(
+    source: &CapturedImage,
+    transform: PinTransform,
+    penetrate: bool,
+    dst: &mut [u8],
+) {
+    let (width, height) = transform.dimensions(source.width, source.height);
+    write_transformed_bgra::<true>(transform, source, dst);
+    if penetrate {
+        draw_penetration_border_pixels(dst, width, height);
     }
 }
 
-fn premultiplied_dib(image: &CapturedImage) -> Result<Dib> {
-    let dib = Dib::new(image.width, image.height)?;
-    unsafe {
-        let dst = std::slice::from_raw_parts_mut(dib.bits, image.pixels.len());
-        for (dst_px, &src_px) in dst
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(image.pixels.as_chunks::<4>().0)
-        {
-            *dst_px = premultiply_bgra(src_px);
-        }
-    }
+fn transformed_premultiplied_dib(
+    source: &CapturedImage,
+    transform: PinTransform,
+    penetrate: bool,
+    reusable: Option<Dib>,
+) -> Result<Dib> {
+    source.validate().context("Pin image dimensions invalid")?;
+    let (width, height) = transform.dimensions(source.width, source.height);
+    let dib = match reusable {
+        Some(dib) if dib.width == width && dib.height == height => dib,
+        _ => Dib::new(width, height)?,
+    };
+    let byte_len = width as usize * height as usize * 4;
+    let dst = unsafe { std::slice::from_raw_parts_mut(dib.bits, byte_len) };
+    fill_transformed_premultiplied_bgra(source, transform, penetrate, dst);
     Ok(dib)
+}
+
+fn premultiplied_dib_into(image: &CapturedImage, reusable: Option<Dib>) -> Result<Dib> {
+    transformed_premultiplied_dib(image, PinTransform::default(), false, reusable)
+}
+
+fn premultiplied_dib(image: &CapturedImage) -> Result<Dib> {
+    premultiplied_dib_into(image, None)
 }
 
 fn resize_triangle_bgra(source: &CapturedImage, width: u32, height: u32) -> Result<CapturedImage> {
@@ -2143,16 +2332,262 @@ fn fill_fast_preview_premultiplied_bgra(
     }
 }
 
+fn fill_fast_transformed_preview_impl<const GRAY: bool, const INVERT: bool>(
+    source: &CapturedImage,
+    transform: PinTransform,
+    width: u32,
+    height: u32,
+    dst: &mut [u8],
+) {
+    let src_w = source.width as usize;
+    let src_h = source.height as usize;
+    let dst_w = width as usize;
+    let dst_h = height as usize;
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return;
+    }
+    let src_pixels = source.pixels.as_chunks::<4>().0;
+    let dst_pixels = dst.as_chunks_mut::<4>().0;
+    let qt = transform.quarter_turns % 4;
+    let use_nearest = u64::from(width) * u64::from(height) > BILINEAR_PREVIEW_MAX_PIXELS
+        || (src_w == 1 && src_h == 1);
+
+    if qt.is_multiple_of(2) {
+        let eff_fh = transform.flip_horizontal ^ (qt == 2);
+        let eff_fv = transform.flip_vertical ^ (qt == 2);
+        if use_nearest {
+            let x_map: Vec<usize> = (0..dst_w)
+                .map(|dx| {
+                    let tx = ((dx as u64 * 2 + 1) * src_w as u64 / (dst_w as u64 * 2))
+                        .min(src_w as u64 - 1) as usize;
+                    if eff_fh { src_w - 1 - tx } else { tx }
+                })
+                .collect();
+            for (dy, dst_row) in dst_pixels.chunks_exact_mut(dst_w).enumerate() {
+                let ty = ((dy as u64 * 2 + 1) * src_h as u64 / (dst_h as u64 * 2))
+                    .min(src_h as u64 - 1) as usize;
+                let sy = if eff_fv { src_h - 1 - ty } else { ty };
+                let src_row = &src_pixels[sy * src_w..(sy + 1) * src_w];
+                for (dst_px, &sx) in dst_row.iter_mut().zip(&x_map) {
+                    *dst_px = map_transform_pixel::<GRAY, INVERT, true>(src_row[sx]);
+                }
+            }
+        } else {
+            const MASK_LOW8_PER_16: u64 = 0x00ff_00ff_00ff_00ff;
+            const ROUND_HALF_8: u64 = 0x0080_0080_0080_0080;
+            let x_samples: Vec<(usize, usize, u32)> = (0..dst_w)
+                .map(|dx| {
+                    let (tx0, tx1, wx) = bilinear_sample_coord(dx, src_w, dst_w);
+                    if eff_fh {
+                        (src_w - 1 - tx0, src_w - 1 - tx1, wx)
+                    } else {
+                        (tx0, tx1, wx)
+                    }
+                })
+                .collect();
+            for (dy, dst_row) in dst_pixels.chunks_exact_mut(dst_w).enumerate() {
+                let (ty0, ty1, wy) = bilinear_sample_coord(dy, src_h, dst_h);
+                let (y0, y1) = if eff_fv {
+                    (src_h - 1 - ty0, src_h - 1 - ty1)
+                } else {
+                    (ty0, ty1)
+                };
+                let wy_inv = u64::from(256 - wy);
+                let wy = u64::from(wy);
+                let row0 = &src_pixels[y0 * src_w..(y0 + 1) * src_w];
+                let row1 = &src_pixels[y1 * src_w..(y1 + 1) * src_w];
+                for (dst_px, &(x0, x1, wx)) in dst_row.iter_mut().zip(&x_samples) {
+                    let wx_inv = u64::from(256 - wx);
+                    let wx = u64::from(wx);
+                    let top = unpack_bgra_u64(transform_pixel::<GRAY, INVERT>(row0[x0])) * wx_inv
+                        + unpack_bgra_u64(transform_pixel::<GRAY, INVERT>(row0[x1])) * wx;
+                    let bot = unpack_bgra_u64(transform_pixel::<GRAY, INVERT>(row1[x0])) * wx_inv
+                        + unpack_bgra_u64(transform_pixel::<GRAY, INVERT>(row1[x1])) * wx;
+                    let top_r = ((top + ROUND_HALF_8) >> 8) & MASK_LOW8_PER_16;
+                    let bot_r = ((bot + ROUND_HALF_8) >> 8) & MASK_LOW8_PER_16;
+                    let blended =
+                        ((top_r * wy_inv + bot_r * wy + ROUND_HALF_8) >> 8) & MASK_LOW8_PER_16;
+                    *dst_px = premultiply_bgra([
+                        blended as u8,
+                        (blended >> 16) as u8,
+                        (blended >> 32) as u8,
+                        (blended >> 48) as u8,
+                    ]);
+                }
+            }
+        }
+        return;
+    }
+
+    let rev_x = (qt == 1) ^ transform.flip_vertical;
+    let rev_y = (qt == 3) ^ transform.flip_horizontal;
+    if use_nearest {
+        let sy_map: Vec<usize> = (0..dst_w)
+            .map(|dx| {
+                let tx = ((dx as u64 * 2 + 1) * src_h as u64 / (dst_w as u64 * 2))
+                    .min(src_h as u64 - 1) as usize;
+                if rev_x { src_h - 1 - tx } else { tx }
+            })
+            .collect();
+        let sx_map: Vec<usize> = (0..dst_h)
+            .map(|dy| {
+                let ty = ((dy as u64 * 2 + 1) * src_w as u64 / (dst_h as u64 * 2))
+                    .min(src_w as u64 - 1) as usize;
+                if rev_y { src_w - 1 - ty } else { ty }
+            })
+            .collect();
+        let mut tile = [[[0u8; 4]; TRANSPOSE_TILE]; TRANSPOSE_TILE];
+        for by in (0..dst_h).step_by(TRANSPOSE_TILE) {
+            let bh = (dst_h - by).min(TRANSPOSE_TILE);
+            let sx_slice = &sx_map[by..by + bh];
+            for bx in (0..dst_w).step_by(TRANSPOSE_TILE) {
+                let bw = (dst_w - bx).min(TRANSPOSE_TILE);
+                for (lx, &sy) in sy_map[bx..bx + bw].iter().enumerate() {
+                    let src_row = &src_pixels[sy * src_w..(sy + 1) * src_w];
+                    for (tile_row, &sx) in tile[..bh].iter_mut().zip(sx_slice) {
+                        tile_row[lx] = map_transform_pixel::<GRAY, INVERT, true>(src_row[sx]);
+                    }
+                }
+                for (ly, tile_row) in tile[..bh].iter().enumerate() {
+                    let dst_start = (by + ly) * dst_w + bx;
+                    dst_pixels[dst_start..dst_start + bw].copy_from_slice(&tile_row[..bw]);
+                }
+            }
+        }
+    } else {
+        const MASK_LOW8_PER_16: u64 = 0x00ff_00ff_00ff_00ff;
+        const ROUND_HALF_8: u64 = 0x0080_0080_0080_0080;
+        let sy_samples: Vec<(usize, usize, u32)> = (0..dst_w)
+            .map(|dx| {
+                let (tx0, tx1, wx) = bilinear_sample_coord(dx, src_h, dst_w);
+                if rev_x {
+                    (src_h - 1 - tx0, src_h - 1 - tx1, wx)
+                } else {
+                    (tx0, tx1, wx)
+                }
+            })
+            .collect();
+        let sx_samples: Vec<(usize, usize, u32)> = (0..dst_h)
+            .map(|dy| {
+                let (ty0, ty1, wy) = bilinear_sample_coord(dy, src_w, dst_h);
+                if rev_y {
+                    (src_w - 1 - ty0, src_w - 1 - ty1, wy)
+                } else {
+                    (ty0, ty1, wy)
+                }
+            })
+            .collect();
+        let mut tile = [[[0u8; 4]; TRANSPOSE_TILE]; TRANSPOSE_TILE];
+        for by in (0..dst_h).step_by(TRANSPOSE_TILE) {
+            let bh = (dst_h - by).min(TRANSPOSE_TILE);
+            let sx_slice = &sx_samples[by..by + bh];
+            for bx in (0..dst_w).step_by(TRANSPOSE_TILE) {
+                let bw = (dst_w - bx).min(TRANSPOSE_TILE);
+                for (lx, &(sy0, sy1, wx)) in sy_samples[bx..bx + bw].iter().enumerate() {
+                    let wx_inv = u64::from(256 - wx);
+                    let wx = u64::from(wx);
+                    let row0 = &src_pixels[sy0 * src_w..(sy0 + 1) * src_w];
+                    let row1 = &src_pixels[sy1 * src_w..(sy1 + 1) * src_w];
+                    for (tile_row, &(sx0, sx1, wy)) in tile[..bh].iter_mut().zip(sx_slice) {
+                        let wy_inv = u64::from(256 - wy);
+                        let wy = u64::from(wy);
+                        let top = unpack_bgra_u64(transform_pixel::<GRAY, INVERT>(row0[sx0]))
+                            * wx_inv
+                            + unpack_bgra_u64(transform_pixel::<GRAY, INVERT>(row1[sx0])) * wx;
+                        let bot = unpack_bgra_u64(transform_pixel::<GRAY, INVERT>(row0[sx1]))
+                            * wx_inv
+                            + unpack_bgra_u64(transform_pixel::<GRAY, INVERT>(row1[sx1])) * wx;
+                        let top_r = ((top + ROUND_HALF_8) >> 8) & MASK_LOW8_PER_16;
+                        let bot_r = ((bot + ROUND_HALF_8) >> 8) & MASK_LOW8_PER_16;
+                        let blended =
+                            ((top_r * wy_inv + bot_r * wy + ROUND_HALF_8) >> 8) & MASK_LOW8_PER_16;
+                        tile_row[lx] = premultiply_bgra([
+                            blended as u8,
+                            (blended >> 16) as u8,
+                            (blended >> 32) as u8,
+                            (blended >> 48) as u8,
+                        ]);
+                    }
+                }
+                for (ly, tile_row) in tile[..bh].iter().enumerate() {
+                    let dst_start = (by + ly) * dst_w + bx;
+                    dst_pixels[dst_start..dst_start + bw].copy_from_slice(&tile_row[..bw]);
+                }
+            }
+        }
+    }
+}
+
+fn fill_fast_transformed_preview_premultiplied_bgra(
+    source: &CapturedImage,
+    transform: PinTransform,
+    width: u32,
+    height: u32,
+    penetrate: bool,
+    dst: &mut [u8],
+) {
+    if transform.is_identity() {
+        fill_fast_preview_premultiplied_bgra(source, width, height, penetrate, dst);
+        return;
+    }
+    let (trans_w, trans_h) = transform.dimensions(source.width, source.height);
+    if width == trans_w && height == trans_h {
+        fill_transformed_premultiplied_bgra(source, transform, penetrate, dst);
+        return;
+    }
+    match (transform.grayscale, transform.invert) {
+        (false, false) => fill_fast_transformed_preview_impl::<false, false>(
+            source, transform, width, height, dst,
+        ),
+        (true, false) => {
+            fill_fast_transformed_preview_impl::<true, false>(source, transform, width, height, dst)
+        }
+        (false, true) => {
+            fill_fast_transformed_preview_impl::<false, true>(source, transform, width, height, dst)
+        }
+        (true, true) => {
+            fill_fast_transformed_preview_impl::<true, true>(source, transform, width, height, dst)
+        }
+    }
+    if penetrate {
+        draw_penetration_border_pixels(dst, width, height);
+    }
+}
+
 fn fast_scale_premultiplied_dib(
     source: &CapturedImage,
     width: u32,
     height: u32,
     penetrate: bool,
+    reusable: Option<Dib>,
 ) -> Result<Dib> {
-    let dib = Dib::new(width, height)?;
+    let dib = match reusable {
+        Some(dib) if dib.width == width && dib.height == height => dib,
+        _ => Dib::new(width, height)?,
+    };
     let byte_len = width as usize * height as usize * 4;
     let dst = unsafe { std::slice::from_raw_parts_mut(dib.bits, byte_len) };
     fill_fast_preview_premultiplied_bgra(source, width, height, penetrate, dst);
+    Ok(dib)
+}
+
+fn fast_transform_scale_premultiplied_dib(
+    source: &CapturedImage,
+    transform: PinTransform,
+    width: u32,
+    height: u32,
+    penetrate: bool,
+    reusable: Option<Dib>,
+) -> Result<Dib> {
+    let dib = match reusable {
+        Some(dib) if dib.width == width && dib.height == height => dib,
+        _ => Dib::new(width, height)?,
+    };
+    let byte_len = width as usize * height as usize * 4;
+    let dst = unsafe { std::slice::from_raw_parts_mut(dib.bits, byte_len) };
+    fill_fast_transformed_preview_premultiplied_bgra(
+        source, transform, width, height, penetrate, dst,
+    );
     Ok(dib)
 }
 
@@ -2597,11 +3032,16 @@ impl PinState {
                 let _ = ReleaseCapture();
             }
         }
+        let previous = self.transform;
         self.transform.change(action);
         self.cancel_refine();
-        self.composed_cache = None;
-        self.preview_cache = None;
-        self.render_cache = None;
+        if self.transform != previous {
+            self.composed_cache = None;
+            if self.collapsed {
+                self.preview_cache = None;
+                self.render_cache = None;
+            }
+        }
         self.draw_interactive(self.host)?;
         self.queue_dirty_meta();
         Ok(())
@@ -2965,17 +3405,43 @@ impl PinState {
         Ok((content, image))
     }
 
+    fn take_reusable_dib(&mut self, width: u32, height: u32) -> Option<Dib> {
+        let mut reusable = None;
+        if let Some(preview) = self.preview_cache.take()
+            && preview.dib.width == width
+            && preview.dib.height == height
+        {
+            reusable = Some(preview.dib);
+        }
+        if let Some(render) = self.render_cache.take()
+            && reusable.is_none()
+            && let Some(dib) = render.dib
+            && dib.width == width
+            && dib.height == height
+        {
+            reusable = Some(dib);
+        }
+        reusable
+    }
+
     fn prepare_render_cache(&mut self) -> Result<()> {
         let key = self.current_render_key();
         self.cancel_refine();
-        self.preview_cache = None;
         if self.render_cache_matches(&key) {
+            self.preview_cache = None;
             return Ok(());
         }
+        let reusable_dib = if self.target.is_none() {
+            self.take_reusable_dib(key.width, key.height)
+        } else {
+            self.preview_cache = None;
+            self.render_cache = None;
+            None
+        };
         let (content, composed) = self.prepare_composed_image()?;
         let image = build_refined_image(&composed, key.width, key.height, key.penetrate)?;
         let dib = if self.target.is_none() {
-            Some(premultiplied_dib(&image)?)
+            Some(premultiplied_dib_into(&image, reusable_dib)?)
         } else {
             None
         };
@@ -3081,39 +3547,92 @@ impl PinState {
         if self.render_cache_matches(&key) {
             return self.draw(hwnd);
         }
-        let (content, composed) = self.prepare_composed_image()?;
-        let max_pixels = (u64::from(composed.width) * u64::from(composed.height))
-            .max(u64::from(key.width) * u64::from(key.height));
-        if (key.width == composed.width && key.height == composed.height)
-            || max_pixels < ASYNC_REFINE_MIN_PIXELS
-        {
-            return self.draw(hwnd);
-        }
         if let Some(preview) = &self.preview_cache
             && preview.key == key
             && self.content_matches(&preview.content)
         {
+            let needs_refine = preview.needs_refine;
             let opacity = self.effective_opacity();
             self.present_static_dib(hwnd, &preview.dib, opacity)?;
             self.position_toolbar()?;
             if !self.toolbar.is_invalid() && unsafe { IsWindowVisible(self.toolbar).as_bool() } {
                 self.draw_toolbar()?;
             }
-            unsafe {
-                SetTimer(Some(hwnd), REFINE_TIMER_ID, REFINE_DELAY_MS, None);
+            if needs_refine {
+                unsafe {
+                    SetTimer(Some(hwnd), REFINE_TIMER_ID, REFINE_DELAY_MS, None);
+                }
             }
             return Ok(());
         }
+        let (content, base) = self.prepare_base_image()?;
+        let (transformed_w, transformed_h) = self.transform.dimensions(base.width, base.height);
+        let max_pixels = (u64::from(transformed_w) * u64::from(transformed_h))
+            .max(u64::from(key.width) * u64::from(key.height));
+        if max_pixels < ASYNC_REFINE_MIN_PIXELS {
+            return self.draw(hwnd);
+        }
+        if key.width == transformed_w && key.height == transformed_h {
+            self.cancel_refine();
+            let reusable_dib = self.take_reusable_dib(key.width, key.height);
+            let dib =
+                transformed_premultiplied_dib(&base, self.transform, key.penetrate, reusable_dib)?;
+            let opacity = self.effective_opacity();
+            self.present_static_dib(hwnd, &dib, opacity)?;
+            self.preview_cache = Some(PinPreviewCache {
+                content,
+                key,
+                dib,
+                needs_refine: false,
+            });
+            self.position_toolbar()?;
+            if !self.toolbar.is_invalid() && unsafe { IsWindowVisible(self.toolbar).as_bool() } {
+                self.draw_toolbar()?;
+            }
+            return Ok(());
+        }
+        let composed = if self.transform.is_identity() {
+            Some(self.prepare_composed_image()?.1)
+        } else {
+            self.composed_cache
+                .as_ref()
+                .filter(|composed| {
+                    composed.transform == self.transform && self.content_matches(&composed.content)
+                })
+                .map(|composed| Arc::clone(&composed.image))
+        };
         self.refine_generation = self.refine_generation.wrapping_add(1);
         self.refine.clear_stale(self.refine_generation);
         // Release the previous scaled exact cache so interactive zoom does not hold duplicate DIBs.
-        self.render_cache = None;
-        let dib = fast_scale_premultiplied_dib(&composed, key.width, key.height, key.penetrate)?;
+        let reusable_dib = self.take_reusable_dib(key.width, key.height);
+        let dib = if let Some(composed) = composed {
+            fast_scale_premultiplied_dib(
+                &composed,
+                key.width,
+                key.height,
+                key.penetrate,
+                reusable_dib,
+            )?
+        } else {
+            fast_transform_scale_premultiplied_dib(
+                &base,
+                self.transform,
+                key.width,
+                key.height,
+                key.penetrate,
+                reusable_dib,
+            )?
+        };
         self.info.bounds.width = f64::from(key.width);
         self.info.bounds.height = f64::from(key.height);
         let opacity = self.effective_opacity();
         self.present_static_dib(hwnd, &dib, opacity)?;
-        self.preview_cache = Some(PinPreviewCache { content, key, dib });
+        self.preview_cache = Some(PinPreviewCache {
+            content,
+            key,
+            dib,
+            needs_refine: true,
+        });
         self.position_toolbar()?;
         if !self.toolbar.is_invalid() && unsafe { IsWindowVisible(self.toolbar).as_bool() } {
             self.draw_toolbar()?;
@@ -3135,16 +3654,45 @@ impl PinState {
         let Some(preview) = &self.preview_cache else {
             return Ok(());
         };
+        if !preview.needs_refine {
+            return Ok(());
+        }
         let key = self.current_render_key();
         if preview.key != key || !self.content_matches(&preview.content) {
             return self.draw(hwnd);
         }
-        let (content, composed) = self.prepare_composed_image()?;
+        let (content, source) = if let Some(composed) = &self.composed_cache
+            && composed.transform == self.transform
+            && self.content_matches(&composed.content)
+        {
+            (
+                composed.content.clone(),
+                RefineSource::Composed(Arc::clone(&composed.image)),
+            )
+        } else {
+            let (content, base) = self.prepare_base_image()?;
+            if self.transform.is_identity() {
+                self.composed_cache = Some(PinComposedCache {
+                    content: content.clone(),
+                    transform: self.transform,
+                    image: Arc::clone(&base),
+                });
+                (content, RefineSource::Composed(base))
+            } else {
+                (
+                    content,
+                    RefineSource::Base {
+                        image: base,
+                        transform: self.transform,
+                    },
+                )
+            }
+        };
         let job = RefineJob {
             generation: self.refine_generation,
             content,
             key,
-            source: composed,
+            source,
         };
         self.refine.enqueue(hwnd, job);
         Ok(())
@@ -3164,12 +3712,19 @@ impl PinState {
         {
             return Ok(());
         }
-        let dib = premultiplied_dib(&result.image)?;
+        let reusable_dib = self.take_reusable_dib(result.image.width, result.image.height);
+        let dib = premultiplied_dib_into(&result.image, reusable_dib)?;
         let opacity = self.effective_opacity();
         self.info.bounds.width = f64::from(result.image.width);
         self.info.bounds.height = f64::from(result.image.height);
         self.present_static_dib(hwnd, &dib, opacity)?;
-        self.preview_cache = None;
+        if let Some(composed) = result.composed {
+            self.composed_cache = Some(PinComposedCache {
+                content: result.content.clone(),
+                transform: result.key.transform,
+                image: composed,
+            });
+        }
         self.render_cache = Some(PinRenderCache {
             editor: result.content.editor,
             pending_tool: result.content.pending_tool,
@@ -3217,6 +3772,23 @@ impl PinState {
             return Ok(());
         }
         self.reposition_editor(hwnd);
+        if self.target.is_none() {
+            let key = self.current_render_key();
+            if let Some(preview) = &self.preview_cache
+                && !preview.needs_refine
+                && preview.key == key
+                && self.content_matches(&preview.content)
+            {
+                self.present_static_dib(hwnd, &preview.dib, opacity)?;
+                self.cancel_refine();
+                self.position_toolbar()?;
+                if !self.toolbar.is_invalid() && unsafe { IsWindowVisible(self.toolbar).as_bool() }
+                {
+                    self.draw_toolbar()?;
+                }
+                return Ok(());
+            }
+        }
         self.prepare_render_cache()?;
         let (width, height) = {
             let cache = self
@@ -6965,6 +7537,7 @@ mod interactive_scale_tests {
                 generation: stale_gen,
                 content: stale_content,
                 key: stale_key,
+                composed: None,
                 image: Arc::new(CapturedImage {
                     width: 4,
                     height: 4,
@@ -7056,6 +7629,357 @@ mod interactive_scale_tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .cancelled
         );
+        assert!(wait_for_worker_idle(&worker, Duration::from_secs(5)));
+
+        drop(manager);
+        std::fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn direct_transformed_dib_and_scaled_preview_match_reference_byte_for_byte() -> Result<()> {
+        for (src_w, src_h) in [(73, 59), (1, 5), (5, 1), (32, 32), (33, 65)] {
+            let source = synthetic_alpha_image(src_w, src_h);
+            for quarter_turns in 0..4 {
+                for flip_horizontal in [false, true] {
+                    for flip_vertical in [false, true] {
+                        for grayscale in [false, true] {
+                            for invert in [false, true] {
+                                let transform = PinTransform {
+                                    quarter_turns,
+                                    flip_horizontal,
+                                    flip_vertical,
+                                    grayscale,
+                                    invert,
+                                };
+                                let reference = reference_transform(transform, &source);
+                                let (w, h) = (reference.width, reference.height);
+                                for penetrate in [false, true] {
+                                    let mut expected_img = reference.clone();
+                                    if penetrate {
+                                        draw_penetration_border(&mut expected_img);
+                                    }
+                                    let expected: Vec<u8> = expected_img
+                                        .pixels
+                                        .as_chunks::<4>()
+                                        .0
+                                        .iter()
+                                        .flat_map(|&px| premultiply_bgra(px))
+                                        .collect();
+                                    let mut actual = vec![0u8; expected.len()];
+                                    fill_transformed_premultiplied_bgra(
+                                        &source,
+                                        transform,
+                                        penetrate,
+                                        &mut actual,
+                                    );
+                                    assert_eq!(actual, expected);
+
+                                    // Verify scaled transformed preview matches composing first.
+                                    if src_w == 73 && src_h == 59 {
+                                        let (dst_w, dst_h) =
+                                            if w > h { (41, 29) } else { (29, 41) };
+                                        let mut expected_scaled =
+                                            vec![0u8; dst_w as usize * dst_h as usize * 4];
+                                        fill_fast_preview_premultiplied_bgra(
+                                            &reference,
+                                            dst_w,
+                                            dst_h,
+                                            penetrate,
+                                            &mut expected_scaled,
+                                        );
+                                        let mut actual_scaled = vec![0u8; expected_scaled.len()];
+                                        fill_fast_transformed_preview_premultiplied_bgra(
+                                            &source,
+                                            transform,
+                                            dst_w,
+                                            dst_h,
+                                            penetrate,
+                                            &mut actual_scaled,
+                                        );
+                                        assert_eq!(actual_scaled, expected_scaled);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Exercise the multi-threaded band splitter on a non-square, non-tile-aligned >1MP image.
+        let large = synthetic_alpha_image(1201, 853);
+        let src_px = large.pixels.as_chunks::<4>().0;
+        for transform in [
+            PinTransform {
+                quarter_turns: 1,
+                ..Default::default()
+            },
+            PinTransform {
+                quarter_turns: 3,
+                flip_horizontal: true,
+                ..Default::default()
+            },
+            PinTransform {
+                quarter_turns: 1,
+                flip_vertical: true,
+                grayscale: true,
+                invert: true,
+                ..Default::default()
+            },
+            PinTransform {
+                quarter_turns: 2,
+                flip_horizontal: true,
+                ..Default::default()
+            },
+        ] {
+            let (out_w, out_h) = transform.dimensions(large.width, large.height);
+            let mut parallel_out = vec![0u8; large.pixels.len()];
+            fill_transformed_premultiplied_bgra(&large, transform, true, &mut parallel_out);
+
+            let mut single_out = vec![0u8; large.pixels.len()];
+            let single_px = single_out.as_chunks_mut::<4>().0;
+            let qt = transform.quarter_turns % 4;
+            if qt.is_multiple_of(2) {
+                let eff_fh = transform.flip_horizontal ^ (qt == 2);
+                let eff_fv = transform.flip_vertical ^ (qt == 2);
+                write_transformed_bgra_even_band::<false, false, true>(
+                    src_px,
+                    single_px,
+                    large.width as usize,
+                    large.height as usize,
+                    0,
+                    eff_fh,
+                    eff_fv,
+                );
+            } else {
+                let rev_x = (qt == 1) ^ transform.flip_vertical;
+                let rev_y = (qt == 3) ^ transform.flip_horizontal;
+                if transform.grayscale && transform.invert {
+                    write_transformed_bgra_odd_band::<true, true, true>(
+                        src_px,
+                        single_px,
+                        large.width as usize,
+                        large.height as usize,
+                        0,
+                        rev_x,
+                        rev_y,
+                    );
+                } else {
+                    write_transformed_bgra_odd_band::<false, false, true>(
+                        src_px,
+                        single_px,
+                        large.width as usize,
+                        large.height as usize,
+                        0,
+                        rev_x,
+                        rev_y,
+                    );
+                }
+            }
+            draw_penetration_border_pixels(&mut single_out, out_w, out_h);
+            assert_eq!(parallel_out, single_out);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_100pct_rotations_skip_composed_cache_keep_exact_dib_and_cancel_stale_refine()
+    -> Result<()> {
+        let _desktop = NATIVE_WINDOW_TEST_LOCK.lock().unwrap();
+        let directory = std::env::temp_dir().join(format!("orbment-pin-rot100-{:?}", unsafe {
+            CoCreateGuid()?
+        }));
+        let mut manager = PinManager::new(&directory, Rc::new(D2dContext::new()?))?;
+        let id = manager.image_pin(synthetic_alpha_image(640, 480), Point { x: 40., y: 40. })?;
+        let mut scene = Scene::default();
+        scene.add(
+            MarkKind::Rectangle {
+                bounds: ui_rect(30., 20., 160., 90.),
+            },
+            MarkStyle {
+                argb: 0xff2080d0,
+                fill: true,
+                ..Default::default()
+            },
+        );
+        manager.set_scene(&id, scene)?;
+        let baseline_full = manager.image(&id)?;
+        let baseline_ocr = manager.ocr_image(&id)?;
+        let initial_bounds = manager.bounds(&id)?;
+        let hwnd = manager.pins[&id].hwnd;
+
+        // Rotate 4 times at 100% (including penetrate border on the 2nd turn) and verify exact DIB.
+        for (step, penetrate) in [(1usize, false), (2, true), (3, true), (4, false)] {
+            {
+                let mut state = manager.pins[&id].state.borrow_mut();
+                state.info.penetrate = penetrate;
+                state.change_transform(TransformAction::RotateRight)?;
+                assert!(state.composed_cache.is_none());
+                assert!(state.render_cache.is_none());
+                let preview = state.preview_cache.as_ref().unwrap();
+                assert!(!preview.needs_refine);
+                let expected_dims = if !step.is_multiple_of(2) {
+                    (480, 640)
+                } else {
+                    (640, 480)
+                };
+                assert_eq!((preview.dib.width, preview.dib.height), expected_dims);
+
+                let (_, base) = state.prepare_base_image()?;
+                let mut expected_img = reference_transform(state.transform, &base);
+                if penetrate {
+                    draw_penetration_border(&mut expected_img);
+                }
+                let expected_bytes: Vec<u8> = expected_img
+                    .pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .flat_map(|&px| premultiply_bgra(px))
+                    .collect();
+                let preview = state.preview_cache.as_ref().unwrap();
+                let actual_bytes =
+                    unsafe { std::slice::from_raw_parts(preview.dib.bits, expected_bytes.len()) };
+                assert_eq!(actual_bytes, expected_bytes.as_slice());
+
+                let sample = Point { x: 123.5, y: 77.25 };
+                let display = state.transform.map_point(sample, 640., 480.);
+                assert_eq!(state.source_point(display), sample);
+            }
+            let mut rect = RECT::default();
+            unsafe { GetWindowRect(hwnd, &mut rect)? };
+            let expected_size = if !step.is_multiple_of(2) {
+                (480, 640)
+            } else {
+                (640, 480)
+            };
+            assert_eq!(
+                (rect.right - rect.left, rect.bottom - rect.top),
+                expected_size
+            );
+        }
+
+        // Full 360-degree cycle has no drift in bounds, export, or OCR.
+        assert_eq!(manager.bounds(&id)?, initial_bounds);
+        assert_eq!(
+            manager.pins[&id].state.borrow().transform,
+            PinTransform::default()
+        );
+        assert_eq!(manager.image(&id)?.pixels, baseline_full.pixels);
+        assert_eq!(manager.ocr_image(&id)?.pixels, baseline_ocr.pixels);
+
+        // Same-dimension transforms (flip / grayscale / invert) reuse the existing DIB in place.
+        let dib_bits_before = {
+            let mut state = manager.pins[&id].state.borrow_mut();
+            state.change_transform(TransformAction::RotateRight)?;
+            state.preview_cache.as_ref().unwrap().dib.bits
+        };
+        for action in [
+            TransformAction::FlipHorizontal,
+            TransformAction::Grayscale,
+            TransformAction::Invert,
+        ] {
+            let mut state = manager.pins[&id].state.borrow_mut();
+            state.change_transform(action)?;
+            let preview = state.preview_cache.as_ref().unwrap();
+            assert!(!preview.needs_refine);
+            assert_eq!(preview.dib.bits, dib_bits_before);
+        }
+
+        // Opacity changes reuse the 100% exact DIB without regenerating.
+        send_wheel(hwnd, -120, true);
+        assert_eq!(
+            manager.pins[&id]
+                .state
+                .borrow()
+                .preview_cache
+                .as_ref()
+                .unwrap()
+                .dib
+                .bits,
+            dib_bits_before
+        );
+
+        // Stale refinement from a scaled zoom cannot overwrite a newer 100% rotation.
+        send_wheel(hwnd, -120, false);
+        let (stale_gen, stale_content, stale_key) = {
+            let state = manager.pins[&id].state.borrow();
+            let preview = state.preview_cache.as_ref().unwrap();
+            assert!(preview.needs_refine);
+            (
+                state.refine_generation,
+                preview.content.clone(),
+                preview.key.clone(),
+            )
+        };
+        {
+            let mut state = manager.pins[&id].state.borrow_mut();
+            state.info.scale_pct = 100.;
+            state.change_transform(TransformAction::RotateLeft)?;
+            let preview = state.preview_cache.as_ref().unwrap();
+            assert!(!preview.needs_refine);
+            assert_eq!((preview.dib.width, preview.dib.height), (640, 480));
+        }
+        let worker = manager.pins[&id].state.borrow().refine.clone();
+        {
+            let mut guard = worker
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.ready = Some(RefineResult {
+                generation: stale_gen,
+                content: stale_content,
+                key: stale_key,
+                composed: None,
+                image: Arc::new(CapturedImage {
+                    width: 4,
+                    height: 4,
+                    pixels: vec![0; 4 * 4 * 4],
+                }),
+            });
+        }
+        unsafe {
+            SendMessageW(hwnd, REFINE_READY_MESSAGE, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+        {
+            let state = manager.pins[&id].state.borrow();
+            assert!(state.render_cache.is_none());
+            let preview = state.preview_cache.as_ref().unwrap();
+            assert!(!preview.needs_refine);
+            assert_eq!((preview.dib.width, preview.dib.height), (640, 480));
+        }
+
+        // Scaled rotation skips sync composed_cache on UI thread, then refines asynchronously.
+        {
+            let mut state = manager.pins[&id].state.borrow_mut();
+            state.info.scale_pct = 75.;
+            state.change_transform(TransformAction::RotateRight)?;
+            assert!(state.composed_cache.is_none());
+            let preview = state.preview_cache.as_ref().unwrap();
+            assert!(preview.needs_refine);
+            assert_eq!((preview.dib.width, preview.dib.height), (360, 480));
+        }
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_TIMER,
+                Some(WPARAM(REFINE_TIMER_ID)),
+                Some(LPARAM(0)),
+            );
+        }
+        assert!(wait_for_refine_ready(&worker, Duration::from_secs(5)));
+        drain_posted_refine_messages(hwnd);
+        unsafe {
+            SendMessageW(hwnd, REFINE_READY_MESSAGE, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+        {
+            let state = manager.pins[&id].state.borrow();
+            assert!(state.preview_cache.is_none());
+            assert!(state.composed_cache.is_some());
+            let cache = state.render_cache.as_ref().unwrap();
+            assert_eq!((cache.image.width, cache.image.height), (360, 480));
+        }
         assert!(wait_for_worker_idle(&worker, Duration::from_secs(5)));
 
         drop(manager);

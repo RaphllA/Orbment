@@ -3,6 +3,7 @@ use orbment_core::config::FileSearchConfig;
 use serde::Serialize;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct SearchResult {
@@ -614,6 +615,126 @@ impl CompiledExt {
     }
 }
 
+#[inline]
+fn has_zero_byte(word: u64) -> u64 {
+    word.wrapping_sub(0x0101_0101_0101_0101) & !word & 0x8080_8080_8080_8080
+}
+
+#[inline]
+fn find_byte_swar(hay: &[u8], needle: u8) -> Option<usize> {
+    let splat = u64::from_le_bytes([needle; 8]);
+    let (chunks, rem) = hay.as_chunks::<8>();
+    let mut offset = 0usize;
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
+        let mask = has_zero_byte(word ^ splat);
+        if mask != 0 {
+            return Some(offset + (mask.trailing_zeros() >> 3) as usize);
+        }
+        offset += 8;
+    }
+    rem.iter()
+        .position(|&b| b == needle)
+        .map(|pos| offset + pos)
+}
+
+#[inline]
+fn find_ascii_alpha_swar(hay: &[u8], lower: u8) -> Option<usize> {
+    let splat = u64::from_le_bytes([lower; 8]);
+    let (chunks, rem) = hay.as_chunks::<8>();
+    let mut offset = 0usize;
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk) | 0x2020_2020_2020_2020;
+        let mask = has_zero_byte(word ^ splat);
+        if mask != 0 {
+            return Some(offset + (mask.trailing_zeros() >> 3) as usize);
+        }
+        offset += 8;
+    }
+    rem.iter()
+        .position(|&b| (b | 0x20) == lower)
+        .map(|pos| offset + pos)
+}
+
+#[inline]
+fn find_bytes_swar(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    let needle_len = needle.len();
+    if needle_len == 0 {
+        return Some(0);
+    }
+    if hay.len() < needle_len {
+        return None;
+    }
+    let first_byte = needle[0];
+    if needle_len == 1 {
+        return find_byte_swar(hay, first_byte);
+    }
+    let last_idx = needle_len - 1;
+    let last_byte = needle[last_idx];
+    let limit = hay.len() - needle_len;
+    let mut start = 0usize;
+    while start <= limit {
+        let search_slice = &hay[start + last_idx..=limit + last_idx];
+        let rel = find_byte_swar(search_slice, last_byte)?;
+        let candidate = start + rel;
+        if hay[candidate] == first_byte
+            && hay[candidate + 1..candidate + last_idx] == needle[1..last_idx]
+        {
+            return Some(candidate);
+        }
+        start = candidate + 1;
+    }
+    None
+}
+
+#[inline]
+fn ascii_byte_rarity(byte: u8) -> u8 {
+    match byte {
+        b'e' | b'a' | b'i' | b'o' | b'n' | b'r' | b's' | b't' | b'.' => 1,
+        b'l' | b'c' | b'd' | b'u' | b'p' | b'm' | b'_' | b'-' => 2,
+        b'h' | b'g' | b'b' | b'f' | b'y' | b'w' | b'k' | b'v' | b'0'..=b'9' => 3,
+        b'x' | b'z' | b'j' | b'q' => 5,
+        _ => 4,
+    }
+}
+
+/// CJK/Kana/Hangul characters have no case mappings in either direction, so a lowered
+/// UTF-8 string can contain them only if the original UTF-8 bytes contain the exact bytes.
+#[inline]
+fn is_caseless_non_ascii(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3041}'..='\u{3096}'
+            | '\u{30A1}'..='\u{30FA}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{AC00}'..='\u{D7A3}'
+            | '\u{20000}'..='\u{2FA1F}'
+    )
+}
+
+fn extract_caseless_anchor(text: &str) -> Vec<u8> {
+    let mut best = "";
+    let mut run_start: Option<usize> = None;
+    for (idx, ch) in text.char_indices() {
+        if is_caseless_non_ascii(ch) {
+            run_start.get_or_insert(idx);
+        } else if let Some(start) = run_start.take() {
+            let slice = &text[start..idx];
+            if slice.len() > best.len() {
+                best = slice;
+            }
+        }
+    }
+    if let Some(start) = run_start {
+        let slice = &text[start..];
+        if slice.len() > best.len() {
+            best = slice;
+        }
+    }
+    best.as_bytes().to_vec()
+}
+
 struct CompiledText {
     negate: bool,
     text: String,
@@ -624,6 +745,14 @@ struct CompiledText {
     first_is_alpha: bool,
     last_lo: u8,
     last_is_alpha: bool,
+    anchor_pos: usize,
+    anchor_byte: u8,
+    anchor_is_alpha: bool,
+    wildcard_anchor: Option<(u8, bool)>,
+    ascii_non_ascii_safe: bool,
+    safe_ascii_filter_byte: Option<(u8, bool)>,
+    caseless_anchor: Vec<u8>,
+    pure_caseless_literal: bool,
 }
 
 impl CompiledText {
@@ -638,6 +767,51 @@ impl CompiledText {
         let bytes = text.as_bytes();
         let first_lo = bytes.first().copied().unwrap_or(0);
         let last_lo = bytes.last().copied().unwrap_or(0);
+        let (anchor_pos, anchor_byte) = if is_ascii && !has_wildcard && !bytes.is_empty() {
+            bytes
+                .iter()
+                .copied()
+                .enumerate()
+                .max_by_key(|&(_, b)| (ascii_byte_rarity(b), !b.is_ascii_lowercase()))
+                .unwrap_or((0, first_lo))
+        } else {
+            (0, first_lo)
+        };
+        let wildcard_anchor = if is_ascii && has_wildcard {
+            bytes
+                .iter()
+                .copied()
+                .filter(|&b| b != b'*' && b != b'?')
+                .max_by_key(|&b| (ascii_byte_rarity(b), !b.is_ascii_lowercase()))
+                .map(|b| (b, b.is_ascii_lowercase()))
+        } else {
+            None
+        };
+        // Only U+0130 ('İ' -> "i\u{0307}") and U+212A ('K' -> 'k') lowercase
+        // from non-ASCII into ASCII.
+        let ascii_non_ascii_safe = is_ascii
+            && !has_wildcard
+            && !bytes.is_empty()
+            && !bytes.iter().any(|&b| b == b'i' || b == b'k');
+        let safe_ascii_filter_byte = if is_ascii && !ascii_non_ascii_safe {
+            bytes
+                .iter()
+                .copied()
+                .filter(|&b| b != b'*' && b != b'?' && b != b'i' && b != b'k')
+                .max_by_key(|&b| (ascii_byte_rarity(b), !b.is_ascii_lowercase()))
+                .map(|b| (b, b.is_ascii_lowercase()))
+        } else {
+            None
+        };
+        let caseless_anchor = if is_ascii {
+            Vec::new()
+        } else {
+            extract_caseless_anchor(&text)
+        };
+        let pure_caseless_literal = !is_ascii
+            && !has_wildcard
+            && !caseless_anchor.is_empty()
+            && caseless_anchor.len() == bytes.len();
         Self {
             negate,
             text,
@@ -648,6 +822,14 @@ impl CompiledText {
             first_is_alpha: first_lo.is_ascii_lowercase(),
             last_lo,
             last_is_alpha: last_lo.is_ascii_lowercase(),
+            anchor_pos,
+            anchor_byte,
+            anchor_is_alpha: anchor_byte.is_ascii_lowercase(),
+            wildcard_anchor,
+            ascii_non_ascii_safe,
+            safe_ascii_filter_byte,
+            caseless_anchor,
+            pure_caseless_literal,
         }
     }
 
@@ -668,6 +850,16 @@ impl CompiledText {
         }
         let needle = self.text.as_bytes();
         if self.has_wildcard {
+            if let Some((byte, is_alpha)) = self.wildcard_anchor {
+                let found = if is_alpha {
+                    find_ascii_alpha_swar(hay, byte).is_some()
+                } else {
+                    find_byte_swar(hay, byte).is_some()
+                };
+                if !found {
+                    return None;
+                }
+            }
             return wildcard_ascii_ci(needle, hay).then_some(200);
         }
         let needle_len = needle.len();
@@ -678,46 +870,54 @@ impl CompiledText {
             return None;
         }
         if needle_len == 1 {
-            let matches_byte = |byte: u8| {
-                if self.first_is_alpha {
-                    (byte | 0x20) == self.first_lo
-                } else {
-                    byte == self.first_lo
-                }
+            let pos = if self.anchor_is_alpha {
+                find_ascii_alpha_swar(hay, self.anchor_byte)?
+            } else {
+                find_byte_swar(hay, self.anchor_byte)?
             };
-            if matches_byte(hay[0]) {
-                return Some(if hay.len() == 1 { 1000 } else { 500 });
-            }
-            return hay[1..].iter().copied().any(matches_byte).then_some(100);
+            return Some(if pos == 0 {
+                if hay.len() == 1 { 1000 } else { 500 }
+            } else {
+                100
+            });
         }
         let limit = hay.len() - needle_len;
+        let anchor_pos = self.anchor_pos;
         let last_offset = needle_len - 1;
-        for index in 0..=limit {
-            let first = hay[index];
+        let mut start = 0usize;
+        while start <= limit {
+            let search_slice = &hay[start + anchor_pos..=limit + anchor_pos];
+            let rel = if self.anchor_is_alpha {
+                find_ascii_alpha_swar(search_slice, self.anchor_byte)?
+            } else {
+                find_byte_swar(search_slice, self.anchor_byte)?
+            };
+            let candidate = start + rel;
+            let first = hay[candidate];
             let first_ok = if self.first_is_alpha {
                 (first | 0x20) == self.first_lo
             } else {
                 first == self.first_lo
             };
-            if !first_ok {
-                continue;
-            }
-            let last = hay[index + last_offset];
-            let last_ok = if self.last_is_alpha {
-                (last | 0x20) == self.last_lo
-            } else {
-                last == self.last_lo
-            };
-            if !last_ok {
-                continue;
-            }
-            if hay[index + 1..index + last_offset].eq_ignore_ascii_case(&needle[1..last_offset]) {
-                return Some(if index == 0 {
-                    if hay.len() == needle_len { 1000 } else { 500 }
+            if first_ok {
+                let last = hay[candidate + last_offset];
+                let last_ok = if self.last_is_alpha {
+                    (last | 0x20) == self.last_lo
                 } else {
-                    100
-                });
+                    last == self.last_lo
+                };
+                if last_ok
+                    && hay[candidate + 1..candidate + last_offset]
+                        .eq_ignore_ascii_case(&needle[1..last_offset])
+                {
+                    return Some(if candidate == 0 {
+                        if hay.len() == needle_len { 1000 } else { 500 }
+                    } else {
+                        100
+                    });
+                }
             }
+            start = candidate + 1;
         }
         None
     }
@@ -752,8 +952,52 @@ impl CompiledText {
         lower_ready: &mut bool,
         chars_buf: &mut Vec<char>,
     ) -> Option<u64> {
-        let hit = if name_bytes.is_ascii() {
+        let hit = if self.ascii_non_ascii_safe {
             self.match_ascii_bytes(name_bytes)
+                .filter(|_| name_bytes.is_ascii() || std::str::from_utf8(name_bytes).is_ok())
+        } else if self.is_ascii {
+            if name_bytes.is_ascii() {
+                self.match_ascii_bytes(name_bytes)
+            } else if let Some((byte, is_alpha)) = self.safe_ascii_filter_byte {
+                let found = if is_alpha {
+                    find_ascii_alpha_swar(name_bytes, byte).is_some()
+                } else {
+                    find_byte_swar(name_bytes, byte).is_some()
+                };
+                if found {
+                    ensure_lower_name(name_bytes, lower_buf, lower_ready);
+                    self.match_lower_str(lower_buf, chars_buf)
+                } else {
+                    None
+                }
+            } else {
+                ensure_lower_name(name_bytes, lower_buf, lower_ready);
+                self.match_lower_str(lower_buf, chars_buf)
+            }
+        } else if self.pure_caseless_literal {
+            find_bytes_swar(name_bytes, self.text.as_bytes()).and_then(|pos| {
+                if std::str::from_utf8(name_bytes).is_err() {
+                    return None;
+                }
+                Some(if pos == 0 {
+                    if name_bytes.len() == self.text.len() {
+                        1000
+                    } else {
+                        500
+                    }
+                } else {
+                    100
+                })
+            })
+        } else if !self.caseless_anchor.is_empty() {
+            if find_bytes_swar(name_bytes, &self.caseless_anchor).is_some() {
+                ensure_lower_name(name_bytes, lower_buf, lower_ready);
+                self.match_lower_str(lower_buf, chars_buf)
+            } else {
+                None
+            }
+        } else if name_bytes.is_ascii() {
+            None
         } else {
             ensure_lower_name(name_bytes, lower_buf, lower_ready);
             self.match_lower_str(lower_buf, chars_buf)
@@ -1755,6 +1999,380 @@ impl DirPruner {
     }
 }
 
+const PARALLEL_MIN_NODES: usize = 65_536;
+const PARALLEL_MAX_WORKERS: usize = 4;
+const PARALLEL_CHUNK_SIZE: usize = CANCEL_CHECK_INTERVAL * 4;
+
+enum SparseDirEntry {
+    Broken,
+    Pruned,
+    Active(String),
+}
+
+struct SparseDirCache {
+    dirs: HashMap<u32, SparseDirEntry>,
+    chain: Vec<u32>,
+}
+
+impl SparseDirCache {
+    fn new() -> Self {
+        Self {
+            dirs: HashMap::new(),
+            chain: Vec::with_capacity(32),
+        }
+    }
+
+    fn resolve_dir(
+        &mut self,
+        tree: &MftTree,
+        scope: &ScopeAndHistory,
+        start: u32,
+        norm_buf: &mut String,
+    ) -> Option<&SparseDirEntry> {
+        const MAX_CHAIN_DEPTH: usize = 64;
+        let node_count = tree.nodes.len();
+        // Each search worker keeps its own paths. Bound their combined footprint on broad scans.
+        const CACHED_DIRECTORIES_PER_WORKER: usize = 4096;
+        if self.dirs.len() >= CACHED_DIRECTORIES_PER_WORKER && !self.dirs.contains_key(&start) {
+            self.dirs.clear();
+        }
+        self.chain.clear();
+        let mut current = start;
+        let anchor = loop {
+            let current_idx = current as usize;
+            if current_idx >= node_count {
+                for &node_id in &self.chain {
+                    self.dirs.insert(node_id, SparseDirEntry::Broken);
+                }
+                return self.dirs.get(&start);
+            }
+            if self.dirs.contains_key(&current) {
+                break Some(current);
+            }
+            if self.chain.contains(&current) {
+                for &node_id in &self.chain {
+                    self.dirs.insert(node_id, SparseDirEntry::Broken);
+                }
+                return self.dirs.get(&start);
+            }
+            if self.chain.len() >= MAX_CHAIN_DEPTH {
+                return None;
+            }
+            self.chain.push(current);
+            let parent = tree.nodes[current_idx].parent_index;
+            if parent == u32::MAX {
+                break None;
+            }
+            current = parent;
+        };
+
+        enum Mode {
+            Root,
+            Active(u32),
+            Pruned,
+            Broken,
+        }
+
+        let mut mode = match anchor {
+            None => Mode::Root,
+            Some(anchor_id) => match self.dirs.get(&anchor_id) {
+                Some(SparseDirEntry::Active(_)) => Mode::Active(anchor_id),
+                Some(SparseDirEntry::Pruned) => Mode::Pruned,
+                _ => Mode::Broken,
+            },
+        };
+
+        while let Some(dir) = self.chain.pop() {
+            let dir_idx = dir as usize;
+            let name_bytes = raw_name_bytes(tree, dir_idx);
+            match mode {
+                Mode::Broken => {
+                    self.dirs.insert(dir, SparseDirEntry::Broken);
+                }
+                Mode::Pruned if !may_escape_parent_prefix(name_bytes) => {
+                    self.dirs.insert(dir, SparseDirEntry::Pruned);
+                }
+                _ => {
+                    let raw_path = match mode {
+                        Mode::Active(parent_id) if is_fast_component(name_bytes) => {
+                            if let Some(SparseDirEntry::Active(parent_prefix)) =
+                                self.dirs.get(&parent_id)
+                            {
+                                let name = std::str::from_utf8(name_bytes).unwrap_or("");
+                                let mut combined =
+                                    String::with_capacity(parent_prefix.len() + name.len());
+                                combined.push_str(parent_prefix);
+                                combined.push_str(name);
+                                combined
+                            } else {
+                                tree.path(dir_idx).to_string_lossy().into_owned()
+                            }
+                        }
+                        _ => tree.path(dir_idx).to_string_lossy().into_owned(),
+                    };
+                    let child_prefix = dir_child_prefix(&raw_path);
+                    normalize_path_into(&raw_path, norm_buf);
+                    let can_prune = child_prefix.ends_with(['\\', '/']) && !norm_buf.is_empty();
+                    if can_prune && scope.subtree_excluded(norm_buf) {
+                        self.dirs.insert(dir, SparseDirEntry::Pruned);
+                        mode = Mode::Pruned;
+                    } else {
+                        self.dirs.insert(dir, SparseDirEntry::Active(child_prefix));
+                        mode = Mode::Active(dir);
+                    }
+                }
+            }
+        }
+        self.dirs.get(&start)
+    }
+
+    fn check_parent(
+        &mut self,
+        tree: &MftTree,
+        scope: &ScopeAndHistory,
+        node_index: usize,
+        scratch: &mut EvalScratch,
+    ) -> ParentCheck {
+        let parent = tree.nodes[node_index].parent_index;
+        let name_bytes = raw_name_bytes(tree, node_index);
+        if parent == u32::MAX
+            || (parent as usize) >= tree.nodes.len()
+            || may_escape_parent_prefix(name_bytes)
+        {
+            return ParentCheck::FallbackTreePath;
+        }
+        let entry = if self.dirs.contains_key(&parent) {
+            self.dirs.get(&parent)
+        } else {
+            self.resolve_dir(tree, scope, parent, &mut scratch.norm_buf)
+        };
+        match entry {
+            Some(SparseDirEntry::Pruned) => ParentCheck::Skip,
+            Some(SparseDirEntry::Broken) => ParentCheck::Broken,
+            Some(SparseDirEntry::Active(child_prefix)) => {
+                if is_fast_component(name_bytes)
+                    && let Ok(name) = std::str::from_utf8(name_bytes)
+                {
+                    scratch.path_buf.clear();
+                    scratch.path_buf.reserve(child_prefix.len() + name.len());
+                    scratch.path_buf.push_str(child_prefix);
+                    scratch.path_buf.push_str(name);
+                    return ParentCheck::UsePathBuf;
+                }
+                ParentCheck::FallbackTreePath
+            }
+            None => ParentCheck::FallbackTreePath,
+        }
+    }
+}
+
+struct ParallelScanCtx<'a> {
+    tree: &'a MftTree,
+    compiled: &'a CompiledQuery,
+    scope: &'a ScopeAndHistory,
+    chunks: &'a [(usize, usize)],
+    limit: usize,
+    next_chunk: AtomicUsize,
+    cancel_flag: AtomicBool,
+    global_cut_score: AtomicU64,
+}
+
+fn build_scan_chunks(ranges: &[(usize, usize)], chunk_size: usize) -> Vec<(usize, usize)> {
+    let total: usize = ranges.iter().map(|&(start, end)| end - start).sum();
+    let mut chunks = Vec::with_capacity(total.div_ceil(chunk_size));
+    for &(start, end) in ranges {
+        let mut cursor = start;
+        while cursor < end {
+            let next = cursor.saturating_add(chunk_size).min(end);
+            chunks.push((cursor, next));
+            cursor = next;
+        }
+    }
+    chunks
+}
+
+fn scan_chunks_worker<F: FnMut() -> bool>(
+    ctx: &ParallelScanCtx<'_>,
+    mut pending_first: Option<usize>,
+    mut cancel_check: Option<&mut F>,
+) -> Option<TopK> {
+    let mut top_k = TopK::new(ctx.limit, None);
+    let mut dir_cache: Option<SparseDirCache> = None;
+    let mut scratch = EvalScratch::default();
+    let mut visited = 0usize;
+    let mut path_eval_hits = 0usize;
+    let mut published_cut = 0u64;
+
+    loop {
+        if ctx.cancel_flag.load(AtomicOrdering::Relaxed) {
+            return None;
+        }
+        let chunk_idx = pending_first
+            .take()
+            .unwrap_or_else(|| ctx.next_chunk.fetch_add(1, AtomicOrdering::Relaxed));
+        let Some(&(start, end)) = ctx.chunks.get(chunk_idx) else {
+            break;
+        };
+
+        for index in start..end {
+            if visited != 0 && visited.is_multiple_of(CANCEL_CHECK_INTERVAL) {
+                if let Some(check) = cancel_check.as_mut() {
+                    if check() {
+                        ctx.cancel_flag.store(true, AtomicOrdering::Relaxed);
+                        return None;
+                    }
+                } else if ctx.cancel_flag.load(AtomicOrdering::Relaxed) {
+                    return None;
+                }
+            }
+            visited += 1;
+
+            let node = &ctx.tree.nodes[index];
+            let is_directory = node.flags & 1 != 0;
+            if !ctx
+                .compiled
+                .matches_meta(node.logical_size, node.modified_time_ns100, is_directory)
+            {
+                continue;
+            }
+
+            let name_bytes = raw_name_bytes(ctx.tree, index);
+            scratch.lower_ready = false;
+
+            let Some(name_score) = ctx.compiled.score_name_and_ext(
+                name_bytes,
+                is_directory,
+                &mut scratch.lower_buf,
+                &mut scratch.lower_ready,
+                &mut scratch.chars_buf,
+            ) else {
+                continue;
+            };
+
+            let upper_score = name_score.saturating_add(ctx.compiled.max_path_score);
+            let local_cut = top_k.cutoff().map_or(0, |(score, _, _)| score);
+            let cut_score = local_cut.max(ctx.global_cut_score.load(AtomicOrdering::Relaxed));
+            if upper_score < cut_score
+                && !ctx.scope.maybe_history_name(
+                    name_bytes,
+                    &mut scratch.lower_buf,
+                    &mut scratch.lower_ready,
+                )
+            {
+                continue;
+            }
+
+            path_eval_hits += 1;
+            if dir_cache.is_none() && path_eval_hits > 64 {
+                dir_cache = Some(SparseDirCache::new());
+            }
+            let parent_check = if let Some(cache) = dir_cache.as_mut() {
+                cache.check_parent(ctx.tree, ctx.scope, index, &mut scratch)
+            } else {
+                ParentCheck::FallbackTreePath
+            };
+
+            match parent_check {
+                ParentCheck::Skip => continue,
+                ParentCheck::Broken => scratch.path_buf.clear(),
+                ParentCheck::UsePathBuf => {}
+                ParentCheck::FallbackTreePath => {
+                    scratch.path_buf.clear();
+                    scratch
+                        .path_buf
+                        .push_str(&ctx.tree.path(index).to_string_lossy());
+                }
+            }
+
+            if ctx.compiled.zero_query_score
+                && !top_k.would_accept(0, &scratch.path_buf)
+                && !ctx.scope.maybe_history_name(
+                    name_bytes,
+                    &mut scratch.lower_buf,
+                    &mut scratch.lower_ready,
+                )
+            {
+                continue;
+            }
+
+            normalize_path_into(&scratch.path_buf, &mut scratch.norm_buf);
+            if !ctx.scope.allows_path(&scratch.norm_buf) {
+                continue;
+            }
+            let Some(path_score) = ctx
+                .compiled
+                .score_path(&scratch.norm_buf, &mut scratch.chars_buf)
+            else {
+                continue;
+            };
+            let score = name_score
+                .saturating_add(path_score)
+                .saturating_add(ctx.scope.history_bonus(&scratch.norm_buf));
+            if top_k.would_accept(score, &scratch.path_buf) {
+                top_k.push(SearchResult {
+                    path: scratch.path_buf.clone(),
+                    name: ctx.tree.name(index).to_owned(),
+                    logical_size: node.logical_size,
+                    allocated_size: node.allocated_size,
+                    is_directory,
+                    score,
+                });
+                if let Some((new_cut, _, true)) = top_k.cutoff()
+                    && new_cut > published_cut
+                {
+                    published_cut = new_cut;
+                    ctx.global_cut_score
+                        .fetch_max(new_cut, AtomicOrdering::Relaxed);
+                }
+            }
+        }
+    }
+
+    Some(top_k)
+}
+
+fn query_parsed_parallel(
+    ctx: &ParallelScanCtx<'_>,
+    workers: usize,
+    mut cancelled: impl FnMut() -> bool,
+) -> Option<Vec<SearchResult>> {
+    let (main_top_k, worker_top_ks) = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(workers.saturating_sub(1));
+        for _ in 1..workers {
+            handles.push(s.spawn(|| scan_chunks_worker(ctx, None, None::<&mut fn() -> bool>)));
+        }
+
+        let main_top_k = scan_chunks_worker(ctx, Some(0), Some(&mut cancelled));
+
+        let mut results = Vec::with_capacity(handles.len());
+        let mut panic_payload = None;
+        for handle in handles {
+            match handle.join() {
+                Ok(top_k) => results.push(top_k),
+                Err(payload) => {
+                    panic_payload.get_or_insert(payload);
+                }
+            }
+        }
+        if let Some(payload) = panic_payload {
+            std::panic::resume_unwind(payload);
+        }
+        (main_top_k, results)
+    });
+
+    if ctx.cancel_flag.load(AtomicOrdering::Relaxed) {
+        return None;
+    }
+
+    let mut merged = main_top_k?;
+    for worker_top_k in worker_top_ks.into_iter().flatten() {
+        for entry in worker_top_k.heap {
+            merged.push(entry.0);
+        }
+    }
+    Some(merged.into_sorted())
+}
+
 fn query_parsed(
     tree: &MftTree,
     config: &FileSearchConfig,
@@ -1773,6 +2391,34 @@ fn query_parsed(
     let scope = ScopeAndHistory::new(config, history);
     let compiled = CompiledQuery::compile(query, node_count, limit);
     let ranges = volume_scan_ranges(tree);
+
+    let use_parallel = !compiled.eager_dir_prune
+        && node_count >= PARALLEL_MIN_NODES
+        && (!compiled.name_terms.is_empty()
+            || !compiled.ext_terms.is_empty()
+            || !compiled.path_terms.is_empty());
+    if use_parallel {
+        let chunks = build_scan_chunks(&ranges, PARALLEL_CHUNK_SIZE);
+        let workers = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+            .min(PARALLEL_MAX_WORKERS)
+            .min(chunks.len());
+        if workers > 1 {
+            let ctx = ParallelScanCtx {
+                tree,
+                compiled: &compiled,
+                scope: &scope,
+                chunks: &chunks,
+                limit,
+                next_chunk: AtomicUsize::new(1),
+                cancel_flag: AtomicBool::new(false),
+                global_cut_score: AtomicU64::new(0),
+            };
+            return query_parsed_parallel(&ctx, workers, cancelled);
+        }
+    }
+
     let seed_cutoff = if compiled.eager_dir_prune {
         compute_seed_cutoff(tree, &ranges, &compiled, &scope, limit)
     } else {
@@ -2953,6 +3599,279 @@ mod tests {
                 };
                 assert_eq!(actual, expected, "query={text:?} path={path:?}");
             }
+        }
+    }
+
+    #[test]
+    fn swar_and_caseless_fast_matchers_cover_alignment_case_and_unicode_edges() {
+        let mut lower = String::new();
+        let mut chars = Vec::new();
+        let eval = |term: &str, bytes: &[u8], lower: &mut String, chars: &mut Vec<char>| {
+            let compiled = CompiledText::new(false, term.to_lowercase());
+            let mut ready = false;
+            compiled.eval_name(bytes, lower, &mut ready, chars)
+        };
+
+        // Sweep across 8-byte SWAR chunk boundaries for exact, prefix, substring, and miss.
+        for pad in 0..=17 {
+            let prefix = "x".repeat(pad);
+            let sample = format!("{prefix}OrBmEnT_tail.rs");
+            let expected = if pad == 0 { Some(500) } else { Some(100) };
+            assert_eq!(
+                eval("orbment", sample.as_bytes(), &mut lower, &mut chars),
+                expected,
+                "pad={pad}"
+            );
+            let cn_sample = format!("{prefix}项目报告_2026.docx");
+            assert_eq!(
+                eval("项目报告", cn_sample.as_bytes(), &mut lower, &mut chars),
+                expected,
+                "cn pad={pad}"
+            );
+            let miss = format!("{prefix}zzzzzzzz_none.dat");
+            assert_eq!(
+                eval("orbment", miss.as_bytes(), &mut lower, &mut chars),
+                None
+            );
+            assert_eq!(
+                eval("项目报告", miss.as_bytes(), &mut lower, &mut chars),
+                None
+            );
+        }
+
+        // Exact matches, single-byte matches, Kelvin 'K', Turkish 'İ', Greek sigma,
+        // and invalid UTF-8.
+        assert_eq!(
+            eval("orbment", b"ORBMENT", &mut lower, &mut chars),
+            Some(1000)
+        );
+        assert_eq!(
+            eval("项目报告", "项目报告".as_bytes(), &mut lower, &mut chars),
+            Some(1000)
+        );
+        assert_eq!(eval("z", b"Z", &mut lower, &mut chars), Some(1000));
+        assert_eq!(eval("z", b"Zebra", &mut lower, &mut chars), Some(500));
+        assert_eq!(eval("z", b"0123456789Z", &mut lower, &mut chars), Some(100));
+        assert_eq!(
+            eval("ks", "temp.\u{212A}s".as_bytes(), &mut lower, &mut chars),
+            Some(100)
+        );
+        assert_eq!(
+            eval(
+                "i\u{0307}ndex",
+                "\u{0130}ndex.rs".as_bytes(),
+                &mut lower,
+                &mut chars
+            ),
+            Some(500)
+        );
+        // A dot between cased letters is case-ignorable for Unicode final sigma.
+        // The old search uses str::to_lowercase, which treats a space differently.
+        assert_eq!(
+            eval(
+                "οδυσσευσ",
+                "ΟΔΥΣΣΕΥΣ.txt".as_bytes(),
+                &mut lower,
+                &mut chars
+            ),
+            Some(500)
+        );
+        assert_eq!(
+            eval(
+                "οδυσσευς",
+                "ΟΔΥΣΣΕΥΣ.txt".as_bytes(),
+                &mut lower,
+                &mut chars
+            ),
+            None
+        );
+        assert_eq!(
+            eval(
+                "οδυσσευς",
+                "ΟΔΥΣΣΕΥΣ 1.txt".as_bytes(),
+                &mut lower,
+                &mut chars
+            ),
+            Some(500)
+        );
+        assert_eq!(
+            eval(
+                "orbment",
+                &[0xff, 0xfe, b'o', b'r', b'b', b'm', b'e', b'n', b't'],
+                &mut lower,
+                &mut chars
+            ),
+            None
+        );
+        assert_eq!(
+            eval(
+                "报告",
+                &[0xff, 0xfe, 0xe6, 0x8a, 0xa5, 0xe5, 0x91, 0x8a],
+                &mut lower,
+                &mut chars
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn parallel_scan_matches_reference_across_multibyte_wildcards_scopes_and_edges() {
+        use crate::mft_engine::MftVolume;
+
+        let mut tree = MftTree::default();
+        let drives = [(r"E:\", b'E'), (r"C:\", b'C'), (r"D:\", b'D')];
+        let per_drive_files = (PARALLEL_MIN_NODES / 3) + 600;
+
+        for (drive_idx, (root_name, letter)) in drives.into_iter().enumerate() {
+            let first = tree.nodes.len() as u32;
+            let root = push_node(&mut tree, u32::MAX, root_name.as_bytes(), 0, 100, 1);
+            let work = push_node(&mut tree, root, b"Work", 0, 110, 1);
+            let excluded = push_node(&mut tree, root, b"Excluded", 0, 120, 1);
+            let cn_dir = push_node(&mut tree, root, "中文资料".as_bytes(), 0, 130, 1);
+
+            push_node(&mut tree, work, b"Orbment", 0, 140, 1);
+            push_node(&mut tree, work, b"orbment-core.rs", 1024, 141, 0);
+            push_node(&mut tree, work, b"my-Orbment-file.rs", 2048, 142, 0);
+            // Duplicate path tie inside parallel chunk.
+            push_node(&mut tree, work, b"my-Orbment-file.rs", 4096, 143, 0);
+            push_node(&mut tree, excluded, b"orbment-hidden.rs", 512, 144, 0);
+            push_node(&mut tree, excluded, b"A:\\escape-orbment.rs", 512, 145, 0);
+            push_node(&mut tree, cn_dir, "年度报告.pdf".as_bytes(), 3000, 146, 0);
+            push_node(&mut tree, cn_dir, "报告".as_bytes(), 0, 147, 1);
+            push_node(
+                &mut tree,
+                cn_dir,
+                "项目_Orbment_总结.md".as_bytes(),
+                800,
+                148,
+                0,
+            );
+            push_node(&mut tree, cn_dir, "temp.\u{212A}s".as_bytes(), 64, 149, 0);
+            push_node(&mut tree, cn_dir, "\u{0130}ndex.rs".as_bytes(), 64, 150, 0);
+            push_node(&mut tree, cn_dir, "ΟΔΥΣΣΕΥΣ.txt".as_bytes(), 64, 151, 0);
+            push_node(
+                &mut tree,
+                cn_dir,
+                &[0xff, 0xfe, b'o', b'r', b'b', b'm', b'e', b'n', b't'],
+                16,
+                152,
+                0,
+            );
+
+            for i in 0..per_drive_files {
+                let name = if i.is_multiple_of(4099) {
+                    format!("orbment_hit_{drive_idx}_{i:05}.rs")
+                } else if i.is_multiple_of(5003) {
+                    format!("中文文档_{drive_idx}_{i:05}.txt")
+                } else if i.is_multiple_of(3) {
+                    format!("普通文件_{drive_idx}_{i:05}.dat")
+                } else {
+                    format!("regular_asset_{drive_idx}_{i:05}.bin")
+                };
+                push_node(
+                    &mut tree,
+                    work,
+                    name.as_bytes(),
+                    i as u64,
+                    200 + i as i64,
+                    0,
+                );
+            }
+
+            let count = tree.nodes.len() as u32 - first;
+            tree.volumes.push(MftVolume {
+                volume_serial: (drive_idx + 10) as u64,
+                usn_journal_id: 0,
+                last_usn: 0,
+                root_frn: 5,
+                first_node_index: first,
+                node_count: count,
+                drive_letter: u16::from(letter),
+                flags: 0,
+                reserved: 0,
+            });
+        }
+        assert!(tree.nodes.len() > PARALLEL_MIN_NODES);
+
+        let history = HashMap::from([
+            (r"e:\work\my-orbment-file.rs".to_string(), 3),
+            (r"D:\中文资料\年度报告.pdf".to_string(), 2),
+        ]);
+        let configs = [
+            FileSearchConfig::default(),
+            FileSearchConfig {
+                included_drives: vec!["C:".into(), "D".into()],
+                exclude_paths: vec![r"C:\Excluded".into(), r"D:\Excluded".into()],
+                ..Default::default()
+            },
+        ];
+        let queries = [
+            "orbment",
+            "orbment !hidden",
+            "报告",
+            "中文文档",
+            "项目 orbment",
+            "*报?.pdf",
+            "*orb*.rs",
+            "ext:rs",
+            "ks",
+            "i\u{0307}ndex",
+            "οδυσσευς",
+            r"D:\Work orbment",
+            "definitely_no_match_keyword_99999",
+            "绝对不存在的中文关键词",
+        ];
+
+        for config in &configs {
+            for query in queries {
+                for limit in [1, 17, 100] {
+                    assert_matches_reference(&tree, config, query, limit, &history);
+                }
+            }
+        }
+
+        let name_rows = NameSearch::parse("报告", 10)
+            .unwrap()
+            .execute(&tree, &FileSearchConfig::default())
+            .unwrap();
+        let ref_rows = reference_query_builtin(
+            &tree,
+            &FileSearchConfig::default(),
+            "报告",
+            10,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(name_rows.len(), ref_rows.len());
+        for (actual, expected) in name_rows.iter().zip(&ref_rows) {
+            assert_eq!(actual.path, expected.path);
+            assert_eq!(actual.name, expected.name);
+        }
+    }
+
+    #[test]
+    fn parallel_scan_honors_cancellation_without_scanning_full_tree() {
+        let mut tree = MftTree::default();
+        let root = push_node(&mut tree, u32::MAX, b"C:\\", 0, 1, 1);
+        let dir = push_node(&mut tree, root, b"bulk", 0, 2, 1);
+        let total = PARALLEL_MIN_NODES + CANCEL_CHECK_INTERVAL * 8;
+        for i in 0..total {
+            let name = format!("文档_{i:06}.txt");
+            push_node(&mut tree, dir, name.as_bytes(), i as u64, 10, 0);
+        }
+        let config = FileSearchConfig::default();
+        let history = HashMap::new();
+
+        for query in ["orbment", "不存在的中文", "ext:rs", "*orb*.rs"] {
+            let mut checks = 0usize;
+            let interrupted =
+                query_builtin_cancellable(&tree, &config, query, 100, &history, || {
+                    checks += 1;
+                    checks >= 2
+                })
+                .unwrap();
+            assert!(interrupted.is_none(), "query={query:?} must cancel");
+            assert_eq!(checks, 2, "query={query:?} should stop on second check");
         }
     }
 }

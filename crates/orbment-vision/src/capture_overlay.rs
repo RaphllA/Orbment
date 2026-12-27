@@ -3,7 +3,8 @@ use crate::{
     arrow_comment::{ArrowComment, ArrowCommentEditor, EditResult, placement},
     canvas_mark::{
         Mark, MarkKind, MarkStyle, MosaicMode, Scene, arrow_head_points, draw_mark_preview_bgra,
-        mark_label_bgra, render_ui_text, resolve_mark,
+        draw_mark_preview_with_overlays_bgra, draw_overlay_marks_bgra, mark_label_bgra,
+        render_ui_text, resolve_mark,
     },
 };
 use anyhow::{Context, Result, anyhow, ensure};
@@ -3024,20 +3025,130 @@ impl PreviewUnderlay {
     }
 }
 
+struct PreviewOverlay {
+    bounds: Option<D3D11_BOX>,
+    label: Option<tiny_skia::Pixmap>,
+}
+
 struct MarkBackdrop {
     controls: Vec<ControlSprite>,
     epoch: u64,
     texture: ID3D11Texture2D,
     // With no older marks, the immutable screen capture is already our CPU base.
     underlay: PreviewUnderlay,
+    overlays: Vec<PreviewOverlay>,
 }
 
 struct MarkPreview<'a> {
     mark: Mark,
     under: &'a [Mark],
+    over: &'a [Mark],
     clip: Rect,
     label: Option<tiny_skia::Pixmap>,
     selected: bool,
+}
+
+fn boxes_intersect(a: &D3D11_BOX, b: &D3D11_BOX) -> bool {
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+}
+
+fn overlay_bounds(mark: &Mark, label: Option<&tiny_skia::Pixmap>, clip: Rect) -> Option<D3D11_BOX> {
+    let pad = (mark.style.width * 0.5 + 2.).ceil().max(2.);
+    let shift = |point: Point| Point {
+        x: point.x + clip.x,
+        y: point.y + clip.y,
+    };
+    let shift_rect =
+        |rect: Rect| ui_rect(rect.x + clip.x, rect.y + clip.y, rect.width, rect.height);
+    let area = match &mark.kind {
+        MarkKind::Rectangle { .. }
+        | MarkKind::RoundedRectangle { .. }
+        | MarkKind::Ellipse { .. } => {
+            let b = shift_rect(mark.bounds());
+            ui_rect(
+                b.x - pad,
+                b.y - pad,
+                b.width + pad * 2.,
+                b.height + pad * 2.,
+            )
+        }
+        MarkKind::Brush { points } | MarkKind::Highlighter { points } => {
+            if points.is_empty() {
+                return None;
+            }
+            let b = shift_rect(mark.bounds());
+            ui_rect(
+                b.x - pad,
+                b.y - pad,
+                b.width + pad * 2.,
+                b.height + pad * 2.,
+            )
+        }
+        MarkKind::Arrow { points, comment } | MarkKind::Polyline { points, comment } => {
+            if points.is_empty() {
+                return None;
+            }
+            let b = shift_rect(mark.bounds());
+            let mut combined = ui_rect(
+                b.x - pad,
+                b.y - pad,
+                b.width + pad * 2.,
+                b.height + pad * 2.,
+            );
+            if matches!(mark.kind, MarkKind::Arrow { .. })
+                && let Some(head) = arrow_head_points(points, mark.style.width)
+            {
+                combined = union_rect(combined, points_bounds(&head.map(shift), pad));
+            }
+            if let Some(label) = label
+                && let Some(pos) = comment
+                    .as_ref()
+                    .and_then(|c| placement(points, c.orientation))
+            {
+                combined = union_rect(
+                    combined,
+                    rotated_label_bounds(
+                        shift(pos.center),
+                        f64::from(label.width()),
+                        f64::from(label.height()),
+                        pos.angle,
+                    ),
+                );
+            }
+            combined
+        }
+        MarkKind::Text {
+            position, angle, ..
+        } => {
+            let label = label?;
+            let center = Point {
+                x: clip.x + position.x + f64::from(label.width()) * 0.5,
+                y: clip.y + position.y + f64::from(label.height()) * 0.5,
+            };
+            rotated_label_bounds(
+                center,
+                f64::from(label.width()),
+                f64::from(label.height()),
+                *angle,
+            )
+        }
+        MarkKind::Sequence { center, radius, .. } => {
+            let r = radius + 2.;
+            let c = shift(*center);
+            let mut combined = ui_rect(c.x - r, c.y - r, r * 2., r * 2.);
+            if let Some(label) = label {
+                let half_w = f64::from(label.width()) * 0.5 + 2.;
+                let half_h = f64::from(label.height()) * 0.5 + 2.;
+                combined = union_rect(
+                    combined,
+                    ui_rect(c.x - half_w, c.y - half_h, half_w * 2., half_h * 2.),
+                );
+            }
+            combined
+        }
+        _ => clip,
+    };
+    clip_box(clip, area)
 }
 
 fn clip_box(clip: Rect, area: Rect) -> Option<D3D11_BOX> {
@@ -3413,25 +3524,60 @@ impl MarkPreview<'_> {
         &self,
         source: &Arc<CapturedImage>,
         frame: &mut CapturedImage,
-    ) -> Result<PreviewUnderlay> {
+    ) -> Result<(PreviewUnderlay, Vec<PreviewOverlay>)> {
+        let mut overlays = Vec::with_capacity(self.over.len());
+        for mark in self.over {
+            let label = mark_label_bgra(mark)?;
+            let bounds = overlay_bounds(mark, label.as_ref(), self.clip);
+            overlays.push(PreviewOverlay { bounds, label });
+        }
+        let clip_size = (self.clip.width as u32, self.clip.height as u32);
         if self.under.is_empty() {
-            let start = self.clip.x as usize * 4;
-            let count = self.clip.width as usize * 4;
-            for y in self.clip.y as usize..(self.clip.y + self.clip.height) as usize {
-                let off = y * frame.width as usize * 4 + start;
-                frame.pixels[off..off + count].copy_from_slice(&source.pixels[off..off + count]);
+            if self.over.is_empty() {
+                let start = self.clip.x as usize * 4;
+                let count = self.clip.width as usize * 4;
+                for y in self.clip.y as usize..(self.clip.y + self.clip.height) as usize {
+                    let off = y * frame.width as usize * 4 + start;
+                    frame.pixels[off..off + count]
+                        .copy_from_slice(&source.pixels[off..off + count]);
+                }
+            } else {
+                let mut backdrop = source.crop(self.clip)?;
+                draw_overlay_marks_bgra(
+                    &mut backdrop,
+                    clip_size,
+                    self.over
+                        .iter()
+                        .zip(&overlays)
+                        .map(|(mark, layer)| (mark, layer.label.as_ref())),
+                )?;
+                blit_opaque(frame, &backdrop, self.clip.x as usize, self.clip.y as usize);
             }
-            Ok(PreviewUnderlay::Source(Arc::clone(source)))
+            Ok((PreviewUnderlay::Source(Arc::clone(source)), overlays))
         } else {
-            let old = Scene::render_opaque(self.under, source.crop(self.clip)?, None)?;
-            blit_opaque(frame, &old, self.clip.x as usize, self.clip.y as usize);
-            Ok(PreviewUnderlay::Clipped(old))
+            let under = Scene::render_opaque(self.under, source.crop(self.clip)?, None)?;
+            if self.over.is_empty() {
+                blit_opaque(frame, &under, self.clip.x as usize, self.clip.y as usize);
+            } else {
+                let mut backdrop = under.clone();
+                draw_overlay_marks_bgra(
+                    &mut backdrop,
+                    clip_size,
+                    self.over
+                        .iter()
+                        .zip(&overlays)
+                        .map(|(mark, layer)| (mark, layer.label.as_ref())),
+                )?;
+                blit_opaque(frame, &backdrop, self.clip.x as usize, self.clip.y as usize);
+            }
+            Ok((PreviewUnderlay::Clipped(under), overlays))
         }
     }
 
     fn paint(
         &self,
         underlay: &PreviewUnderlay,
+        overlays: &[PreviewOverlay],
         frame: &mut CapturedImage,
         regions: &[D3D11_BOX],
     ) -> Result<()> {
@@ -3454,13 +3600,35 @@ impl MarkPreview<'_> {
                 frame.pixels[local..local + width].copy_from_slice(src);
             }
         }
-        draw_mark_preview_bgra(
-            frame,
-            (self.clip.width as u32, self.clip.height as u32),
-            &self.mark,
-            self.label.as_ref(),
-            self.selected,
-        )
+        let clip_size = (self.clip.width as u32, self.clip.height as u32);
+        if self.over.is_empty() {
+            draw_mark_preview_bgra(
+                frame,
+                clip_size,
+                &self.mark,
+                self.label.as_ref(),
+                self.selected,
+            )
+        } else {
+            let active_overlays = self
+                .over
+                .iter()
+                .zip(overlays)
+                .filter(|(_, layer)| {
+                    layer.bounds.as_ref().is_some_and(|bounds| {
+                        regions.iter().any(|area| boxes_intersect(bounds, area))
+                    })
+                })
+                .map(|(mark, layer)| (mark, layer.label.as_ref()));
+            draw_mark_preview_with_overlays_bgra(
+                frame,
+                clip_size,
+                &self.mark,
+                self.label.as_ref(),
+                active_overlays,
+                self.selected,
+            )
+        }
     }
 }
 
@@ -4174,7 +4342,7 @@ impl OverlayState {
         };
         let editor = &self.editing;
         let scene = &editor.scene;
-        let (mark, under, selected) = if let Some(text_editor) = &editor.text {
+        let (mark, under, over, selected) = if let Some(text_editor) = &editor.text {
             let Some((top, under)) = scene.marks().split_last() else {
                 return Ok(None);
             };
@@ -4184,16 +4352,25 @@ impl OverlayState {
             (
                 resolve_mark(top, Some(text_editor)).into_owned(),
                 under,
+                &[][..],
                 Some(top.id) == scene.selected(),
             )
         } else if editor.mark_drag.is_some() {
-            let Some((top, under)) = scene.marks().split_last() else {
+            let Some(selected_id) = scene.selected() else {
                 return Ok(None);
             };
-            if !top.supports_incremental_preview() || Some(top.id) != scene.selected() {
+            let Some(index) = scene.marks().iter().position(|mark| mark.id == selected_id) else {
+                return Ok(None);
+            };
+            let mark = &scene.marks()[index];
+            let under = &scene.marks()[..index];
+            let over = &scene.marks()[index + 1..];
+            if !mark.supports_incremental_preview()
+                || !over.iter().all(Mark::supports_preview_overlay)
+            {
                 return Ok(None);
             }
-            (top.clone(), under, true)
+            (mark.clone(), under, over, true)
         } else if !editor.points.is_empty()
             && matches!(
                 editor.tool,
@@ -4210,7 +4387,12 @@ impl OverlayState {
             let Some((kind, style)) = self.pending_mark() else {
                 return Ok(None);
             };
-            (scene.pending_mark(kind, style), scene.marks(), true)
+            (
+                scene.pending_mark(kind, style),
+                scene.marks(),
+                &[][..],
+                true,
+            )
         } else {
             return Ok(None);
         };
@@ -4218,6 +4400,7 @@ impl OverlayState {
         Ok(Some(MarkPreview {
             mark,
             under,
+            over,
             clip,
             label,
             selected,
@@ -4991,12 +5174,15 @@ impl OverlayState {
                     Some((1.6 * scale) as f32),
                 );
                 let handle = handle.image();
+                // Round in monitor space even on a cropped surface: half pixels round away from zero.
                 for point in self.handles() {
                     composite_image(
                         image,
                         &handle,
-                        (point.x - origin.x - center).round() as i32,
-                        (point.y - origin.y - center).round() as i32,
+                        (point.x - monitor.x - center).round() as i32
+                            - (origin.x - monitor.x) as i32,
+                        (point.y - monitor.y - center).round() as i32
+                            - (origin.y - monitor.y) as i32,
                     );
                 }
             }
@@ -5602,7 +5788,7 @@ impl OverlaySurface {
                 .is_none_or(|cache| cache.epoch != state.preview_epoch)
             {
                 let image = prepare_frame(&mut scratch, &masked.as_ref().unwrap().1);
-                let underlay = preview.prepare(source, image)?;
+                let (underlay, overlays) = preview.prepare(source, image)?;
                 let mut controls = Vec::with_capacity(2);
                 state.paint_controls_cached(image, monitor.bounds, Some(&mut controls))?;
                 *cached = Some(MarkBackdrop {
@@ -5610,13 +5796,14 @@ impl OverlaySurface {
                     epoch: state.preview_epoch,
                     texture: target.freeze(image)?,
                     underlay,
+                    overlays,
                 });
             }
             let cache = cached.as_mut().unwrap();
             let frame = scratch.as_mut().unwrap();
             let regions = preview.regions();
             if !regions.is_empty() {
-                preview.paint(&cache.underlay, frame, &regions)?;
+                preview.paint(&cache.underlay, &cache.overlays, frame, &regions)?;
                 state.paint_controls_cached(frame, monitor.bounds, Some(&mut cache.controls))?;
             }
             return target.present_mark(&cache.texture, frame, &preview, &regions);
@@ -9715,7 +9902,7 @@ mod tests {
             state.editing.points = vec![Point { x: 127., y: 115. }];
             let preview = state.mark_preview(&monitor)?.unwrap();
             let mut scratch = source.as_ref().clone();
-            let clean = preview.prepare(&source, &mut scratch)?;
+            let (clean, overlays) = preview.prepare(&source, &mut scratch)?;
             let mut controls = Vec::new();
             state.paint_controls_cached(&mut scratch, screen, Some(&mut controls))?;
             let background = scratch.clone();
@@ -9738,7 +9925,7 @@ mod tests {
                 }
                 let preview = state.mark_preview(&monitor)?.unwrap();
                 let regions = preview.regions();
-                preview.paint(&clean, &mut scratch, &regions)?;
+                preview.paint(&clean, &overlays, &mut scratch, &regions)?;
                 state.paint_controls_cached(&mut scratch, screen, Some(&mut controls))?;
                 // Model the actual CopyResource and per-band UpdateSubresource writes.
                 displayed.pixels.copy_from_slice(&background.pixels);
@@ -9797,5 +9984,653 @@ mod tests {
         assert!(scene.marks().is_empty());
         assert!(scene.redo());
         assert_eq!(scene.marks().len(), 1);
+    }
+
+    #[test]
+    fn non_top_mark_drag_and_resize_preview_matches_full_render_pixel_for_pixel() -> Result<()> {
+        let screen = ui_rect(-640., -40., 640., 440.);
+        let mut state = test_state(screen);
+        state.monitors[0].0.dpi = 144;
+        let source = Arc::get_mut(&mut state.monitors[0].1).unwrap();
+        for (i, pixel) in source.pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            pixel.copy_from_slice(&[
+                (i * 3) as u8,
+                ((i >> 4) * 5 + 31) as u8,
+                ((i >> 8) * 7 + 97) as u8,
+                255,
+            ]);
+        }
+        let selection = ui_rect(-577., 12., 491., 321.);
+        state.selection = Some(selection);
+        state.enter_editing(screen);
+        state.cursor = Point { x: -900., y: -200. };
+        let (monitor, source) = (state.monitors[0].0.clone(), state.monitors[0].1.clone());
+
+        let cases = [
+            (
+                "rect_outline",
+                MarkKind::Rectangle {
+                    bounds: ui_rect(64., 54., 132., 88.),
+                },
+                MarkStyle {
+                    argb: 0xb8e03b2d,
+                    width: 6.,
+                    fill: false,
+                    ..Default::default()
+                },
+            ),
+            (
+                "rect_fill",
+                MarkKind::Rectangle {
+                    bounds: ui_rect(64., 54., 132., 88.),
+                },
+                MarkStyle {
+                    argb: 0x90d93829,
+                    width: 5.,
+                    fill: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "rounded_fill",
+                MarkKind::RoundedRectangle {
+                    bounds: ui_rect(60., 50., 140., 96.),
+                    radius: 18.,
+                },
+                MarkStyle {
+                    argb: 0x9611a86d,
+                    width: 5.,
+                    fill: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "ellipse_outline",
+                MarkKind::Ellipse {
+                    bounds: ui_rect(58., 48., 156., 104.),
+                },
+                MarkStyle {
+                    argb: 0xa82266dd,
+                    width: 7.,
+                    fill: false,
+                    ..Default::default()
+                },
+            ),
+            (
+                "arrow_comment",
+                MarkKind::Arrow {
+                    points: vec![Point { x: 40., y: 60. }, Point { x: 220., y: 150. }],
+                    comment: Some(ArrowComment {
+                        text: "Drag".into(),
+                        ..Default::default()
+                    }),
+                },
+                MarkStyle {
+                    argb: 0xb0cc4411,
+                    width: 6.,
+                    ..Default::default()
+                },
+            ),
+            (
+                "brush_multi",
+                MarkKind::Brush {
+                    points: vec![
+                        Point { x: 42., y: 48. },
+                        Point { x: 118., y: 84. },
+                        Point { x: 186., y: 152. },
+                        Point { x: 264., y: 204. },
+                    ],
+                },
+                MarkStyle {
+                    argb: 0xa4cc22aa,
+                    width: 8.,
+                    ..Default::default()
+                },
+            ),
+            (
+                "text",
+                MarkKind::Text {
+                    position: Point { x: 70., y: 64. },
+                    text: "Layer".into(),
+                    angle: 0.25,
+                },
+                MarkStyle {
+                    argb: 0xd0ee2233,
+                    ..Default::default()
+                },
+            ),
+            (
+                "mosaic",
+                MarkKind::Mosaic {
+                    bounds: ui_rect(76., 66., 92., 70.),
+                    mode: MosaicMode::Pixel,
+                    strength: 10.,
+                },
+                MarkStyle::default(),
+            ),
+        ];
+
+        for (label, target_kind, target_style) in cases {
+            state.editing.scene = Scene::default();
+            // Lower marks include a mosaic to verify underlay preservation.
+            let lower_id = state.editing.scene.add(
+                MarkKind::Mosaic {
+                    bounds: ui_rect(12., 18., 110., 90.),
+                    mode: MosaicMode::Pixel,
+                    strength: 8.,
+                },
+                MarkStyle::default(),
+            );
+            let target_id = state.editing.scene.add(target_kind, target_style);
+            let over_rect_id = state.editing.scene.add(
+                MarkKind::Rectangle {
+                    bounds: ui_rect(150., 80., 160., 120.),
+                },
+                MarkStyle {
+                    argb: 0x8020b860,
+                    fill: true,
+                    width: 4.,
+                    ..Default::default()
+                },
+            );
+            state.editing.scene.add(
+                MarkKind::Highlighter {
+                    points: vec![Point { x: 90., y: 130. }, Point { x: 340., y: 150. }],
+                },
+                MarkStyle {
+                    argb: 0x5affe020,
+                    width: 18.,
+                    ..Default::default()
+                },
+            );
+            state.editing.scene.add(
+                MarkKind::Sequence {
+                    center: Point { x: 240., y: 140. },
+                    number: 3,
+                    radius: 14.,
+                },
+                MarkStyle {
+                    argb: 0xd8186a5b,
+                    ..Default::default()
+                },
+            );
+            state.editing.scene.add(
+                MarkKind::Arrow {
+                    points: vec![Point { x: 170., y: 230. }, Point { x: 310., y: 70. }],
+                    comment: Some(ArrowComment {
+                        text: "Top".into(),
+                        ..Default::default()
+                    }),
+                },
+                MarkStyle {
+                    argb: 0xb8aa33cc,
+                    width: 4.,
+                    ..Default::default()
+                },
+            );
+            state.editing.scene.add(
+                MarkKind::Text {
+                    position: Point { x: 210., y: 180. },
+                    text: "Over".into(),
+                    angle: -0.3,
+                },
+                MarkStyle {
+                    argb: 0xc8222299,
+                    ..Default::default()
+                },
+            );
+            // Distant non-overlapping overlay verifies bounds culling does not corrupt pixels.
+            state.editing.scene.add(
+                MarkKind::Ellipse {
+                    bounds: ui_rect(410., 250., 60., 50.),
+                },
+                MarkStyle {
+                    argb: 0xaaee8811,
+                    fill: true,
+                    ..Default::default()
+                },
+            );
+
+            let initial_export = state
+                .editing
+                .scene
+                .render(&source.crop(state.local_rect_selection(&monitor).unwrap())?)?;
+            let target_before = state.editing.scene.mark(target_id).unwrap().clone();
+            let hit = match &target_before.kind {
+                MarkKind::Arrow { points, .. } | MarkKind::Brush { points } => points[0],
+                MarkKind::Text { position, .. } => Point {
+                    x: position.x + 4.,
+                    y: position.y + 4.,
+                },
+                _ => {
+                    let b = target_before.bounds();
+                    Point {
+                        x: b.x + b.width * 0.5,
+                        y: b.y,
+                    }
+                }
+            };
+            let grab = Point {
+                x: selection.x + hit.x,
+                y: selection.y + hit.y,
+            };
+            state.editing.scene.select(hit, 8.);
+            assert_eq!(state.editing.scene.selected(), Some(target_id));
+            state.editing.mark_drag = Some(MarkDrag::Move {
+                last: state.mark_point(grab),
+            });
+            state.editing.scene.begin_edit();
+
+            let preview = state.mark_preview(&monitor)?.unwrap();
+            assert_eq!(preview.under.len(), 1);
+            assert_eq!(preview.under[0].id, lower_id);
+            assert_eq!(preview.over.len(), 6);
+            assert_eq!(preview.over[0].id, over_rect_id);
+            let mut scratch = source.as_ref().clone();
+            let (clean, overlays) = preview.prepare(&source, &mut scratch)?;
+            let mut controls = Vec::new();
+            state.paint_controls_cached(&mut scratch, screen, Some(&mut controls))?;
+            let background = scratch.clone();
+            let mut displayed = background.clone();
+
+            let drag_steps = [
+                // Move over semi-transparent overlays and sequence/text/arrow.
+                Point {
+                    x: grab.x + 115.,
+                    y: grab.y + 52.,
+                },
+                // Move to clip edges where selection border and handles overlap.
+                Point {
+                    x: selection.x - 10.,
+                    y: selection.y - 6.,
+                },
+                // Move completely outside the clip to exercise empty dirty regions.
+                Point {
+                    x: selection.x + 900.,
+                    y: selection.y + 700.,
+                },
+                // Return over the lower mosaic and upper overlays.
+                Point {
+                    x: grab.x + 64.,
+                    y: grab.y + 38.,
+                },
+            ];
+            for (step, point) in drag_steps.into_iter().enumerate() {
+                state.drag_mark(point);
+                let preview = state.mark_preview(&monitor)?.unwrap();
+                let regions = preview.regions();
+                if !regions.is_empty() {
+                    preview.paint(&clean, &overlays, &mut scratch, &regions)?;
+                    state.paint_controls_cached(&mut scratch, screen, Some(&mut controls))?;
+                }
+                displayed.pixels.copy_from_slice(&background.pixels);
+                for area in &regions {
+                    for row in area.top..area.bottom {
+                        let start = ((row * source.width + area.left) * 4) as usize;
+                        let end = ((row * source.width + area.right) * 4) as usize;
+                        let local = preview.offset(area.left, row);
+                        displayed.pixels[start..end]
+                            .copy_from_slice(&scratch.pixels[local..local + end - start]);
+                    }
+                }
+                let mut expected = source.as_ref().clone();
+                let layer = state.editing.scene.render_scene(
+                    &source.crop(preview.clip)?,
+                    None,
+                    None,
+                    Some(target_id),
+                )?;
+                blit_opaque(
+                    &mut expected,
+                    &layer,
+                    preview.clip.x as usize,
+                    preview.clip.y as usize,
+                );
+                state.paint_controls(&mut expected, screen)?;
+                let mismatch = displayed
+                    .pixels
+                    .iter()
+                    .zip(&expected.pixels)
+                    .position(|(a, b)| a != b);
+                assert_eq!(mismatch, None, "move case={label} step={step}");
+            }
+
+            // Resize via handle while keeping the same non-top z-order and cached backdrop.
+            let handle = state
+                .editing
+                .scene
+                .mark(target_id)
+                .unwrap()
+                .control_points()
+                .len()
+                .saturating_sub(1)
+                .min(4);
+            state.editing.mark_drag = Some(MarkDrag::Handle { handle });
+            for (step, point) in [
+                Point {
+                    x: selection.x + 360.,
+                    y: selection.y + 245.,
+                },
+                Point {
+                    x: selection.x + 195.,
+                    y: selection.y + 135.,
+                },
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                state.drag_mark(point);
+                let preview = state.mark_preview(&monitor)?.unwrap();
+                let regions = preview.regions();
+                preview.paint(&clean, &overlays, &mut scratch, &regions)?;
+                state.paint_controls_cached(&mut scratch, screen, Some(&mut controls))?;
+                displayed.pixels.copy_from_slice(&background.pixels);
+                for area in &regions {
+                    for row in area.top..area.bottom {
+                        let start = ((row * source.width + area.left) * 4) as usize;
+                        let end = ((row * source.width + area.right) * 4) as usize;
+                        let local = preview.offset(area.left, row);
+                        displayed.pixels[start..end]
+                            .copy_from_slice(&scratch.pixels[local..local + end - start]);
+                    }
+                }
+                let mut expected = source.as_ref().clone();
+                let layer = state.editing.scene.render_scene(
+                    &source.crop(preview.clip)?,
+                    None,
+                    None,
+                    Some(target_id),
+                )?;
+                blit_opaque(
+                    &mut expected,
+                    &layer,
+                    preview.clip.x as usize,
+                    preview.clip.y as usize,
+                );
+                state.paint_controls(&mut expected, screen)?;
+                let mismatch = displayed
+                    .pixels
+                    .iter()
+                    .zip(&expected.pixels)
+                    .position(|(a, b)| a != b);
+                assert_eq!(mismatch, None, "resize case={label} step={step}");
+            }
+
+            state.commit_mark_drag();
+            assert_eq!(state.editing.scene.marks()[1].id, target_id);
+            assert!(state.editing.scene.undo());
+            assert_eq!(state.editing.scene.mark(target_id), Some(&target_before));
+            let restored_export = state
+                .editing
+                .scene
+                .render(&source.crop(state.local_rect_selection(&monitor).unwrap())?)?;
+            assert_eq!(restored_export.pixels, initial_export.pixels);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn non_top_mark_preview_with_inside_controls_and_overlapping_regions_matches_full_render()
+    -> Result<()> {
+        // Full-monitor selection places the badge and toolbar inside the selection,
+        // overlapping both the dragged lower mark and semi-transparent upper marks.
+        let screen = ui_rect(0., 0., 720., 460.);
+        let mut state = test_state(screen);
+        let source = Arc::get_mut(&mut state.monitors[0].1).unwrap();
+        for (i, pixel) in source.pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            pixel.copy_from_slice(&[(i * 11) as u8, (i * 7 + 50) as u8, 210, 255]);
+        }
+        state.selection = Some(screen);
+        state.enter_editing(screen);
+        state.cursor = Point { x: -50., y: -50. };
+        let (monitor, source) = (state.monitors[0].0.clone(), state.monitors[0].1.clone());
+
+        let arrow_id = state.editing.scene.add(
+            MarkKind::Arrow {
+                points: vec![Point { x: 40., y: 30. }, Point { x: 520., y: 390. }],
+                comment: Some(ArrowComment {
+                    text: "Diagonal".into(),
+                    ..Default::default()
+                }),
+            },
+            MarkStyle {
+                argb: 0x88dd3322,
+                width: 14.,
+                ..Default::default()
+            },
+        );
+        state.editing.scene.add(
+            MarkKind::Spotlight {
+                bounds: ui_rect(120., 80., 360., 220.),
+                outside_argb: 0x66102030,
+            },
+            MarkStyle::default(),
+        );
+        state.editing.scene.add(
+            MarkKind::Rectangle {
+                bounds: ui_rect(200., 160., 420., 260.),
+            },
+            MarkStyle {
+                argb: 0x7022aa66,
+                fill: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            state.editing.scene.select(Point { x: 40., y: 30. }, 8.),
+            Some(arrow_id)
+        );
+        state.editing.mark_drag = Some(MarkDrag::Move {
+            last: Point { x: 40., y: 30. },
+        });
+        state.editing.scene.begin_edit();
+
+        let preview = state.mark_preview(&monitor)?.unwrap();
+        assert!(preview.under.is_empty());
+        assert_eq!(preview.over.len(), 2);
+        let mut scratch = source.as_ref().clone();
+        let (clean, overlays) = preview.prepare(&source, &mut scratch)?;
+        let mut controls = Vec::new();
+        state.paint_controls_cached(&mut scratch, screen, Some(&mut controls))?;
+        let background = scratch.clone();
+        let mut displayed = background.clone();
+
+        for target in [
+            Point { x: 110., y: 70. },
+            Point { x: 20., y: 12. },
+            Point { x: 160., y: 110. },
+        ] {
+            state.drag_mark(target);
+            let preview = state.mark_preview(&monitor)?.unwrap();
+            let regions = preview.regions();
+            // Confirm diagonal segmented arrow bands genuinely overlap each other.
+            let has_overlap = regions
+                .iter()
+                .enumerate()
+                .any(|(i, a)| regions[i + 1..].iter().any(|b| boxes_intersect(a, b)));
+            assert!(has_overlap, "expected overlapping dirty regions");
+            preview.paint(&clean, &overlays, &mut scratch, &regions)?;
+            state.paint_controls_cached(&mut scratch, screen, Some(&mut controls))?;
+            displayed.pixels.copy_from_slice(&background.pixels);
+            for area in &regions {
+                for row in area.top..area.bottom {
+                    let start = ((row * source.width + area.left) * 4) as usize;
+                    let end = ((row * source.width + area.right) * 4) as usize;
+                    let local = preview.offset(area.left, row);
+                    displayed.pixels[start..end]
+                        .copy_from_slice(&scratch.pixels[local..local + end - start]);
+                }
+            }
+            let mut expected = source.as_ref().clone();
+            let layer = state
+                .editing
+                .scene
+                .render_scene(&source, None, None, Some(arrow_id))?;
+            blit_opaque(&mut expected, &layer, 0, 0);
+            state.paint_controls(&mut expected, screen)?;
+            assert_eq!(displayed.pixels, expected.pixels);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn non_top_mark_falls_back_for_backdrop_dependent_overlays_and_non_local_clips() -> Result<()> {
+        let screen = ui_rect(0., 0., 360., 280.);
+        for (name, overlay_kind) in [
+            (
+                "mosaic_pixel",
+                MarkKind::Mosaic {
+                    bounds: ui_rect(90., 60., 120., 100.),
+                    mode: MosaicMode::Pixel,
+                    strength: 12.,
+                },
+            ),
+            (
+                "mosaic_gaussian",
+                MarkKind::Mosaic {
+                    bounds: ui_rect(90., 60., 120., 100.),
+                    mode: MosaicMode::Gaussian,
+                    strength: 4.,
+                },
+            ),
+            (
+                "auto_mosaic",
+                MarkKind::AutoMosaic {
+                    regions: vec![ui_rect(90., 60., 120., 100.)],
+                    mode: MosaicMode::Pixel,
+                    strength: 10.,
+                },
+            ),
+            (
+                "eraser",
+                MarkKind::Eraser {
+                    points: vec![Point { x: 100., y: 80. }, Point { x: 180., y: 120. }],
+                },
+            ),
+            (
+                "magnifier",
+                MarkKind::Magnifier {
+                    center: Point { x: 240., y: 160. },
+                    radius: 40.,
+                    zoom: 2.,
+                    source: Point { x: 120., y: 90. },
+                },
+            ),
+            (
+                "watermark",
+                MarkKind::Watermark {
+                    bounds: ui_rect(40., 40., 240., 160.),
+                    text: "WM".into(),
+                    angle: -0.2,
+                    spacing: 24.,
+                },
+            ),
+        ] {
+            let mut state = test_state(screen);
+            let source = Arc::get_mut(&mut state.monitors[0].1).unwrap();
+            for (i, pixel) in source.pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                pixel.copy_from_slice(&[(i * 3) as u8, 120, 200, 255]);
+            }
+            state.selection = Some(ui_rect(20., 20., 300., 220.));
+            state.enter_editing(screen);
+            let bottom_id = state.editing.scene.add(
+                MarkKind::Rectangle {
+                    bounds: ui_rect(4., 4., 30., 24.),
+                },
+                MarkStyle {
+                    argb: 0xffff0000,
+                    fill: true,
+                    ..Default::default()
+                },
+            );
+            state.editing.scene.add(overlay_kind, MarkStyle::default());
+            state.editing.scene.select(Point { x: 8., y: 8. }, 8.);
+            assert_eq!(state.editing.scene.selected(), Some(bottom_id));
+            state.editing.mark_drag = Some(MarkDrag::Move {
+                last: Point { x: 8., y: 8. },
+            });
+            let monitor = state.monitors[0].0.clone();
+            assert!(
+                state.mark_preview(&monitor)?.is_none(),
+                "expected full-frame fallback for overlay={name}"
+            );
+
+            // Verify moving the lower mark into the overlay's source region updates
+            // the full-frame render identically to export.
+            let clip = state.local_rect_selection(&monitor).unwrap();
+            let crop = state.monitors[0].1.crop(clip)?;
+            let before = Scene::render_opaque_scene(
+                state.editing.scene.marks(),
+                crop.clone(),
+                None,
+                None,
+                Some(bottom_id),
+            )?;
+            state.drag_mark(Point { x: 140., y: 105. });
+            let after = Scene::render_opaque_scene(
+                state.editing.scene.marks(),
+                crop.clone(),
+                None,
+                None,
+                Some(bottom_id),
+            )?;
+            let expected = state
+                .editing
+                .scene
+                .render_scene(&crop, None, None, Some(bottom_id))?;
+            assert_eq!(after.pixels, expected.pixels, "overlay={name}");
+            assert_ne!(after.pixels, before.pixels, "overlay={name}");
+        }
+
+        // Shaped selections and cross-monitor selections must remain on the full path.
+        let mut state = test_state(screen);
+        state.monitors.push((
+            Monitor {
+                handle: 2,
+                bounds: ui_rect(360., 0., 360., 280.),
+                dpi: 96,
+                name: "Right".into(),
+                hdr: false,
+            },
+            Arc::new(CapturedImage {
+                width: 360,
+                height: 280,
+                pixels: vec![255; 360 * 280 * 4],
+            }),
+        ));
+        state.selection = Some(ui_rect(20., 20., 300., 220.));
+        state.enter_editing(screen);
+        let bottom_id = state.editing.scene.add(
+            MarkKind::Rectangle {
+                bounds: ui_rect(20., 20., 80., 60.),
+            },
+            MarkStyle::default(),
+        );
+        state.editing.scene.add(
+            MarkKind::Rectangle {
+                bounds: ui_rect(60., 40., 80., 60.),
+            },
+            MarkStyle::default(),
+        );
+        state.editing.scene.select(Point { x: 20., y: 20. }, 8.);
+        assert_eq!(state.editing.scene.selected(), Some(bottom_id));
+        state.editing.mark_drag = Some(MarkDrag::Move {
+            last: Point { x: 20., y: 20. },
+        });
+        let monitor = state.monitors[0].0.clone();
+        assert!(state.mark_preview(&monitor)?.is_some());
+
+        state.shape = SelectionShape::Rounded { radius: 16. };
+        assert!(state.mark_preview(&monitor)?.is_none());
+        state.shape = SelectionShape::Polygon(vec![
+            Point { x: 20., y: 20. },
+            Point { x: 320., y: 20. },
+            Point { x: 170., y: 240. },
+        ]);
+        assert!(state.mark_preview(&monitor)?.is_none());
+        state.shape = SelectionShape::Rectangle;
+        state.selection = Some(ui_rect(200., 20., 300., 200.));
+        assert!(state.mark_preview(&monitor)?.is_none());
+        Ok(())
     }
 }
