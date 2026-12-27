@@ -2,6 +2,7 @@
 
 mod client;
 mod clipboard;
+mod collage;
 mod elevation;
 mod file_tools;
 mod memory;
@@ -176,9 +177,7 @@ fn build_tray_menu(flags: TrayMenuFlags, pins: &[orbment_vision::PinInfo]) -> Tr
         });
     };
     add_tr(&mut items, "menu.config", "app.open_config", false);
-    if flags.clipboard || flags.vision || flags.file_search || flags.quick_ask {
-        add_tr(&mut items, "-", "", false);
-    }
+    add_tr(&mut items, "-", "", false);
     if flags.clipboard {
         add_tr(&mut items, "menu.clipboard", "clipboard.toggle", false);
     }
@@ -191,6 +190,7 @@ fn build_tray_menu(flags: TrayMenuFlags, pins: &[orbment_vision::PinInfo]) -> Tr
             false,
         );
     }
+    add_tr(&mut items, "menu.collage", "collage.open", false);
     if flags.file_search {
         add_tr(&mut items, "file_tools.search", "file_search.toggle", false);
     }
@@ -490,6 +490,7 @@ struct App {
     vision_hook_config: Option<Value>,
     search_popup: SearchPopupWindow,
     notes: notes::Notebook,
+    collage: collage::Collage,
     utilities: Rc<RefCell<UtilitiesModule>>,
     graphics: Rc<D2dContext>,
     settings: Option<MainHostWindow>,
@@ -652,6 +653,12 @@ impl App {
             if let Err(error) = self.quickask.borrow_mut().show_context(context, &self.ctx) {
                 self.report(&error);
             }
+        }
+        let collage_images = self.vision.borrow_mut().take_collage_images();
+        if !collage_images.is_empty()
+            && let Err(error) = self.collage.add(collage_images)
+        {
+            self.report(&error);
         }
         let device_lost = self.vision.borrow_mut().take_device_lost();
         if device_lost && let Err(error) = self.rebuild_graphics() {
@@ -1280,6 +1287,8 @@ impl App {
         if path.is_empty()
             || path == "clipboard"
             || path.starts_with("clipboard.")
+            || path == "quick_ask"
+            || path.starts_with("quick_ask.")
             || path == "app"
             || path.starts_with("app.ocr_")
             || path == "vision"
@@ -1527,6 +1536,10 @@ impl App {
                 }
                 return Ok(json!({"ok":true}));
             }
+            "collage.open" => {
+                self.collage.open()?;
+                return Ok(json!({"ok":true}));
+            }
             "vision.open_history" => {
                 self.show_settings()?;
                 if let Some(host) = &self.settings {
@@ -1547,6 +1560,15 @@ impl App {
                         .borrow_mut()
                         .read_pin(request.id, true, &self.ctx)?;
                     return Ok(Value::Null);
+                }
+                if request.action == orbment_vision::PIN_ACTION_ADD_TO_COLLAGE {
+                    let image = self
+                        .vision
+                        .borrow_mut()
+                        .service()?
+                        .pin_image_data(&request.id)?;
+                    self.collage.add(vec![image])?;
+                    return Ok(json!({"ok":true}));
                 }
                 let action = match request.action.as_str() {
                     "copy_image" => "vision.copy_image",
@@ -2115,6 +2137,7 @@ impl App {
             host.rebuild_graphics(graphics.clone())?;
         }
         self.notes.rebuild(graphics.clone())?;
+        self.collage.rebuild(graphics.clone())?;
         self.search_popup.rebuild_graphics(graphics.clone())?;
         self.vision
             .borrow_mut()
@@ -2154,6 +2177,13 @@ impl App {
                 false
             }
         };
+        let collage_device_lost = match self.collage.service() {
+            Ok(lost) => lost,
+            Err(err) => {
+                failure.get_or_insert(err);
+                false
+            }
+        };
         for (content, append) in self.clipboard.borrow_mut().take_note_requests() {
             if let Err(err) = self.notes.insert(Some(content), append) {
                 failure.get_or_insert(err);
@@ -2165,6 +2195,11 @@ impl App {
                 failure.get_or_insert(error);
             }
         }
+        for images in self.clipboard.borrow_mut().take_collage_requests() {
+            if let Err(error) = self.collage.add(images) {
+                failure.get_or_insert(error);
+            }
+        }
         self.search_popup
             .tick(u64::from(self.ctx.config.app.idle_destroy_seconds));
         if let Some(host) = &self.settings {
@@ -2172,7 +2207,10 @@ impl App {
         }
         let clipboard_device_lost = self.clipboard.borrow_mut().take_device_lost();
         let quickask_device_lost = self.quickask.borrow_mut().take_device_lost();
-        if (clipboard_device_lost || quickask_device_lost || note_device_lost)
+        if (clipboard_device_lost
+            || quickask_device_lost
+            || note_device_lost
+            || collage_device_lost)
             && let Err(error) = self.rebuild_graphics()
         {
             failure.get_or_insert(error);
@@ -2418,8 +2456,10 @@ fn run() -> Result<()> {
     if let Err(e) = notes.configure(ctx.config.vision.enabled) {
         tracing::error!(error=%e,"Restoring notes");
     }
+    let collage = collage::Collage::new(graphics.clone(), hwnd, started);
     let app = Rc::new(RefCell::new(App {
         notes,
+        collage,
         store,
         ctx,
         database,
@@ -2468,6 +2508,7 @@ fn run() -> Result<()> {
     for name in [
         "notes.new",
         "notes.restore",
+        "collage.open",
         "app.status",
         "app.config_get",
         "app.config_set",
@@ -3223,5 +3264,26 @@ mod tests {
         assert!(build_hidden_pins_page_menu(&[], 0).is_none());
         let clamped = build_hidden_pins_page_menu(&pins, 99).expect("clamped page");
         assert_no_adjacent_separators(&clamped.items);
+    }
+
+    #[test]
+    fn tray_menu_always_exposes_collage_without_adjacent_separators() {
+        for flags in [
+            TrayMenuFlags::default(),
+            TrayMenuFlags {
+                clipboard: true,
+                vision: true,
+                audio: true,
+                ..Default::default()
+            },
+        ] {
+            let menu = build_tray_menu(flags, &[]);
+            assert_no_adjacent_separators(&menu.items);
+            assert!(menu.items.iter().any(|item| item.action == "collage.open"));
+            assert_eq!(
+                menu.resolve("collage.open".into()),
+                Some(TrayMenuAction::Command("collage.open".into()))
+            );
+        }
     }
 }

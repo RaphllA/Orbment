@@ -313,6 +313,7 @@ pub struct VisionModule {
     image_actions: PendingImageActions,
     exported: Vec<PathBuf>,
     quick_contexts: Vec<QuickContext>,
+    collage_images: Vec<CapturedImage>,
     export_cancel: Option<Arc<AtomicBool>>,
     ocr_pins: std::collections::HashMap<String, PinRead>,
     editor: Option<crate::recording_editor::RecordingEditor>,
@@ -348,6 +349,7 @@ impl VisionModule {
             keyboard_hook: None,
             exported: Vec::new(),
             quick_contexts: Vec::new(),
+            collage_images: Vec::new(),
             export_cancel: None,
             ocr_pins: Default::default(),
             editor: None,
@@ -463,6 +465,9 @@ impl VisionModule {
     }
     pub fn take_exported(&mut self) -> Vec<PathBuf> {
         std::mem::take(&mut self.exported)
+    }
+    pub fn take_collage_images(&mut self) -> Vec<CapturedImage> {
+        std::mem::take(&mut self.collage_images)
     }
     pub fn apply_config(&mut self, ctx: &CoreContext) -> Result<()> {
         if let Err(error) = self.configure(ctx) {
@@ -1397,6 +1402,7 @@ impl VisionModule {
                             &mut self.hidden_at_ms,
                             &mut self.pending_capture,
                             &mut self.image_actions,
+                            &mut self.collage_images,
                             image,
                             rect,
                             action,
@@ -1439,6 +1445,14 @@ impl VisionModule {
                         }
                     }
                     VisionEvent::Action(action) => actions.push((action, Value::Null)),
+                    VisionEvent::PinAction { id, action }
+                        if action == orbment_vision::PIN_ACTION_ADD_TO_COLLAGE =>
+                    {
+                        match service.pin_image_data(&id) {
+                            Ok(image) => self.collage_images.push(image),
+                            Err(error) => errors.push(error),
+                        }
+                    }
                     VisionEvent::PinAction { id, action } => {
                         actions
                             .push(("vision.pin_action".into(), json!({"id":id,"action":action})));
@@ -1774,6 +1788,7 @@ impl OrbmentModule for VisionModule {
         self.last.take();
         self.hidden_at_ms = None;
         self.quick_contexts.clear();
+        self.collage_images.clear();
         self.last_pin.take();
         self.pending_capture = None;
         self.ocr_pins.clear();
@@ -1850,6 +1865,7 @@ fn handle_capture_ready(
     hidden_at_ms: &mut Option<u64>,
     pending_capture: &mut Option<(String, Value)>,
     image_actions: &mut PendingImageActions,
+    collage_images: &mut Vec<CapturedImage>,
     image: CapturedImage,
     rect: Rect,
     action: CaptureAction,
@@ -1862,6 +1878,10 @@ fn handle_capture_ready(
             None,
             false,
         );
+    }
+    if action == CaptureAction::Collage {
+        collage_images.push(image);
+        return (None, None, false);
     }
     let pins_changed = action == CaptureAction::Pin;
     let mut pin_error = None;
@@ -1904,7 +1924,7 @@ fn capture_completion_action(
             return Some(pending.unwrap_or_else(|| ("vision.copy_image".into(), Value::Null)));
         }
         CaptureAction::Copy => "vision.copy_image",
-        CaptureAction::Pin => return None,
+        CaptureAction::Pin | CaptureAction::Collage => return None,
         CaptureAction::Save => "vision.save_image",
         CaptureAction::QuickSave => "vision.quick_save",
         CaptureAction::Longshot => unreachable!("handled by is_longshot_capture"),
@@ -2153,6 +2173,10 @@ mod tests {
         );
         assert_eq!(
             capture_completion_action(CaptureAction::Pin, rect, None),
+            None
+        );
+        assert_eq!(
+            capture_completion_action(CaptureAction::Collage, rect, None),
             None
         );
         assert_eq!(
@@ -3005,6 +3029,7 @@ mod tests {
             let mut hidden_at_ms = Some(9_000);
             let mut pending_capture = pending;
             let mut image_actions = PendingImageActions::default();
+            let mut collage_images = Vec::new();
             let mut selection_frame = image();
             selection_frame.pixels[0] = 222;
 
@@ -3014,6 +3039,7 @@ mod tests {
                 &mut hidden_at_ms,
                 &mut pending_capture,
                 &mut image_actions,
+                &mut collage_images,
                 selection_frame,
                 selected_rect,
                 action,
@@ -3024,6 +3050,7 @@ mod tests {
             assert!(!pinned);
             assert!(pending_capture.is_none());
             assert!(image_actions.images.is_empty());
+            assert!(collage_images.is_empty());
             assert!(Arc::ptr_eq(&last.as_ref().unwrap().0, &previous_image));
             assert_eq!(last.as_ref().unwrap().1.x, previous_rect.x);
             assert_eq!(last_pin.as_deref(), Some("existing-pin"));
@@ -3066,6 +3093,7 @@ mod tests {
         let mut hidden_at_ms = Some(123);
         let mut pending_capture = None;
         let mut image_actions = PendingImageActions::default();
+        let mut collage_images = Vec::new();
         let rect = Rect {
             x: 1.0,
             y: 2.0,
@@ -3079,6 +3107,7 @@ mod tests {
             &mut hidden_at_ms,
             &mut pending_capture,
             &mut image_actions,
+            &mut collage_images,
             image(),
             rect,
             CaptureAction::Copy,
@@ -3086,6 +3115,7 @@ mod tests {
         );
         assert!(error.is_none());
         assert!(!pinned);
+        assert!(collage_images.is_empty());
         assert!(last_pin.is_none());
         assert!(hidden_at_ms.is_none());
         let (name, params) = command.unwrap();
@@ -3128,5 +3158,57 @@ mod tests {
         let (actions, _) = module.poll();
         let (selected, _) = module.selected_image(actions[0].1.clone()).unwrap();
         assert!(Arc::ptr_eq(&selected, &module.last.as_ref().unwrap().0));
+    }
+
+    #[test]
+    fn collage_capture_moves_image_once_without_copying_or_touching_history() {
+        let previous = shared_image();
+        let previous_rect = Rect {
+            x: 5.0,
+            y: 6.0,
+            width: 40.0,
+            height: 30.0,
+        };
+        let mut last = Some((Arc::clone(&previous), previous_rect));
+        let mut last_pin = Some("existing-pin".into());
+        let mut hidden_at_ms = Some(4_200);
+        let mut pending_capture = Some(("vision.ocr_show".into(), Value::Null));
+        let mut image_actions = PendingImageActions::default();
+        let mut collage_images = Vec::new();
+        let captured = CapturedImage {
+            width: 2,
+            height: 2,
+            pixels: vec![9, 8, 7, 255, 6, 5, 4, 255, 3, 2, 1, 255, 0, 1, 2, 255],
+        };
+        let ptr = captured.pixels.as_ptr();
+
+        let (command, error, pinned) = handle_capture_ready(
+            &mut last,
+            &mut last_pin,
+            &mut hidden_at_ms,
+            &mut pending_capture,
+            &mut image_actions,
+            &mut collage_images,
+            captured,
+            Rect {
+                x: 10.0,
+                y: 20.0,
+                width: 2.0,
+                height: 2.0,
+            },
+            CaptureAction::Collage,
+            |_, _| panic!("collage must not create a pin"),
+        );
+
+        assert!(command.is_none());
+        assert!(error.is_none());
+        assert!(!pinned);
+        assert!(pending_capture.is_none());
+        assert!(image_actions.images.is_empty());
+        assert!(Arc::ptr_eq(&last.as_ref().unwrap().0, &previous));
+        assert_eq!(last_pin.as_deref(), Some("existing-pin"));
+        assert_eq!(hidden_at_ms, Some(4_200));
+        assert_eq!(collage_images.len(), 1);
+        assert_eq!(collage_images[0].pixels.as_ptr(), ptr);
     }
 }

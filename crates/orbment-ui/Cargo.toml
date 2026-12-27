@@ -9,7 +9,7 @@ tracing.workspace = true
 serde_json.workspace = true
 serde.workspace = true
 egui = "=0.31.1"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "gif", "jpeg", "webp"] }
 windows-numerics = "0.2"
 orbment-core = { path = "../orbment-core" }
 orbment-analyzer = { path = "../orbment-analyzer" }

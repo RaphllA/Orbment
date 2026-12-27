@@ -1,5 +1,7 @@
 use super::*;
+use crate::ui_popup::ImageTagTarget;
 use anyhow::Context as _;
+use std::collections::BTreeMap;
 
 /// Lazily owns a popup HWND, egui context, swapchain and bounded thumbnail cache.
 pub struct TransientPopupWindow {
@@ -7,6 +9,8 @@ pub struct TransientPopupWindow {
     native: RefCell<Option<MainHostWindow>>,
     lifecycle: Rc<PopupLifecycle>,
     wake_hwnd: HWND,
+    tag_statuses: RefCell<BTreeMap<String, String>>,
+    tag_target: RefCell<ImageTagTarget>,
 }
 impl TransientPopupWindow {
     pub fn new(graphics: Rc<D2dContext>, wake_hwnd: HWND, started: Instant) -> Self {
@@ -14,6 +18,8 @@ impl TransientPopupWindow {
             graphics: RefCell::new(graphics),
             native: RefCell::new(None),
             wake_hwnd,
+            tag_statuses: RefCell::new(BTreeMap::new()),
+            tag_target: RefCell::new(ImageTagTarget::default()),
             lifecycle: Rc::new(PopupLifecycle {
                 config: RefCell::new(ClipboardConfig::default()),
                 events: RefCell::new(Vec::new()),
@@ -40,9 +46,12 @@ impl TransientPopupWindow {
             .is_none_or(|native| !native.is_alive())
         {
             self.native.borrow_mut().take();
+            let mut clipboard_view = ClipboardView::new(config.clone());
+            clipboard_view.set_tag_target(self.tag_target.borrow().clone());
+            clipboard_view.sync_tag_statuses(&self.tag_statuses.borrow());
             let native = MainHostWindow::create(
                 self.graphics.borrow().clone(),
-                ViewBody::Clipboard(Box::new(ClipboardView::new(config.clone()))),
+                ViewBody::Clipboard(Box::new(clipboard_view)),
                 self.wake_hwnd,
                 Some(self.lifecycle.clone()),
             )?;
@@ -54,6 +63,8 @@ impl TransientPopupWindow {
         if let Some(view) = native.0.view.borrow_mut().as_mut()
             && let ViewBody::Clipboard(view) = &mut view.body
         {
+            view.set_tag_target(self.tag_target.borrow().clone());
+            view.sync_tag_statuses(&self.tag_statuses.borrow());
             view.opened(config);
         }
         native.0.position_popup()?;
@@ -158,6 +169,27 @@ impl TransientPopupWindow {
     }
     pub fn set_groups(&self, groups: Vec<ClipboardGroup>) {
         self.with_view(|view| view.set_groups(groups));
+    }
+    pub fn set_tag_status(&mut self, id: String, status: String) {
+        {
+            let mut statuses = self.tag_statuses.borrow_mut();
+            if status.trim().is_empty() {
+                statuses.remove(&id);
+            } else {
+                if statuses.len() >= 64 && !statuses.contains_key(&id) {
+                    statuses.pop_first();
+                }
+                statuses.insert(id.clone(), status.clone());
+            }
+        }
+        self.with_view(|view| view.set_tag_status(id, status));
+    }
+    pub fn set_tag_target(&self, target: ImageTagTarget) {
+        if *self.tag_target.borrow() == target {
+            return;
+        }
+        *self.tag_target.borrow_mut() = target.clone();
+        self.with_view(|view| view.set_tag_target(target));
     }
     pub fn kind_mask(category: &str) -> u8 {
         match category {

@@ -723,6 +723,7 @@ config_section!(ClipboardConfig {
     preview: ClipboardPreviewConfig = Default::default(),
     feedback: ClipboardFeedbackConfig = Default::default(),
     filters: ClipboardFiltersConfig = Default::default(),
+    image_tags: ClipboardImageTagsConfig = Default::default(),
 });
 
 fn deserialize_clipboard<'de, D>(deserializer: D) -> std::result::Result<ClipboardConfig, D::Error>
@@ -814,6 +815,11 @@ impl ClipboardConfig {
                 self.window.select_category_on_open.as_str(),
                 &["preserve", "all", "text", "image", "files"][..],
             ),
+            (
+                "image_tags.mode",
+                self.image_tags.mode.as_str(),
+                &["off", "manual", "favorite", "auto"][..],
+            ),
         ] {
             ensure!(
                 choices.contains(&value),
@@ -851,6 +857,11 @@ impl ClipboardConfig {
                 && self.display.file_max_count > 0
                 && !self.window.select_group_on_open.trim().is_empty(),
             "{}: clipboard.display/window",
+            tr("config.invalid_value")
+        );
+        ensure!(
+            !self.image_tags.model.chars().any(char::is_control),
+            "{}: clipboard.image_tags.model",
             tr("config.invalid_value")
         );
         Ok(())
@@ -969,6 +980,11 @@ config_section!(ClipboardFeedbackConfig {
 config_section!(ClipboardFiltersConfig {
     excluded_app_ids: Vec<String> = Vec::new(),
 });
+config_section!(ClipboardImageTagsConfig {
+    mode: String = "manual".into(),
+    daily_limit: u32 = 20,
+    model: String = String::new(),
+});
 
 config_section!(VisionConfig {
     enabled: bool = true,
@@ -1021,6 +1037,7 @@ pub const CAPTURE_TOOLBAR_DEFAULT_PRIMARY: &[&str] = &[
     "ocr",
     "quick_ask",
     "pin",
+    "collage",
     "save",
     "copy",
     "cancel",
@@ -1757,6 +1774,18 @@ pub enum HotkeyRuleAction {
 }
 
 impl QuickAskConfig {
+    pub fn endpoint_domain(&self) -> Option<String> {
+        let url = self
+            .chat_endpoint_url()
+            .ok()
+            .or_else(|| url::Url::parse(self.base_url.trim()).ok())?;
+        let host = url.host_str()?;
+        Some(match url.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_owned(),
+        })
+    }
+
     pub fn chat_endpoint_url(&self) -> Result<url::Url> {
         self.endpoint_url(false)
     }
@@ -3116,6 +3145,7 @@ pub fn external_path_protected(path: &str, allow_memory_clean: bool) -> bool {
     let first = parts.first().copied().unwrap_or_default();
     let last = parts.last().copied().unwrap_or_default();
     matches!(first, "mcp" | "quick_ask" | "hotkey_engine")
+        || (first == "clipboard" && parts.get(1) == Some(&"image_tags"))
         || path == "app.autostart"
         || matches!(
             last,
@@ -3875,6 +3905,8 @@ max_tokens = 2048
         assert_eq!(primary.get(mosaic_idx + 1), Some(&"privacy"));
         let longshot_idx = primary.iter().position(|&id| id == "longshot").unwrap();
         assert_eq!(primary.get(longshot_idx + 1), Some(&"record"));
+        let pin_idx = primary.iter().position(|&id| id == "pin").unwrap();
+        assert_eq!(primary.get(pin_idx + 1), Some(&"collage"));
         assert_eq!(more, vec!["circle", "serial", "eraser"]);
 
         let partial = VisionCaptureToolbarConfig {
@@ -3882,6 +3914,7 @@ max_tokens = 2048
                 "rectangle".into(),
                 "mosaic".into(),
                 "longshot".into(),
+                "pin".into(),
                 "copy".into(),
                 "cancel".into(),
             ],
@@ -3898,6 +3931,8 @@ max_tokens = 2048
             .position(|&id| id == "longshot")
             .unwrap();
         assert_eq!(resolved_primary.get(l_idx + 1), Some(&"record"));
+        let p_idx = resolved_primary.iter().position(|&id| id == "pin").unwrap();
+        assert_eq!(resolved_primary.get(p_idx + 1), Some(&"collage"));
         assert!(resolved_more.contains(&"eraser"));
 
         let custom = serde_json::json!({
@@ -3905,7 +3940,7 @@ max_tokens = 2048
                 "record", "rectangle", "pen", "arrow", "text", "mosaic", "undo", "longshot",
                 "ocr", "quick_ask", "pin", "save", "eraser", "copy", "cancel"
             ],
-            "more": ["privacy", "circle", "serial"]
+            "more": ["privacy", "collage", "circle", "serial"]
         });
         store.set_json("vision.screenshot.toolbar", custom)?;
         let reloaded = ConfigStore::load(&dir)?;
@@ -3916,7 +3951,7 @@ max_tokens = 2048
         );
         assert_eq!(
             reloaded.config.vision.screenshot.toolbar.more,
-            vec!["privacy", "circle", "serial"]
+            vec!["privacy", "collage", "circle", "serial"]
         );
 
         for invalid in [
@@ -4244,6 +4279,43 @@ max_tokens = 2048
         assert_eq!(legacy.mosaic.strength, 14.5);
         assert_eq!(legacy.auto_mosaic.mode, "Pixel");
         assert_eq!(legacy.auto_mosaic.strength, 18.0);
+        Ok(())
+    }
+
+    #[test]
+    fn clipboard_image_tags_defaults_validation_and_protection() -> Result<()> {
+        for clipboard in [
+            ClipboardConfig::default(),
+            serde_json::from_value(serde_json::json!({}))?,
+            toml_edit::de::from_str("")?,
+        ] {
+            assert_eq!(clipboard.image_tags.mode, "manual");
+            assert_eq!(clipboard.image_tags.daily_limit, 20);
+            assert!(clipboard.image_tags.model.is_empty());
+            clipboard.validate()?;
+        }
+        for mode in ["off", "manual", "favorite", "auto"] {
+            let mut clipboard = ClipboardConfig::default();
+            clipboard.image_tags.mode = mode.into();
+            clipboard.image_tags.daily_limit = 0;
+            clipboard.image_tags.model = "vision-tagger".into();
+            clipboard.validate()?;
+        }
+        let mut invalid_mode = ClipboardConfig::default();
+        invalid_mode.image_tags.mode = "always".into();
+        assert!(invalid_mode.validate().is_err());
+
+        let mut invalid_model = ClipboardConfig::default();
+        invalid_model.image_tags.model = "bad\nmodel".into();
+        assert!(invalid_model.validate().is_err());
+
+        assert!(external_path_protected("clipboard.image_tags.mode", true));
+        assert!(external_path_protected("clipboard.image_tags", false));
+
+        let mut qa = QuickAskConfig::default();
+        assert_eq!(qa.endpoint_domain().as_deref(), Some("api.openai.com"));
+        qa.base_url = "http://127.0.0.1:8080/v1".into();
+        assert_eq!(qa.endpoint_domain().as_deref(), Some("127.0.0.1:8080"));
         Ok(())
     }
 }

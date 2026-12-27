@@ -632,6 +632,7 @@ const PRIVACY_NOTICE_TIMER_ID: usize = 4;
 const PRIVACY_READY_MESSAGE: u32 = WM_APP + 165;
 const MENU_PRIVACY_MASK: usize = 51;
 const MENU_PRECISE_OCR: usize = 52;
+const MENU_ADD_TO_COLLAGE: usize = 53;
 const ASYNC_REFINE_MIN_PIXELS: u64 = 250_000;
 // Large previews use nearest sampling only while the wheel is active.
 // Both paths converge to the same triangle-filtered image on settle.
@@ -4955,6 +4956,14 @@ impl PinState {
                 17 => "隐藏此贴图".into(),
                 24 => "复制整张图片".into(),
                 25 => "另存为…".into(),
+                MENU_ADD_TO_COLLAGE => {
+                    let text = tr(key);
+                    if text == key {
+                        "加入拼图".into()
+                    } else {
+                        text
+                    }
+                }
                 MENU_PRIVACY_MASK => self.privacy_label().into(),
                 MENU_PRECISE_OCR => "高精度重新识别".into(),
                 _ => tr(key),
@@ -5011,6 +5020,7 @@ impl PinState {
             add(menu, 24, "vision.copy_full_resolution")?;
         }
         add(menu, 25, "")?;
+        add(menu, MENU_ADD_TO_COLLAGE, "vision.add_to_collage")?;
         add(menu, MENU_PRIVACY_MASK, "")?;
         separator(menu)?;
 
@@ -5230,6 +5240,13 @@ impl PinState {
                 self.info.id.clone(),
                 "vision.pin_precise_ocr".into(),
             )),
+            MENU_ADD_TO_COLLAGE => {
+                self.events.borrow_mut().push(Pending::Action(
+                    self.info.id.clone(),
+                    crate::PIN_ACTION_ADD_TO_COLLAGE.into(),
+                ));
+                return Ok(());
+            }
             20..=27 => {
                 let action = match command {
                     20 => "vision.pin_select_text",
@@ -8980,6 +8997,70 @@ mod transform_tests {
         drop(guard);
         assert!(!unsafe { IsWindow(Some(hwnd)).as_bool() });
         assert!(!unsafe { IsWindow(Some(toolbar)).as_bool() });
+        drop(manager);
+        std::fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn add_to_collage_menu_keeps_pin_open_and_exports_rendered_masked_image() -> Result<()> {
+        let _desktop = NATIVE_WINDOW_TEST_LOCK.lock().unwrap();
+        let directory = std::env::temp_dir().join(format!("orbment-pin-collage-{:?}", unsafe {
+            CoCreateGuid()?
+        }));
+        let mut manager = PinManager::new(&directory, Rc::new(D2dContext::new()?))?;
+        let raw = patterned_image(80, 60);
+        let id = manager.image_pin(raw.clone(), Point { x: 60., y: 60. })?;
+        let hwnd = manager.pins[&id].hwnd;
+        let expected_masked = {
+            let mut state = manager.pins[&id].state.borrow_mut();
+            state.scene.add_privacy(
+                MarkKind::Mosaic {
+                    bounds: ui_rect(8., 8., 40., 28.),
+                    mode: MosaicMode::Solid,
+                    strength: 12.,
+                },
+                MarkStyle {
+                    argb: 0xff26594f,
+                    ..Default::default()
+                },
+            );
+            state.change_transform(TransformAction::RotateRight)?;
+            let masked = state.full_resolution_image()?;
+            assert!(state.scene.toggle_privacy_preview());
+            assert!(state.scene.preview_unmasked());
+            let menu = unsafe { CreatePopupMenu()? };
+            let populated = state.populate_menu(menu, false);
+            unsafe {
+                let _ = DestroyMenu(menu);
+            }
+            populated?;
+            state.apply_menu_command(hwnd, MENU_ADD_TO_COLLAGE)?;
+            masked
+        };
+
+        assert!(manager.pins.contains_key(&id));
+        assert!(unsafe { IsWindow(Some(hwnd)).as_bool() });
+        assert!(manager.poll().into_iter().any(|event| matches!(
+            event,
+            PinEvent::Action {
+                id: target,
+                action,
+            } if target == id && action == crate::PIN_ACTION_ADD_TO_COLLAGE
+        )));
+
+        let exported = manager.image(&id)?;
+        assert_eq!((exported.width, exported.height), (60, 80));
+        assert_eq!(exported.pixels, expected_masked.pixels);
+        assert_ne!(
+            exported.pixels,
+            PinTransform {
+                quarter_turns: 1,
+                ..Default::default()
+            }
+            .apply(raw)?
+            .pixels
+        );
         drop(manager);
         std::fs::remove_dir_all(directory)?;
         Ok(())

@@ -34,7 +34,7 @@ pub use main_host::{
     TransientPanelWindow, TransientPopupWindow, render_ui_previews,
 };
 pub use tray::{MenuItem, Tray};
-pub use ui_popup::{ClipboardGroup, ClipboardPopupEvent, ClipboardRow, PopupQuery};
+pub use ui_popup::{ClipboardGroup, ClipboardPopupEvent, ClipboardRow, ImageTagTarget, PopupQuery};
 pub use utilities::UtilitiesModule;
 pub use windows::{OverlayFloatingWindow, TaskbarChildWindow};
 

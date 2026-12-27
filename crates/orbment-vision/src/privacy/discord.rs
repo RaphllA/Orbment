@@ -14,23 +14,44 @@ fn clock_ink(c: Rgb) -> bool {
     (75..=180).contains(&c.r) && c.saturation() < 22
 }
 
+fn clock_ink_single(c: Rgb) -> bool {
+    (70..=195).contains(&c.r) && c.saturation() < 28
+}
+
 // Validate the two dots in a narrow separator against the four adjacent digits.
 // Working in units of the measured glyph height handles both DPI and app zoom.
 fn clocks(im: &ImageView<'_>) -> Vec<Clock> {
-    let (w, h) = (im.width, im.height);
-    let ink: Vec<u8> = im
-        .pixels
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|p| {
-            u8::from(clock_ink(Rgb {
-                r: p[2],
-                g: p[1],
-                b: p[0],
-            }))
-        })
-        .collect();
+    scan_clocks::<false>(im, 1)
+}
+
+fn scan_clocks<const RELAXED: bool>(im: &ImageView<'_>, scale: usize) -> Vec<Clock> {
+    let (w, h) = (im.width / scale, im.height / scale);
+    if w < 40 || h < 20 {
+        return Vec::new();
+    }
+    let pred = if RELAXED { clock_ink_single } else { clock_ink };
+    let ink: Vec<u8> = if scale == 1 {
+        im.pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| {
+                u8::from(pred(Rgb {
+                    r: p[2],
+                    g: p[1],
+                    b: p[0],
+                }))
+            })
+            .collect()
+    } else {
+        let mut buf = Vec::with_capacity(w * h);
+        for y in 0..h {
+            for x in 0..w {
+                buf.push(u8::from(pred(im.pixel(x * scale, y * scale))));
+            }
+        }
+        buf
+    };
     let mut found = Vec::new();
     for (i, &v) in ink.iter().enumerate().skip(w) {
         if v == 0 || ink[i - w] != 0 || ink[i - 1] != 0 {
@@ -67,8 +88,8 @@ fn clocks(im: &ImageView<'_>) -> Vec<Clock> {
         if end <= digit || x < digit * 3 {
             continue;
         }
-        let y0 = end.saturating_sub(digit + digit / 5 + 1);
-        let y1 = (end + 2).min(h);
+        let y0 = end.saturating_sub(digit + if RELAXED { digit * 2 / 5 } else { digit / 5 } + 1);
+        let y1 = (end + if RELAXED { digit / 5 + 2 } else { 2 }).min(h);
         let col = |c: usize| (y0..y1).any(|r| ink[r * w + c] != 0);
         let mut first = cx;
         let mut heights = [0; 4];
@@ -99,7 +120,8 @@ fn clocks(im: &ImageView<'_>) -> Vec<Clock> {
                 while active(delta) {
                     delta += 1;
                 }
-                if delta - from < (digit / 6).max(1) || delta - from > digit {
+                let min_w = (digit / if RELAXED { 8 } else { 6 }).max(1);
+                if delta - from < min_w || delta - from > digit {
                     break;
                 }
                 let start = if sign < 0 { cx + 1 - delta } else { cx + from };
@@ -110,9 +132,8 @@ fn clocks(im: &ImageView<'_>) -> Vec<Clock> {
                     break;
                 };
                 let hi = ys.next_back().unwrap_or(top) + 1 - top;
-                if (hi * 3 < digit * 2 && !(digit <= 13 && k == 1 && hi >= 3))
-                    || hi > digit + digit / 4 + 1
-                {
+                let max_hi = digit + if RELAXED { digit * 2 / 5 } else { digit / 4 } + 1;
+                if (hi * 3 < digit * 2 && !(digit <= 13 && k == 1 && hi >= 3)) || hi > max_hi {
                     break;
                 }
                 first = first.min(start);
@@ -128,14 +149,14 @@ fn clocks(im: &ImageView<'_>) -> Vec<Clock> {
         if (cx - first) * 10 < height * 10 || (cx - first) * 10 > height * 20 {
             continue;
         }
-        if found
-            .last()
-            .is_none_or(|last: &Clock| last.y.abs_diff(end) > height / 2)
-        {
+        let (fx, fy, fh) = (first * scale, end * scale, height * scale);
+        if found.last().is_none_or(|last: &Clock| {
+            last.y.abs_diff(fy) > fh / 2 || (RELAXED && last.x.abs_diff(fx) > fh)
+        }) {
             found.push(Clock {
-                x: first,
-                y: end,
-                h: height,
+                x: fx,
+                y: fy,
+                h: fh,
             });
         }
     }
@@ -712,13 +733,439 @@ impl Chat<'_, '_> {
     }
 }
 
+fn bg_ratio(
+    im: &ImageView<'_>,
+    bg: Rgb,
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+    step: usize,
+) -> f32 {
+    let step = step.max(1);
+    let (mut total, mut clean) = (0u32, 0u32);
+    for y in (y0..y1).step_by(step) {
+        for x in (x0..x1).step_by(step) {
+            total += 1;
+            clean += u32::from(im.pixel(x, y).diff(bg) <= 28);
+        }
+    }
+    if total == 0 {
+        0.0
+    } else {
+        clean as f32 / total as f32
+    }
+}
+
+fn refine_clock(im: &ImageView<'_>, clock: Clock, bg: Rgb) -> Option<(usize, usize, usize, usize)> {
+    let h = clock.h.max(6);
+    let sy0 = clock.y.saturating_sub(h * 15 / 10);
+    let sy1 = (clock.y + h * 4 / 10).min(im.height);
+    if sy1 <= sy0 + 4 || clock.x >= im.width {
+        return None;
+    }
+    let is_clk = |c: Rgb| c.diff(bg) >= 36 && clock_ink_single(c);
+    let col_hit = |x: usize| (sy0..sy1).any(|y| is_clk(im.pixel(x, y)));
+    let seed = (clock.x..(clock.x + (h / 3).max(4)).min(im.width)).find(|&x| col_hit(x))?;
+    let mut x0 = seed;
+    let min_x = seed.saturating_sub((h / 4).max(3));
+    while x0 > min_x && col_hit(x0 - 1) {
+        x0 -= 1;
+    }
+    let mut last_x = seed;
+    let max_gap = (h * 7 / 10).max(4);
+    for x in seed + 1..(seed + h * 45 / 10).min(im.width) {
+        if col_hit(x) {
+            last_x = x;
+        } else if x - last_x > max_gap {
+            break;
+        }
+    }
+    let x1 = last_x + 1;
+    let mut ys = (sy0..sy1).filter(|&y| (x0..x1).any(|x| is_clk(im.pixel(x, y))));
+    let y0 = ys.next()?;
+    let y1 = ys.next_back().unwrap_or(y0) + 1;
+    let (cw, ch) = (x1 - x0, y1 - y0);
+    if ch < 7 || cw * 10 < ch * 18 || cw * 10 > ch * 46 {
+        return None;
+    }
+    let (mut fg, mut gray, mut color, mut bright) = (0u32, 0u32, 0u32, 0u32);
+    for y in (y0..y1).step_by((ch / 16).max(1)) {
+        for x in (x0..x1).step_by((ch / 16).max(1)) {
+            let c = im.pixel(x, y);
+            if c.diff(bg) >= 36 {
+                fg += 1;
+                gray += u32::from(clock_ink_single(c) && c.r >= bg.r.saturating_add(25));
+                color += u32::from(c.saturation() >= 42);
+                bright += u32::from(c.r.min(c.g).min(c.b) >= 205);
+            }
+        }
+    }
+    (fg >= 10 && gray * 10 >= fg * 5 && color * 10 <= fg && bright * 5 <= fg)
+        .then_some((x0, x1, y0, y1))
+}
+
+// High-confidence single-message Discord fallback for zoomed crops and isolated
+// messages (dark or highlighted backgrounds, gradient/badge/APP header rows).
+fn try_single_clock(im: &ImageView<'_>, clock: Clock) -> Option<Vec<PrivacyRegion>> {
+    let h = clock.h.max(6);
+    let (bg, ratio) = im.dominant_color(
+        0,
+        clock.y.saturating_sub(h * 3),
+        im.width,
+        (clock.y + h * 3).min(im.height),
+        (h / 4).clamp(1, 8),
+    );
+    if ratio < 0.25 || bg.r > 105 || bg.g > 105 || bg.b > 105 || bg.saturation() > 48 {
+        return None;
+    }
+    let (clk_x0, _, clk_y0, clk_y1) = refine_clock(im, clock, bg)?;
+    let (ch, clk_cy) = (clk_y1 - clk_y0, (clk_y0 + clk_y1) / 2);
+
+    // Skip an optional full-height left highlight stripe (e.g. mention bar).
+    let bar_max = (ch * 8 / 10).min(im.width);
+    let bar_step = (im.height / 24).max(1);
+    let mut scan_x0 = (0..bar_max)
+        .take_while(|&x| {
+            let (mut tot, mut hit) = (0usize, 0usize);
+            for y in (0..im.height).step_by(bar_step) {
+                tot += 1;
+                hit += usize::from(im.pixel(x, y).diff(bg) > 28);
+            }
+            hit * 4 >= tot * 3
+        })
+        .count();
+    if scan_x0 == bar_max {
+        scan_x0 = 0;
+    }
+
+    let search_x1 = clk_x0.saturating_sub(ch * 2);
+    if search_x1 <= scan_x0 + ch * 3 {
+        return None;
+    }
+    let (band_y0, band_y1) = (
+        clk_cy.saturating_sub(ch * 23 / 10),
+        (clk_cy + ch * 43 / 10).min(im.height),
+    );
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let merge_gap = (ch / 3).max(2);
+    for x in scan_x0..search_x1 {
+        let active = (band_y0..band_y1)
+            .step_by((ch / 10).max(1))
+            .filter(|&y| im.pixel(x, y).diff(bg) > 28)
+            .take(2)
+            .count()
+            >= 2;
+        if active {
+            if let Some(last) = runs.last_mut()
+                && x <= last.1 + merge_gap
+            {
+                last.1 = x + 1;
+            } else {
+                runs.push((x, x + 1));
+            }
+        }
+    }
+
+    let rx_step = (ch / 32).max(1);
+    let row_has_fg = |y: usize, x0: usize, x1: usize| {
+        let mut hits = 0usize;
+        for x in (x0..x1).step_by(rx_step) {
+            let d = im.pixel(x, y).diff(bg);
+            if d > 55 {
+                return true;
+            }
+            hits += usize::from(d > 30);
+            if hits >= 2 {
+                return true;
+            }
+        }
+        false
+    };
+
+    for (av_x0, av_x1) in runs {
+        let av_w = av_x1 - av_x0;
+        if av_w * 10 < ch * 30 || av_w * 10 > ch * 65 || clk_x0 - av_x1 > ch * 55 {
+            continue;
+        }
+        let sx = (av_w / 40).max(1);
+        let mut ys = (band_y0..band_y1).filter(|&y| {
+            (av_x0..av_x1)
+                .step_by(sx)
+                .filter(|&x| im.pixel(x, y).diff(bg) > 28)
+                .take(3)
+                .count()
+                >= 3
+        });
+        let Some(av_y0) = ys.next() else {
+            continue;
+        };
+        let av_y1 = ys.next_back().unwrap_or(av_y0) + 1;
+        let (av_h, av_cy) = (av_y1 - av_y0, (av_y0 + av_y1) / 2);
+        if av_h * 10 < ch * 28
+            || av_h * 10 > ch * 65
+            || av_w * 4 > av_h * 5
+            || av_h * 4 > av_w * 5
+            || av_cy <= clk_cy
+            || (av_cy - clk_cy) * 10 < ch * 2
+            || (av_cy - clk_cy) * 10 > ch * 20
+            || av_y0 > clk_y0 + ch / 3
+            || clk_cy.saturating_sub(av_y0) * 10 > ch * 26
+        {
+            continue;
+        }
+
+        // Circular avatar check: >=3/4 outer corners match bg, inner disk filled.
+        let (cx, cy, r) = (
+            (av_x0 + av_x1) as f64 * 0.5,
+            (av_y0 + av_y1) as f64 * 0.5,
+            av_w.min(av_h) as f64 * 0.5,
+        );
+        let clean_corners = [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)]
+            .into_iter()
+            .filter(|&(sx_s, sy_s)| {
+                (-1..=1)
+                    .flat_map(|dy| (-1..=1).map(move |dx| (dx, dy)))
+                    .filter(|&(dx, dy)| {
+                        im.sample_clamped(
+                            cx + (sx_s * 0.85 + f64::from(dx) * 0.06) * r,
+                            cy + (sy_s * 0.85 + f64::from(dy) * 0.06) * r,
+                        )
+                        .diff(bg)
+                            <= 28
+                    })
+                    .count()
+                    >= 7
+            })
+            .count();
+        if clean_corners < 3 {
+            continue;
+        }
+        let (mut in_tot, mut in_fg, mut quads) = (0usize, 0usize, 0u8);
+        for iy in -4..=4 {
+            for ix in -4..=4 {
+                let (nx, ny) = (f64::from(ix) * 0.18, f64::from(iy) * 0.18);
+                if nx * nx + ny * ny <= 0.61 {
+                    in_tot += 1;
+                    if im.sample_clamped(cx + nx * r, cy + ny * r).diff(bg) > 24 {
+                        in_fg += 1;
+                        quads |= 1 << (usize::from(ix >= 0) + 2 * usize::from(iy >= 0));
+                    }
+                }
+            }
+        }
+        if in_tot == 0 || in_fg * 100 < in_tot * 45 || quads.count_ones() < 3 {
+            continue;
+        }
+
+        // Empty gutter below avatar (when visible) and clean vertical gap to text column.
+        let (below_y0, below_y1) = (
+            av_y1 + (ch * 4 / 10).max(2),
+            (av_y1 + ch * 18 / 10).min(im.height),
+        );
+        if below_y1 >= below_y0 + (ch / 2).max(4)
+            && bg_ratio(im, bg, av_x0, below_y0, av_x1, below_y1, (ch / 6).max(1)) < 0.82
+        {
+            continue;
+        }
+        let (col_y0, col_y1) = (clk_y0.min(av_y0), (av_y1 + ch).min(im.height));
+        let Some(col_x) = (av_x1..(av_x1 + ch * 32 / 10).min(clk_x0)).find(|&x| {
+            (col_y0..col_y1)
+                .step_by((ch / 12).max(1))
+                .filter(|&y| im.pixel(x, y).diff(bg) > 30)
+                .take(2)
+                .count()
+                >= 2
+        }) else {
+            continue;
+        };
+        let gap = col_x - av_x1;
+        let gpad = (gap / 6).max(1);
+        if gap < (ch / 2).max(3)
+            || gap * 100 < av_w * 12
+            || gap * 100 > av_w * 75
+            || (av_x1 + gpad < col_x.saturating_sub(gpad)
+                && bg_ratio(
+                    im,
+                    bg,
+                    av_x1 + gpad,
+                    av_y0,
+                    col_x - gpad,
+                    (av_y1 + ch * 2).min(im.height),
+                    (ch / 8).max(1),
+                ) < 0.90)
+        {
+            continue;
+        }
+
+        // First-line identity (name + emoji + role/APP badges) and vertical gap to body.
+        let name_limit_x = clk_x0.saturating_sub((ch * 15 / 100).max(2));
+        if name_limit_x <= col_x + ch
+            || (clk_y0..clk_y1)
+                .filter(|&y| row_has_fg(y, col_x, name_limit_x))
+                .count()
+                * 10
+                < ch * 3
+        {
+            continue;
+        }
+        let mut name_y0 = clk_cy;
+        let mut blanks = 0;
+        for y in (av_y0.saturating_sub(ch / 2)..=clk_cy).rev() {
+            if row_has_fg(y, col_x, name_limit_x) {
+                name_y0 = y;
+                blanks = 0;
+            } else {
+                blanks += 1;
+                if blanks >= (ch / 4).max(3) {
+                    break;
+                }
+            }
+        }
+        let Some(gap_y0) = (clk_y1.saturating_sub(ch / 6)..(clk_y1 + ch * 14 / 10).min(im.height))
+            .find(|&y| !row_has_fg(y, col_x, name_limit_x))
+        else {
+            continue;
+        };
+        let Some(name_y1) = (name_y0..gap_y0)
+            .rev()
+            .find(|&y| row_has_fg(y, col_x, name_limit_x))
+            .map(|y| y + 1)
+        else {
+            continue;
+        };
+        let name_h = name_y1 - name_y0;
+        if name_h * 10 < ch * 7 || name_h * 10 > ch * 33 {
+            continue;
+        }
+        let col_name = |x: usize| {
+            (name_y0..name_y1)
+                .step_by((name_h / 24).max(1))
+                .any(|y| im.pixel(x, y).diff(bg) > 30)
+        };
+        let Some(name_x0) = (col_x..name_limit_x).find(|&x| col_name(x)) else {
+            continue;
+        };
+        let Some(name_x1) = (name_x0..name_limit_x)
+            .rev()
+            .find(|&x| col_name(x))
+            .map(|x| x + 1)
+        else {
+            continue;
+        };
+        let clk_gap = clk_x0.saturating_sub(name_x1);
+        if name_x0 > col_x + (ch * 8 / 10).max(4)
+            || name_x1 - name_x0 < ch
+            || clk_gap < (ch * 15 / 100).max(2)
+            || clk_gap * 10 > ch * 32
+        {
+            continue;
+        }
+
+        // Verify a left-aligned body line below both the vertical gap and clock baseline.
+        let body_search_x0 = col_x.saturating_sub(ch / 3);
+        let body_start = gap_y0.max(clk_y1) + 1;
+        let Some(body_y0) = (body_start..(gap_y0 + ch * 16 / 10).min(im.height))
+            .find(|&y| row_has_fg(y, body_search_x0, im.width))
+        else {
+            continue;
+        };
+        let body_y1 = (body_y0 + ch * 26 / 10).min(im.height);
+        if (body_y0..body_y1)
+            .filter(|&y| row_has_fg(y, body_search_x0, im.width))
+            .count()
+            < (ch * 3 / 10).max(2)
+        {
+            continue;
+        }
+        let col_body = |x: usize| {
+            (body_y0..body_y1)
+                .step_by(((body_y1 - body_y0) / 24).max(1))
+                .any(|y| im.pixel(x, y).diff(bg) > 30)
+        };
+        let Some(body_x0) = (body_search_x0..im.width).find(|&x| col_body(x)) else {
+            continue;
+        };
+        let Some(body_x1) = (body_x0..im.width)
+            .rev()
+            .find(|&x| col_body(x))
+            .map(|x| x + 1)
+        else {
+            continue;
+        };
+        if body_x0.abs_diff(name_x0) > (ch * 8 / 10).max(6) || (body_x1 - body_x0) * 10 < ch * 8 {
+            continue;
+        }
+
+        let av_pad = (ch as f64 * 0.18).max(2.0);
+        let av_l = (av_x0 as f64 - av_pad).max(scan_x0 as f64);
+        let av_t = (av_y0 as f64 - av_pad).max(0.0);
+        let av_r = (av_x1 as f64 + av_pad).min(col_x as f64 - gap as f64 * 0.25);
+        let av_b = (av_y1 as f64 + av_pad).min(im.height as f64);
+
+        let (pad_x, pad_y) = ((ch as f64 * 0.16).max(2.0), (ch as f64 * 0.14).max(2.0));
+        let id_l = (name_x0.min(col_x) as f64 - pad_x).max(av_x1 as f64 + gap as f64 * 0.5);
+        let id_t = (name_y0 as f64 - pad_y).max(0.0);
+        let id_r = (name_x1 as f64 + pad_x).min(clk_x0 as f64 - (ch as f64 * 0.12).max(2.0));
+        let id_b = (name_y1 as f64 + pad_y)
+            .min((name_y1 as f64 + body_y0 as f64) * 0.5)
+            .max(name_y1 as f64)
+            .min(body_y0 as f64 - 0.5);
+        if av_r - av_l < 2.0 || av_b - av_t < 2.0 || id_r - id_l < 2.0 || id_b - id_t < 2.0 {
+            continue;
+        }
+        return Some(vec![
+            PrivacyRegion {
+                avatar: true,
+                bounds: Rect {
+                    x: av_l,
+                    y: av_t,
+                    width: av_r - av_l,
+                    height: av_b - av_t,
+                },
+            },
+            PrivacyRegion {
+                avatar: false,
+                bounds: Rect {
+                    x: id_l,
+                    y: id_t,
+                    width: id_r - id_l,
+                    height: id_b - id_t,
+                },
+            },
+        ]);
+    }
+    None
+}
+
+fn single_message(im: &ImageView<'_>, initial: &[Clock]) -> Option<Vec<PrivacyRegion>> {
+    for &c in initial {
+        if let Some(found) = try_single_clock(im, c) {
+            return Some(found);
+        }
+    }
+    for scale in [2usize, 4, 1] {
+        if (scale == 2 && (im.width < 480 || im.height < 160))
+            || (scale == 4 && (im.width < 960 || im.height < 280))
+        {
+            continue;
+        }
+        for c in scan_clocks::<true>(im, scale) {
+            if let Some(found) = try_single_clock(im, c) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
 pub(super) fn regions(im: &ImageView<'_>) -> Option<Vec<PrivacyRegion>> {
     if im.width < 160 || im.height < 90 {
         return None;
     }
     let times = clocks(im);
     if times.len() < 2 {
-        return None;
+        return single_message(im, &times);
     }
     let mut sizes: Vec<_> = times.iter().map(|t| t.h).collect();
     let mid = sizes.len() / 2;
@@ -759,7 +1206,9 @@ pub(super) fn regions(im: &ImageView<'_>) -> Option<Vec<PrivacyRegion>> {
             best = Some(chat);
         }
     }
-    let mut chat = best?;
+    let Some(mut chat) = best else {
+        return single_message(im, &times);
+    };
     let has_reply = chat.marks.len() > 2 * hits;
     if !has_reply && hits < 3 {
         return None;
@@ -768,4 +1217,407 @@ pub(super) fn regions(im: &ImageView<'_>) -> Option<Vec<PrivacyRegion>> {
     chat.panels(&edges);
     chat.mentions();
     Some(chat.marks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Canvas {
+        width: usize,
+        height: usize,
+        pixels: Vec<u8>,
+    }
+
+    impl Canvas {
+        fn new(width: usize, height: usize, bg: Rgb) -> Self {
+            let mut pixels = Vec::with_capacity(width * height * 4);
+            for _ in 0..width * height {
+                pixels.extend_from_slice(&[bg.b, bg.g, bg.r, 255]);
+            }
+            Self {
+                width,
+                height,
+                pixels,
+            }
+        }
+
+        fn view(&self) -> ImageView<'_> {
+            ImageView {
+                width: self.width,
+                height: self.height,
+                pixels: &self.pixels,
+            }
+        }
+
+        fn put(&mut self, x: usize, y: usize, c: Rgb) {
+            if x < self.width && y < self.height {
+                let idx = (y * self.width + x) * 4;
+                self.pixels[idx] = c.b;
+                self.pixels[idx + 1] = c.g;
+                self.pixels[idx + 2] = c.r;
+            }
+        }
+
+        fn fill_rect(&mut self, x0: usize, y0: usize, x1: usize, y1: usize, c: Rgb) {
+            for y in y0.min(self.height)..y1.min(self.height) {
+                for x in x0.min(self.width)..x1.min(self.width) {
+                    self.put(x, y, c);
+                }
+            }
+        }
+
+        fn fill_circle(&mut self, cx: i32, cy: i32, r: i32, c: Rgb) {
+            let r2 = r * r;
+            let y0 = (cy - r).max(0) as usize;
+            let y1 = ((cy + r + 1).max(0) as usize).min(self.height);
+            let x0 = (cx - r).max(0) as usize;
+            let x1 = ((cx + r + 1).max(0) as usize).min(self.width);
+            for y in y0..y1 {
+                let dy = y as i32 - cy;
+                for x in x0..x1 {
+                    let dx = x as i32 - cx;
+                    if dx * dx + dy * dy <= r2 {
+                        self.put(x, y, c);
+                    }
+                }
+            }
+        }
+
+        fn draw_clock(&mut self, x0: usize, y0: usize, px: usize, text: &str, c: Rgb) {
+            let mut cursor = x0;
+            for ch in text.chars() {
+                if ch == ':' {
+                    self.fill_rect(cursor, y0 + px, cursor + px, y0 + 2 * px, c);
+                    self.fill_rect(cursor, y0 + 5 * px, cursor + px, y0 + 6 * px, c);
+                    cursor += 2 * px;
+                    continue;
+                }
+                let glyph: [u8; 7] = match ch {
+                    '0' => [0b0110, 0b1001, 0b1001, 0b1001, 0b1001, 0b1001, 0b0110],
+                    '1' => [0b0010, 0b0110, 0b0010, 0b0010, 0b0010, 0b0010, 0b0111],
+                    '2' => [0b0110, 0b1001, 0b0001, 0b0010, 0b0100, 0b1000, 0b1111],
+                    '3' => [0b1110, 0b0001, 0b0001, 0b0110, 0b0001, 0b0001, 0b1110],
+                    '4' => [0b1001, 0b1001, 0b1001, 0b1111, 0b0001, 0b0001, 0b0001],
+                    '5' => [0b1111, 0b1000, 0b1110, 0b0001, 0b0001, 0b1001, 0b0110],
+                    _ => [0b1111, 0b1001, 0b1001, 0b1111, 0b1001, 0b1001, 0b1111],
+                };
+                for (row, bits) in glyph.into_iter().enumerate() {
+                    for col in 0..4 {
+                        if (bits >> (3 - col)) & 1 != 0 {
+                            self.fill_rect(
+                                cursor + col * px,
+                                y0 + row * px,
+                                cursor + (col + 1) * px,
+                                y0 + (row + 1) * px,
+                                c,
+                            );
+                        }
+                    }
+                }
+                cursor += 5 * px;
+            }
+        }
+    }
+
+    fn covers(outer: Rect, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
+        outer.x <= x0
+            && outer.y <= y0
+            && outer.x + outer.width >= x1
+            && outer.y + outer.height >= y1
+    }
+
+    fn build_standard_single(
+        scale: usize,
+        square_avatar: bool,
+        clock_color: Rgb,
+        bg: Rgb,
+    ) -> Canvas {
+        let mut c = Canvas::new(720 * scale, 220 * scale, bg);
+        let av = Rgb {
+            r: 225,
+            g: 215,
+            b: 198,
+        };
+        if square_avatar {
+            c.fill_rect(23 * scale, 13 * scale, 89 * scale, 79 * scale, av);
+        } else {
+            c.fill_circle(56 * scale as i32, 46 * scale as i32, 33 * scale as i32, av);
+        }
+        // Username + blurple APP badge on the first line.
+        let name = Rgb {
+            r: 232,
+            g: 235,
+            b: 240,
+        };
+        for i in 0..6 {
+            let x = (112 + i * 20) * scale;
+            c.fill_rect(x, 20 * scale, x + 14 * scale, 44 * scale, name);
+        }
+        let blurple = Rgb {
+            r: 88,
+            g: 101,
+            b: 242,
+        };
+        c.fill_rect(242 * scale, 22 * scale, 314 * scale, 42 * scale, blurple);
+        c.fill_rect(
+            254 * scale,
+            27 * scale,
+            302 * scale,
+            37 * scale,
+            Rgb {
+                r: 255,
+                g: 255,
+                b: 255,
+            },
+        );
+        c.draw_clock(330 * scale, 26 * scale, 2 * scale, "14:25", clock_color);
+        // Body lines below vertical gap (y = 44..51).
+        let body = Rgb {
+            r: 219,
+            g: 222,
+            b: 225,
+        };
+        c.fill_rect(112 * scale, 51 * scale, 520 * scale, 69 * scale, body);
+        c.fill_rect(112 * scale, 80 * scale, 460 * scale, 98 * scale, body);
+        c
+    }
+
+    #[test]
+    fn single_zoomed_highlighted_discord_message() {
+        let bg = Rgb {
+            r: 44,
+            g: 38,
+            b: 27,
+        };
+        let mut c = Canvas::new(2340, 858, bg);
+        // Left gold mention bar.
+        c.fill_rect(
+            0,
+            0,
+            12,
+            858,
+            Rgb {
+                r: 228,
+                g: 178,
+                b: 64,
+            },
+        );
+        // Bright circular avatar (x 75..323, y 14..262).
+        c.fill_circle(
+            199,
+            138,
+            124,
+            Rgb {
+                r: 242,
+                g: 238,
+                b: 226,
+            },
+        );
+        c.fill_circle(
+            199,
+            138,
+            72,
+            Rgb {
+                r: 95,
+                g: 132,
+                b: 196,
+            },
+        );
+        // First line: gradient nickname + emoji + role badge (x 400..1598, y 24..138).
+        for x in 400..1240 {
+            let t = (x - 400) as f32 / 840.0;
+            let col = Rgb {
+                r: (240.0 - 110.0 * t) as u8,
+                g: (120.0 + 100.0 * t) as u8,
+                b: (185.0 + 55.0 * t) as u8,
+            };
+            if (x - 400) % 72 < 54 {
+                c.fill_rect(x, 34, x + 1, 128, col);
+            }
+        }
+        c.fill_circle(
+            1317,
+            81,
+            57,
+            Rgb {
+                r: 248,
+                g: 206,
+                b: 84,
+            },
+        );
+        c.fill_rect(
+            1396,
+            38,
+            1598,
+            124,
+            Rgb {
+                r: 88,
+                g: 101,
+                b: 242,
+            },
+        );
+        // Single grey HH:MM (x 1651..1819, y 61..117).
+        c.draw_clock(
+            1651,
+            61,
+            8,
+            "15:04",
+            Rgb {
+                r: 148,
+                g: 155,
+                b: 164,
+            },
+        );
+        // Second line starting at y 149 (emoji) + subsequent body lines and buttons.
+        c.fill_rect(
+            400,
+            149,
+            900,
+            277,
+            Rgb {
+                r: 235,
+                g: 198,
+                b: 88,
+            },
+        );
+        c.fill_rect(
+            400,
+            320,
+            1580,
+            396,
+            Rgb {
+                r: 220,
+                g: 222,
+                b: 226,
+            },
+        );
+        c.fill_rect(
+            400,
+            470,
+            760,
+            550,
+            Rgb {
+                r: 78,
+                g: 80,
+                b: 88,
+            },
+        );
+
+        let view = c.view();
+        assert!(clocks(&view).is_empty());
+        let found = regions(&view).expect("zoomed single Discord message should be detected");
+        assert_eq!(found.len(), 2);
+        let avatar = found.iter().find(|r| r.avatar).unwrap().bounds;
+        let header = found.iter().find(|r| !r.avatar).unwrap().bounds;
+
+        assert!(covers(avatar, 75.0, 14.0, 323.0, 262.0));
+        assert!(avatar.x + avatar.width < header.x);
+        assert!(covers(header, 400.0, 24.0, 1598.0, 138.0));
+        // Timestamp and message body remain completely uncovered.
+        assert!(header.x + header.width < 1651.0);
+        assert!(header.y + header.height < 149.0);
+    }
+
+    #[test]
+    fn single_dark_message_with_app_badge_scales() {
+        let bg = Rgb {
+            r: 49,
+            g: 51,
+            b: 56,
+        };
+        let clk = Rgb {
+            r: 148,
+            g: 155,
+            b: 164,
+        };
+        for scale in [1usize, 2] {
+            let c = build_standard_single(scale, false, clk, bg);
+            let found = regions(&c.view()).expect("dark single message with APP badge");
+            assert_eq!(found.len(), 2);
+            let avatar = found.iter().find(|r| r.avatar).unwrap().bounds;
+            let header = found.iter().find(|r| !r.avatar).unwrap().bounds;
+            let s = scale as f64;
+            assert!(covers(avatar, 23.0 * s, 13.0 * s, 89.0 * s, 79.0 * s));
+            assert!(avatar.x + avatar.width < header.x);
+            assert!(covers(header, 112.0 * s, 20.0 * s, 314.0 * s, 44.0 * s));
+            assert!(header.x + header.width < 330.0 * s);
+            assert!(header.y + header.height < 51.0 * s);
+        }
+    }
+
+    #[test]
+    fn single_message_rejects_non_discord_layouts() {
+        let bg = Rgb {
+            r: 49,
+            g: 51,
+            b: 56,
+        };
+        let clk = Rgb {
+            r: 148,
+            g: 155,
+            b: 164,
+        };
+
+        // Square thumbnail/icon instead of circular avatar.
+        let square = build_standard_single(1, true, clk, bg);
+        assert!(regions(&square.view()).is_none());
+
+        // Light webpage background.
+        let light = build_standard_single(
+            1,
+            false,
+            clk,
+            Rgb {
+                r: 242,
+                g: 244,
+                b: 247,
+            },
+        );
+        assert!(regions(&light.view()).is_none());
+
+        // Bright white text clock instead of muted grey Discord timestamp.
+        let white_clk = build_standard_single(
+            1,
+            false,
+            Rgb {
+                r: 242,
+                g: 244,
+                b: 246,
+            },
+            bg,
+        );
+        assert!(regions(&white_clk.view()).is_none());
+
+        // No vertical gap between header and body (solid banner/photo block).
+        let mut no_gap = build_standard_single(1, false, clk, bg);
+        no_gap.fill_rect(
+            112,
+            40,
+            310,
+            55,
+            Rgb {
+                r: 190,
+                g: 195,
+                b: 205,
+            },
+        );
+        assert!(regions(&no_gap.view()).is_none());
+
+        // Misaligned body column (not left-aligned under sender header).
+        let mut misaligned = build_standard_single(1, false, clk, bg);
+        misaligned.fill_rect(112, 51, 520, 98, bg);
+        misaligned.fill_rect(
+            260,
+            51,
+            520,
+            69,
+            Rgb {
+                r: 219,
+                g: 222,
+                b: 225,
+            },
+        );
+        assert!(regions(&misaligned.view()).is_none());
+    }
 }

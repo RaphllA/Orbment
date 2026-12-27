@@ -23,6 +23,8 @@ pub struct ClipboardItem {
     pub is_pinned: bool,
     pub is_sensitive: bool,
     pub note: Option<String>,
+    #[serde(default)]
+    pub image_tags: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     /// Display name joined from `clipboard_apps`; `None` when the source is unknown.
@@ -73,6 +75,45 @@ pub enum WriteContent {
 pub struct WriteOptions {
     pub plain_text: bool,
     pub files_as_paths: bool,
+    pub image_as_file: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StoredImageFormat {
+    Png,
+    Gif,
+    Jpeg,
+    WebP,
+}
+
+impl StoredImageFormat {
+    pub(crate) fn extension(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Gif => "gif",
+            Self::Jpeg => "jpg",
+            Self::WebP => "webp",
+        }
+    }
+
+    pub(crate) fn sub_kind(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Gif => "gif",
+            Self::Jpeg => "jpeg",
+            Self::WebP => "webp",
+        }
+    }
+
+    pub(crate) fn from_image_format(format: image::ImageFormat) -> Option<Self> {
+        match format {
+            image::ImageFormat::Png => Some(Self::Png),
+            image::ImageFormat::Gif => Some(Self::Gif),
+            image::ImageFormat::Jpeg => Some(Self::Jpeg),
+            image::ImageFormat::WebP => Some(Self::WebP),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]

@@ -1,15 +1,19 @@
+mod tagging;
+
 use anyhow::{Context, Result, bail, ensure};
 use orbment_clipboard::{
-    ClipboardQuery, ClipboardService, ClipboardStore, DeleteOptions, WriteContent, WriteOptions,
+    ClipboardQuery, ClipboardService, ClipboardStore, DeleteOptions, TextTransform, WriteContent,
+    WriteOptions,
 };
 use orbment_core::{
     i18n::tr,
     ipc::{ActionRequest, PendingRequest},
     lifecycle::{ActivateTrigger, CoreContext, OrbmentModule, ServiceState, UiSurfaceState},
-    ocr::OcrDecision,
+    ocr::{OcrDecision, OcrRouter},
 };
 use orbment_ui::{
-    ClipboardGroup, ClipboardPopupEvent, ClipboardRow, D2dContext, PopupQuery, TransientPopupWindow,
+    ClipboardGroup, ClipboardPopupEvent, ClipboardRow, D2dContext, ImageTagTarget, PopupQuery,
+    TransientPopupWindow,
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -24,6 +28,7 @@ use std::{
     },
     time::Instant,
 };
+use tagging::{ImageTagCoordinator, TagRequest, TagTrigger, TagUpdate, TaggingConfigSnapshot};
 use windows::{
     Win32::{
         Foundation::HWND,
@@ -49,9 +54,13 @@ pub struct ClipboardModule {
     pending_ocr_requests: BTreeSet<i64>,
     ocr_decision: Option<OcrDecision>,
     ocr_prompt_pending: bool,
+    tagging: ImageTagCoordinator,
+    tagging_config: Option<TaggingConfigSnapshot>,
+    auto_image_captures: Option<Receiver<i64>>,
     operations: Vec<PendingOperation>,
     pin_requests: Vec<Value>,
     note_requests: Vec<(crate::vision::ClipboardPin, bool)>,
+    collage_requests: Vec<Vec<orbment_vision::CapturedImage>>,
     device_lost: bool,
 }
 
@@ -149,6 +158,36 @@ impl PopupSearch {
                             total = Some(count);
                             publish(Ok(SearchUpdate::Total(count)));
                         }
+                        if !store.is_long_text_backfill_done()
+                            && requested.load(Ordering::Acquire) == generation
+                        {
+                            for _ in 0..4 {
+                                if requested.load(Ordering::Acquire) != generation
+                                    || store.is_long_text_backfill_done()
+                                {
+                                    break;
+                                }
+                                match store.backfill_long_text_batch(128, || {
+                                    requested.load(Ordering::Acquire) != generation
+                                }) {
+                                    Ok(progress)
+                                        if progress.done
+                                            || progress.indexed > 0
+                                            || progress.scanned == 0 =>
+                                    {
+                                        break;
+                                    }
+                                    Ok(_) => {}
+                                    Err(error) => {
+                                        tracing::warn!(
+                                            %error,
+                                            "clipboard long-text index backfill batch failed"
+                                        );
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                         Ok(())
                     })();
                     if let Err(error) = result {
@@ -169,13 +208,20 @@ fn popup_rows(store: &ClipboardStore, query: &ClipboardQuery) -> Result<Vec<Clip
         .query(query)?
         .into_iter()
         .map(|item| {
+            let image_path = store.media_path(&item)?;
+            let kind = match (item.kind.as_str(), item.sub_kind.as_deref()) {
+                ("text", Some("html")) => "html".into(),
+                ("text", Some("rtf")) => "rtf".into(),
+                _ => item.kind,
+            };
             Ok(ClipboardRow {
                 id: item.seq.to_string(),
-                image_path: store.media_path(&item)?,
+                image_path,
                 content: item.content,
-                kind: item.kind,
+                kind,
                 summary: item.summary,
                 note: item.note,
+                image_tags: item.image_tags,
                 is_sensitive: item.is_sensitive,
                 is_favorite: item.is_favorite,
                 is_pinned: item.is_pinned,
@@ -305,9 +351,13 @@ impl ClipboardModule {
             pending_ocr_requests: BTreeSet::new(),
             ocr_decision: None,
             ocr_prompt_pending: false,
+            tagging: ImageTagCoordinator::new(hwnd.0 as usize),
+            tagging_config: None,
+            auto_image_captures: None,
             operations: Vec::new(),
             pin_requests: Vec::new(),
             note_requests: Vec::new(),
+            collage_requests: Vec::new(),
             device_lost: false,
         }
     }
@@ -322,6 +372,10 @@ impl ClipboardModule {
             Arc::new(Mutex::new(HistoryBatch::default())),
         );
         abort_history(&previous);
+    }
+
+    fn sync_tag_target(&self, ctx: &CoreContext) {
+        self.popup.set_tag_target(image_tag_target(&ctx.config));
     }
 
     pub fn apply_config(&mut self, ctx: &CoreContext) -> Result<()> {
@@ -356,7 +410,9 @@ impl ClipboardModule {
             && self.ocr_decision == Some(decision)
             && self.service.is_some()
         {
+            self.sync_tagging_config(ctx);
             self.popup.sync_config(config);
+            self.sync_tag_target(ctx);
             return Ok(());
         }
         let previous_decision = self.ocr_decision;
@@ -364,6 +420,8 @@ impl ClipboardModule {
         self.state = ServiceState::Unavailable {
             reason: "clipboard_start_failed",
         };
+        self.cancel_all_tagging();
+        self.tagging_config = None;
         self.search = None;
         self.reset_history();
         if let Some(service) = self.service.take() {
@@ -371,6 +429,7 @@ impl ClipboardModule {
         }
         self.collect_ocr_requests();
         self.ocr_requests.take();
+        self.auto_image_captures.take();
         self.applied_config = None;
         self.ocr_decision = None;
         let service =
@@ -387,8 +446,15 @@ impl ClipboardModule {
                 orbment_ui::wake(HWND(hwnd as *mut _));
             }
         }));
+        let (auto_tx, auto_rx) = mpsc::channel();
+        service.set_on_auto_image_captured(Arc::new(move |seq| {
+            if auto_tx.send(seq).is_ok() {
+                orbment_ui::wake(HWND(hwnd as *mut _));
+            }
+        }));
         self.service = Some(service);
         self.ocr_requests = Some(receiver);
+        self.auto_image_captures = Some(auto_rx);
         self.ocr_decision = Some(decision);
         if decision == OcrDecision::ChooseEngine
             && (previous_decision != Some(decision)
@@ -398,7 +464,9 @@ impl ClipboardModule {
         }
         self.applied_config = Some(snapshot);
         self.state = ServiceState::Running;
+        self.sync_tagging_config(ctx);
         self.popup.sync_config(&ctx.config.clipboard);
+        self.sync_tag_target(ctx);
         if self.popup.ui_state() == UiSurfaceState::Visible {
             self.popup.refresh();
         }
@@ -558,6 +626,7 @@ impl ClipboardModule {
                         .plain_text
                         .unwrap_or(ctx.config.clipboard.content.paste_plain),
                     files_as_paths: ctx.config.clipboard.content.paste_files_as_path,
+                    image_as_file: false,
                 };
                 if let Some(content) = content {
                     let content = if options.plain_text || options.files_as_paths {
@@ -620,6 +689,7 @@ impl ClipboardModule {
                     WriteOptions {
                         plain_text: ctx.config.clipboard.content.paste_plain,
                         files_as_paths: ctx.config.clipboard.content.paste_files_as_path,
+                        image_as_file: false,
                     },
                 )?;
                 Ok((result, json!({"ok": true, "id": item.seq})))
@@ -688,6 +758,10 @@ impl ClipboardModule {
         std::mem::take(&mut self.pin_requests)
     }
 
+    pub fn take_collage_requests(&mut self) -> Vec<Vec<orbment_vision::CapturedImage>> {
+        std::mem::take(&mut self.collage_requests)
+    }
+
     pub fn maintenance(&mut self, ctx: &CoreContext) -> Result<()> {
         let mut failure = self.complete_operations().err();
         if self.service.is_none() {
@@ -699,6 +773,10 @@ impl ClipboardModule {
                 failure.get_or_insert(error);
             }
         }
+        if let Err(error) = self.process_tag_updates(ctx) {
+            failure.get_or_insert(error);
+        }
+        self.process_auto_image_captures(ctx);
         if let Err(error) = self.resume_ocr_requests() {
             failure.get_or_insert(error);
         }
@@ -774,6 +852,20 @@ impl ClipboardModule {
                 };
                 self.note_requests.push((content, action == "appendNote"));
             }
+            ClipboardPopupEvent::Action {
+                id, action, value, ..
+            } if action == "addToCollage" => {
+                let ids: Vec<&str> = match value.as_deref() {
+                    Some(raw) if !raw.is_empty() => raw
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|part| !part.is_empty())
+                        .collect(),
+                    _ => vec![id.as_str()],
+                };
+                let images = load_collage_images(&self.service()?.store(), &ids)?;
+                self.collage_requests.push(images);
+            }
             ClipboardPopupEvent::Action { id, action, .. } if action == "desktopPin" => {
                 let params = desktop_pin_params(&self.service()?.store(), &id)?;
                 self.pin_requests.push(params);
@@ -800,6 +892,7 @@ impl ClipboardModule {
                     WriteOptions {
                         plain_text: plain || ctx.config.clipboard.content.paste_plain,
                         files_as_paths: as_path || ctx.config.clipboard.content.paste_files_as_path,
+                        image_as_file: false,
                     },
                     Some(target.0 as isize),
                     operation_wake(self.hwnd),
@@ -833,6 +926,16 @@ impl ClipboardModule {
         confirmed: bool,
         ctx: &CoreContext,
     ) -> Result<()> {
+        if action == "cancelImageTags" {
+            if id.trim().is_empty() {
+                self.cancel_all_tagging();
+            } else if let Ok(seq) = item_id(id) {
+                self.cancel_tagging_item(seq);
+            } else {
+                self.cancel_all_tagging();
+            }
+            return Ok(());
+        }
         let store = self.service()?.store();
         match action {
             "createGroup" => {
@@ -852,6 +955,9 @@ impl ClipboardModule {
                     group.is_hidden = !group.is_hidden;
                 }
                 store.save_group(&group)?;
+                if action == "toggleGroup" && group.is_hidden {
+                    self.cancel_untaggable_tracked(&store);
+                }
             }
             "deleteGroup" => {
                 ensure!(confirmed, "{}", tr("clipboard.confirmation_required"));
@@ -861,13 +967,19 @@ impl ClipboardModule {
                 let seq = item_id(id)?;
                 let item = store.get(seq)?.context(tr("clipboard.item_missing"))?;
                 match action {
-                    "copy" | "copyPlain" => {
+                    "copy" | "copyPlain" | "copyFile" => {
+                        let image_as_file = action == "copyFile";
+                        if image_as_file {
+                            ensure!(item.kind == "image", "{}", tr("clipboard.invalid_target"));
+                        }
                         let result = self.service()?.write_item(
                             seq,
                             WriteOptions {
-                                plain_text: action == "copyPlain"
-                                    || ctx.config.clipboard.content.copy_plain,
+                                plain_text: !image_as_file
+                                    && (action == "copyPlain"
+                                        || ctx.config.clipboard.content.copy_plain),
                                 files_as_paths: action == "copyPlain" && item.kind == "files",
+                                image_as_file,
                             },
                             operation_wake(self.hwnd),
                         )?;
@@ -879,17 +991,75 @@ impl ClipboardModule {
                             sound_on_success: ctx.config.clipboard.feedback.copy_sound,
                         });
                     }
-                    "star" => store.set_favorite(seq, !item.is_favorite)?,
+                    "copyClean" | "copySingleLine" => {
+                        let transform = if action == "copyClean" {
+                            TextTransform::CleanWhitespace
+                        } else {
+                            TextTransform::SingleLine
+                        };
+                        let content = store.write_transformed_text(seq, transform)?;
+                        let result = self.service()?.write(&content, operation_wake(self.hwnd))?;
+                        self.operations.push(PendingOperation {
+                            result,
+                            request: None,
+                            value: Value::Null,
+                            hide_on_success: ctx.config.clipboard.content.copy_then_hide_window,
+                            sound_on_success: ctx.config.clipboard.feedback.copy_sound,
+                        });
+                    }
+                    "star" => {
+                        let become_favorite = !item.is_favorite;
+                        store.set_favorite(seq, become_favorite)?;
+                        if item.kind == "image" {
+                            if become_favorite {
+                                if ctx.config.clipboard.image_tags.mode == "favorite" {
+                                    self.enqueue_image_tag(seq, TagTrigger::Favorite, ctx);
+                                }
+                            } else {
+                                self.cancel_tagging_item(seq);
+                            }
+                        }
+                    }
                     "pinItem" => store.set_pinned(seq, !item.is_pinned)?,
                     "note" => {
                         store.set_note(seq, value.context(tr("clipboard.invalid_parameters"))?)?
                     }
-                    "moveGroup" => store.set_group(seq, value.filter(|value| !value.is_empty()))?,
+                    "tagImage" | "retagImage" => {
+                        ensure!(confirmed, "{}", tr("clipboard.confirmation_required"));
+                        ensure!(item.kind == "image", "{}", tr("clipboard.invalid_target"));
+                        let trigger = if action == "retagImage" {
+                            TagTrigger::Retag
+                        } else {
+                            TagTrigger::Manual
+                        };
+                        self.enqueue_image_tag(seq, trigger, ctx);
+                        return Ok(());
+                    }
+                    "saveImageTags" => {
+                        ensure!(item.kind == "image", "{}", tr("clipboard.invalid_target"));
+                        let raw = value.context(tr("clipboard.invalid_parameters"))?;
+                        let normalized = tagging::normalize_user_tags(raw);
+                        self.cancel_tagging_item(seq);
+                        store.set_image_tags(seq, &item.content, &normalized)?;
+                        self.popup.set_tag_status(seq.to_string(), String::new());
+                        self.changed
+                            .fetch_or(TransientPopupWindow::kind_mask("image"), Ordering::Release);
+                        return Ok(());
+                    }
+                    "moveGroup" => {
+                        store.set_group(seq, value.filter(|value| !value.is_empty()))?;
+                        if item.kind == "image" {
+                            self.cancel_if_untaggable(&store, seq);
+                        }
+                    }
                     "addFavoriteGroup" => {
                         let group_id = value
                             .filter(|value| !value.trim().is_empty())
                             .context(tr("clipboard.invalid_parameters"))?;
                         store.add_favorite_group(seq, group_id)?;
+                        if item.kind == "image" {
+                            self.cancel_if_untaggable(&store, seq);
+                        }
                     }
                     "removeFavoriteGroup" => {
                         let group_id = value
@@ -905,6 +1075,7 @@ impl ClipboardModule {
                                 in_favorites_group: self.query.favorites_only,
                             },
                         )?;
+                        self.cancel_tagging_item(seq);
                     }
                     "openLink" => {
                         let link = item.content.trim();
@@ -924,6 +1095,19 @@ impl ClipboardModule {
                         );
                         open_uri(&format!("mailto:{address}"))?;
                     }
+                    "openFile" => {
+                        let path = if let Some(path) = store.media_path(&item)? {
+                            path
+                        } else {
+                            ensure!(item.kind == "files", "{}", tr("clipboard.invalid_target"));
+                            serde_json::from_str::<Vec<PathBuf>>(&item.content)?
+                                .into_iter()
+                                .next()
+                                .context(tr("clipboard.invalid_target"))?
+                        };
+                        ensure!(path.is_file(), "{}", tr("clipboard.image_unavailable"));
+                        open_uri(&normalize_shell_open_path(&path))?;
+                    }
                     "reveal" => {
                         let path = if let Some(path) = store.media_path(&item)? {
                             path
@@ -935,7 +1119,7 @@ impl ClipboardModule {
                                 .context(tr("clipboard.invalid_target"))?
                         };
                         std::process::Command::new("explorer.exe")
-                            .arg(format!("/select,{}", path.display()))
+                            .arg(format!("/select,{}", normalize_shell_open_path(&path)))
                             .spawn()
                             .context(tr("clipboard.operation_failed"))?;
                     }
@@ -944,10 +1128,216 @@ impl ClipboardModule {
             }
         }
         match action {
-            "copy" | "copyPlain" if !ctx.config.clipboard.content.update_on_reuse => {}
+            "copy" | "copyPlain" | "copyFile" if !ctx.config.clipboard.content.update_on_reuse => {}
+            "openFile" | "reveal" | "openLink" | "sendEmail" => {}
+            "copyClean" | "copySingleLine" => {}
             _ => self.changed.store(u8::MAX, Ordering::Release),
         }
         Ok(())
+    }
+
+    fn cancel_all_tagging(&mut self) {
+        for seq in self.tagging.cancel_all() {
+            self.popup.set_tag_status(seq.to_string(), String::new());
+        }
+    }
+
+    fn cancel_tagging_item(&mut self, seq: i64) {
+        if self.tagging.cancel_seq(seq) {
+            self.popup.set_tag_status(seq.to_string(), String::new());
+        }
+    }
+
+    fn cancel_if_untaggable(&mut self, store: &ClipboardStore, seq: i64) {
+        if !matches!(store.taggable_image(seq), Ok(Some(_))) {
+            self.cancel_tagging_item(seq);
+        }
+    }
+
+    fn cancel_untaggable_tracked(&mut self, store: &ClipboardStore) {
+        for seq in self.tagging.tracked_seqs() {
+            self.cancel_if_untaggable(store, seq);
+        }
+    }
+
+    fn sync_tagging_config(&mut self, ctx: &CoreContext) {
+        if self
+            .tagging_config
+            .as_ref()
+            .is_some_and(|snapshot| tagging_config_matches(snapshot, ctx))
+        {
+            return;
+        }
+        let had_previous = self.tagging_config.is_some();
+        let auto_enabled =
+            ctx.config.clipboard.enabled && ctx.config.clipboard.image_tags.mode == "auto";
+        self.tagging_config = Some(TaggingConfigSnapshot::from_core(ctx));
+        if had_previous {
+            self.cancel_all_tagging();
+        }
+        if !auto_enabled {
+            if let Some(service) = &self.service {
+                service.set_auto_image_tagging(false);
+            }
+            if had_previous {
+                self.discard_auto_image_captures();
+            }
+        } else {
+            if had_previous {
+                self.discard_auto_image_captures();
+            }
+            if let Some(service) = &self.service {
+                service.set_auto_image_tagging(true);
+            }
+        }
+    }
+
+    fn discard_auto_image_captures(&mut self) {
+        if let Some(captures) = &self.auto_image_captures {
+            for _ in captures.try_iter() {}
+        }
+    }
+
+    fn enqueue_image_tag(&mut self, seq: i64, trigger: TagTrigger, ctx: &CoreContext) {
+        if !ctx.config.clipboard.enabled {
+            return;
+        }
+        let image_tags = &ctx.config.clipboard.image_tags;
+        if !tagging::allows_trigger(&image_tags.mode, trigger) {
+            if trigger.is_explicit() {
+                self.popup
+                    .set_tag_status(seq.to_string(), "图片打标已关闭".into());
+            }
+            return;
+        }
+        if image_tags.daily_limit == 0 {
+            if trigger.is_explicit() {
+                self.popup
+                    .set_tag_status(seq.to_string(), "打标日额度已禁用".into());
+            }
+            return;
+        }
+        let Some(service) = &self.service else {
+            return;
+        };
+        let llm_config =
+            match tagging::build_tagging_llm_config(&ctx.config.quick_ask, &image_tags.model) {
+                Ok(config) => config,
+                Err(_) => {
+                    self.popup
+                        .set_tag_status(seq.to_string(), "打标模型配置无效".into());
+                    return;
+                }
+            };
+        let ocr_engine = ctx
+            .ocr
+            .select(OcrRouter::detailed_tier(&ctx.config.app.ocr_engine_tier))
+            .ok()
+            .and_then(|(_, engine)| engine);
+        let request = TagRequest {
+            seq,
+            trigger,
+            store: service.store(),
+            data_dir: ctx.data_dir.clone(),
+            excluded_app_ids: ctx.config.clipboard.filters.excluded_app_ids.clone(),
+            daily_limit: image_tags.daily_limit,
+            llm_config,
+            ocr_engine,
+        };
+        if let Some(status) = self.tagging.enqueue(request) {
+            self.popup.set_tag_status(seq.to_string(), status);
+        }
+    }
+
+    fn process_tag_updates(&mut self, ctx: &CoreContext) -> Result<()> {
+        let active_generation = self.tagging.generation();
+        let tagging_enabled =
+            ctx.config.clipboard.enabled && ctx.config.clipboard.image_tags.mode != "off";
+        let mut failure = None;
+        for update in self.tagging.drain() {
+            match update {
+                TagUpdate::Status {
+                    generation,
+                    seq,
+                    cancelled,
+                    status,
+                } => {
+                    if generation != active_generation || cancelled.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    self.popup.set_tag_status(seq.to_string(), status);
+                }
+                TagUpdate::Completed {
+                    generation,
+                    seq,
+                    cancelled,
+                    expected_content,
+                    text,
+                } => {
+                    if !tagging_enabled
+                        || generation != active_generation
+                        || cancelled.load(Ordering::Acquire)
+                    {
+                        continue;
+                    }
+                    let Ok(service) = self.service() else {
+                        continue;
+                    };
+                    let store = service.store();
+                    let still_valid = match store.taggable_image(seq) {
+                        Ok(Some(item)) => {
+                            item.kind == "image"
+                                && !item.is_sensitive
+                                && item.content == expected_content
+                                && store
+                                    .groups()
+                                    .is_ok_and(|groups| !tagging::has_hidden_group(&item, &groups))
+                                && tagging::is_source_excluded(
+                                    &ctx.data_dir,
+                                    &item,
+                                    &ctx.config.clipboard.filters.excluded_app_ids,
+                                )
+                                .is_ok_and(|excluded| !excluded)
+                        }
+                        _ => false,
+                    };
+                    if !still_valid {
+                        self.popup.set_tag_status(seq.to_string(), String::new());
+                        continue;
+                    }
+                    match store.set_image_tags(seq, &expected_content, &text) {
+                        Ok(()) => {
+                            self.popup.set_tag_status(seq.to_string(), String::new());
+                            self.changed.fetch_or(
+                                TransientPopupWindow::kind_mask("image"),
+                                Ordering::Release,
+                            );
+                        }
+                        Err(error) => {
+                            self.popup
+                                .set_tag_status(seq.to_string(), "保存图片标签失败".into());
+                            failure.get_or_insert(error);
+                        }
+                    }
+                }
+            }
+        }
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    fn process_auto_image_captures(&mut self, ctx: &CoreContext) {
+        let auto_enabled =
+            ctx.config.clipboard.enabled && ctx.config.clipboard.image_tags.mode == "auto";
+        let seqs =
+            collect_auto_taggable_seqs(self.auto_image_captures.as_ref(), auto_enabled, || {
+                self.service.as_ref().map(ClipboardService::store)
+            });
+        for seq in seqs {
+            self.enqueue_image_tag(seq, TagTrigger::Auto, ctx);
+        }
     }
 }
 
@@ -975,6 +1365,7 @@ impl OrbmentModule for ClipboardModule {
     fn open_ui(&mut self, _: ActivateTrigger, ctx: &CoreContext) -> Result<()> {
         ensure!(ctx.config.clipboard.enabled, "{}", tr("clipboard.disabled"));
         self.service()?;
+        self.sync_tag_target(ctx);
         self.popup.show(&ctx.config.clipboard)?;
         self.maintenance(ctx)
     }
@@ -991,8 +1382,11 @@ impl OrbmentModule for ClipboardModule {
     }
 
     fn stop_service(&mut self, _: &CoreContext) -> Result<()> {
+        self.cancel_all_tagging();
+        self.tagging_config = None;
         self.pin_requests.clear();
         self.note_requests.clear();
+        self.collage_requests.clear();
         self.popup.unload();
         self.popup.take_events();
         self.device_lost = false;
@@ -1000,6 +1394,7 @@ impl OrbmentModule for ClipboardModule {
         self.reset_history();
         self.service.take();
         self.ocr_requests.take();
+        self.auto_image_captures.take();
         self.pending_ocr_requests.clear();
         self.ocr_decision = None;
         self.ocr_prompt_pending = false;
@@ -1018,6 +1413,59 @@ impl Drop for ClipboardModule {
 
 fn operation_wake(hwnd: usize) -> impl FnOnce() + Send + 'static {
     move || orbment_ui::wake(HWND(hwnd as *mut _))
+}
+
+fn tagging_config_matches(snapshot: &TaggingConfigSnapshot, ctx: &CoreContext) -> bool {
+    let clipboard = &ctx.config.clipboard;
+    let quick_ask = &ctx.config.quick_ask;
+    snapshot.enabled == clipboard.enabled
+        && snapshot.mode == clipboard.image_tags.mode
+        && snapshot.daily_limit == clipboard.image_tags.daily_limit
+        && snapshot.model == clipboard.image_tags.model
+        && snapshot.excluded_app_ids == clipboard.filters.excluded_app_ids
+        && snapshot.ocr_engine_tier == ctx.config.app.ocr_engine_tier
+        && snapshot.active_channel == quick_ask.active_channel
+        && snapshot.provider == quick_ask.provider
+        && snapshot.base_url == quick_ask.base_url
+        && snapshot.quick_ask_model == quick_ask.model
+        && snapshot.credential_target == quick_ask.credential_target
+        && snapshot.request_timeout_seconds == quick_ask.request_timeout_seconds
+}
+
+fn collect_auto_taggable_seqs(
+    captures: Option<&Receiver<i64>>,
+    auto_enabled: bool,
+    store: impl FnOnce() -> Option<ClipboardStore>,
+) -> Vec<i64> {
+    let Some(captures) = captures else {
+        return Vec::new();
+    };
+    if !auto_enabled {
+        for _ in captures.try_iter() {}
+        return Vec::new();
+    }
+    let Ok(first) = captures.try_recv() else {
+        return Vec::new();
+    };
+    let Some(store) = store() else {
+        return Vec::new();
+    };
+    let mut seqs = Vec::new();
+    for seq in std::iter::once(first).chain(captures.try_iter()) {
+        if matches!(
+            store.taggable_image(seq),
+            Ok(Some(item))
+                if item.kind == "image"
+                    && !item.is_sensitive
+                    && item
+                        .image_tags
+                        .as_deref()
+                        .is_none_or(|tags| tags.trim().is_empty())
+        ) {
+            seqs.push(seq);
+        }
+    }
+    seqs
 }
 
 #[derive(Deserialize)]
@@ -1095,8 +1543,51 @@ fn desktop_pin_params(store: &ClipboardStore, id: &str) -> Result<Value> {
     }
 }
 
+fn load_collage_images(
+    store: &ClipboardStore,
+    ids: &[&str],
+) -> Result<Vec<orbment_vision::CapturedImage>> {
+    ensure!(!ids.is_empty(), "{}", tr("clipboard.invalid_parameters"));
+    let mut seen = BTreeSet::new();
+    let mut images = Vec::with_capacity(ids.len());
+    for id in ids {
+        let seq = item_id(id)?;
+        if !seen.insert(seq) {
+            continue;
+        }
+        let item = store.get(seq)?.context(tr("clipboard.item_missing"))?;
+        ensure!(!item.is_sensitive, "{}", tr("clipboard.sensitive"));
+        ensure!(item.kind == "image", "{}", tr("clipboard.invalid_target"));
+        let path = store
+            .media_path(&item)?
+            .context(tr("clipboard.image_unavailable"))?;
+        images.push(orbment_vision::CapturedImage::load(&path)?);
+    }
+    ensure!(!images.is_empty(), "{}", tr("clipboard.invalid_parameters"));
+    Ok(images)
+}
+
 fn item_id(id: &str) -> Result<i64> {
     id.parse().context(tr("clipboard.invalid_parameters"))
+}
+
+fn image_tag_target(config: &orbment_core::config::OrbmentConfig) -> ImageTagTarget {
+    let quick_ask = &config.quick_ask;
+    let domain = quick_ask.endpoint_domain().unwrap_or_default();
+    let override_model = config.clipboard.image_tags.model.trim();
+    let model = if override_model.is_empty() {
+        quick_ask.model.trim().to_owned()
+    } else {
+        override_model.to_owned()
+    };
+    let channel_name = quick_ask.active_channel_config().name.clone();
+    let configured = !domain.is_empty() && !model.is_empty();
+    ImageTagTarget {
+        domain,
+        model,
+        channel_name,
+        configured,
+    }
 }
 
 fn store_query(query: PopupQuery) -> Result<ClipboardQuery> {
@@ -1112,6 +1603,16 @@ fn store_query(query: PopupQuery) -> Result<ClipboardQuery> {
         offset: u32::try_from(query.offset)?,
         limit: u32::try_from(query.limit)?.clamp(1, 128),
     })
+}
+
+fn normalize_shell_open_path(path: &std::path::Path) -> String {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let native = canonical.to_string_lossy().replace('/', "\\");
+    if let Some(unc) = native.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        native.strip_prefix(r"\\?\").unwrap_or(&native).to_owned()
+    }
 }
 
 fn open_uri(uri: &str) -> Result<()> {
@@ -1469,6 +1970,206 @@ mod tests {
                 json!({"text":"popup multi-group row"})
             );
             assert!(desktop_pin_params(&store, "not-an-id").is_err());
+
+            // Long text stays bounded in list rows while keeping exact byte size and full pin body.
+            let long_body = format!("{}END_MARKER", "长文段落 ".repeat(20_000));
+            let long_seq = store.insert_text(&long_body)?.unwrap();
+            let long_rows = popup_rows(
+                &store,
+                &ClipboardQuery {
+                    text: "END_MARKER".into(),
+                    ..Default::default()
+                },
+            )?;
+            assert_eq!(long_rows.len(), 1);
+            assert_eq!(long_rows[0].id, long_seq.to_string());
+            assert!(long_rows[0].content.chars().count() <= 2048);
+            assert_eq!(long_rows[0].size, Some(long_body.len() as u64));
+            assert_eq!(
+                desktop_pin_params(&store, &long_rows[0].id)?,
+                json!({"text": long_body})
+            );
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(dir);
+        result
+    }
+
+    #[test]
+    fn load_collage_images_reads_local_media_in_order_and_rejects_non_image_or_sensitive()
+    -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "orbment-app-collage-media-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        let result = (|| -> Result<()> {
+            let store =
+                ClipboardStore::open(&dir, &orbment_core::config::ClipboardConfig::default())?;
+            let media_dir = dir.join("media/clipboard_images");
+            std::fs::create_dir_all(&media_dir)?;
+
+            let img1 = orbment_vision::CapturedImage {
+                width: 2,
+                height: 1,
+                pixels: vec![10, 20, 30, 255, 40, 50, 60, 255],
+            };
+            let img2 = orbment_vision::CapturedImage {
+                width: 1,
+                height: 2,
+                pixels: vec![70, 80, 90, 255, 100, 110, 120, 255],
+            };
+            img1.save_png(&media_dir.join("first.png"))?;
+            img2.save_png(&media_dir.join("second.png"))?;
+            img1.save_png(&media_dir.join("secret.png"))?;
+
+            let text_seq = store.insert_text("plain note")?.unwrap();
+            let conn = orbment_core::db::open(&dir)?;
+            let insert_image = |id: &str, rel: &str, sensitive: bool| -> Result<i64> {
+                conn.execute(
+                    "INSERT INTO clipboard_items(id,kind,content,content_hash,is_sensitive,is_favorite,created_at,updated_at) VALUES(?1,'image',?2,?3,?4,0,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+                    rusqlite::params![id, rel, format!("hash-{id}"), sensitive],
+                )?;
+                Ok(conn.last_insert_rowid())
+            };
+            let seq1 = insert_image("img-1", "media/clipboard_images/first.png", false)?;
+            let seq2 = insert_image("img-2", "media/clipboard_images/second.png", false)?;
+            let secret_seq = insert_image("img-s", "media/clipboard_images/secret.png", true)?;
+            drop(conn);
+
+            let id1 = seq1.to_string();
+            let id2 = seq2.to_string();
+            let text_id = text_seq.to_string();
+            let secret_id = secret_seq.to_string();
+
+            // Multi-select preserves caller order and deduplicates repeated IDs.
+            let loaded = load_collage_images(&store, &[&id2, &id1, &id2])?;
+            assert_eq!(loaded.len(), 2);
+            assert_eq!((loaded[0].width, loaded[0].height), (1, 2));
+            assert_eq!(loaded[0].pixels, img2.pixels);
+            assert_eq!((loaded[1].width, loaded[1].height), (2, 1));
+            assert_eq!(loaded[1].pixels, img1.pixels);
+
+            // Empty, text, sensitive, and unknown items are rejected.
+            assert!(load_collage_images(&store, &[]).is_err());
+            assert!(load_collage_images(&store, &[&text_id]).is_err());
+            assert!(load_collage_images(&store, &[&secret_id]).is_err());
+            assert!(load_collage_images(&store, &["999999"]).is_err());
+
+            let img_content = "media/clipboard_images/popup-test.png";
+            let img_seq: i64 = {
+                let conn = rusqlite::Connection::open(dir.join(orbment_core::db::FILE_NAME))?;
+                conn.execute(
+                    "INSERT INTO clipboard_items(id,kind,content,content_hash,search_text,created_at,updated_at)
+                     VALUES('popup-img-1','image',?1,'popup-img-hash','','2026-01-01','2026-01-01')",
+                    [img_content],
+                )?;
+                conn.last_insert_rowid()
+            };
+            let (stored_content, _) = store.image_tags(img_seq)?.unwrap();
+            assert_eq!(stored_content, img_content);
+            store.set_image_tags(img_seq, &stored_content, "蓝天 白云")?;
+            let img_rows = popup_rows(
+                &store,
+                &ClipboardQuery {
+                    kind: Some("image".into()),
+                    ..Default::default()
+                },
+            )?;
+            let tagged = img_rows
+                .iter()
+                .find(|row| row.id == img_seq.to_string())
+                .expect("new tagged image");
+            assert_eq!(tagged.image_tags.as_deref(), Some("蓝天 白云"));
+            assert!(
+                img_rows
+                    .iter()
+                    .filter(|r| r.id != tagged.id)
+                    .all(|row| row.image_tags.is_none())
+            );
+
+            let mut cfg = orbment_core::config::OrbmentConfig::default();
+            let default_target = image_tag_target(&cfg);
+            assert!(default_target.configured);
+            assert_eq!(default_target.domain, "api.openai.com");
+            assert_eq!(default_target.model, cfg.quick_ask.model);
+
+            cfg.clipboard.image_tags.model = "vision-mini".into();
+            let custom_target = image_tag_target(&cfg);
+            assert_eq!(custom_target.model, "vision-mini");
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(dir);
+        result
+    }
+
+    #[test]
+    fn auto_capture_dispatch_processes_notified_taggable_images_only() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "orbment-app-auto-events-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        let result = (|| -> Result<()> {
+            let store =
+                ClipboardStore::open(&dir, &orbment_core::config::ClipboardConfig::default())?;
+            let insert_image = |id: &str, path: &str, sensitive: bool| -> Result<i64> {
+                let conn = rusqlite::Connection::open(dir.join(orbment_core::db::FILE_NAME))?;
+                conn.execute(
+                    "INSERT INTO clipboard_items(id,kind,content,content_hash,search_text,is_sensitive,created_at,updated_at)
+                     VALUES(?1,'image',?2,?1,'',?3,'2026-01-01','2026-01-01')",
+                    rusqlite::params![id, path, sensitive],
+                )?;
+                Ok(conn.last_insert_rowid())
+            };
+            let media_dir = dir.join("media/clipboard_images");
+            std::fs::create_dir_all(&media_dir)?;
+            let png = orbment_vision::CapturedImage {
+                width: 1,
+                height: 1,
+                pixels: vec![28, 54, 91, 255],
+            }
+            .png_bytes()?;
+            for name in ["i0.png", "i1.png", "i2.png", "i3.png"] {
+                std::fs::write(media_dir.join(name), &png)?;
+            }
+            let _imported_unnotified =
+                insert_image("img-imported", "media/clipboard_images/i0.png", false)?;
+            let fresh_seq = insert_image("img-fresh", "media/clipboard_images/i1.png", false)?;
+            let tagged_seq = insert_image("img-tagged", "media/clipboard_images/i2.png", false)?;
+            let sensitive_seq = insert_image("img-secret", "media/clipboard_images/i3.png", true)?;
+            store.set_image_tags(tagged_seq, "media/clipboard_images/i2.png", "已有标签")?;
+
+            let (tx, rx) = mpsc::channel();
+            // Non-auto mode discards any queued events without returning them.
+            tx.send(fresh_seq)?;
+            assert!(
+                collect_auto_taggable_seqs(Some(&rx), false, || Some(store.clone())).is_empty()
+            );
+            assert!(rx.try_recv().is_err());
+
+            // Auto mode forwards only notified, untagged, taggable images in order.
+            tx.send(fresh_seq)?;
+            tx.send(tagged_seq)?;
+            tx.send(sensitive_seq)?;
+            assert_eq!(
+                collect_auto_taggable_seqs(Some(&rx), true, || Some(store.clone())),
+                vec![fresh_seq]
+            );
+
+            let mut ctx = CoreContext {
+                config: orbment_core::config::OrbmentConfig::default(),
+                data_dir: dir.clone(),
+                ocr: Arc::new(OcrRouter::default()),
+            };
+            let snapshot = TaggingConfigSnapshot::from_core(&ctx);
+            assert!(tagging_config_matches(&snapshot, &ctx));
+            ctx.config.clipboard.image_tags.mode = "auto".into();
+            assert!(!tagging_config_matches(&snapshot, &ctx));
             Ok(())
         })();
         let _ = std::fs::remove_dir_all(dir);

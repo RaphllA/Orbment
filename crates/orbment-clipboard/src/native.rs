@@ -399,10 +399,35 @@ fn private_clipboard() -> Result<bool> {
 pub(crate) enum Capture {
     Item(Captured),
     Image {
-        png: Vec<u8>,
+        bytes: Vec<u8>,
+        format: StoredImageFormat,
         dimensions: (u32, u32),
         source: Option<SourceApp>,
     },
+}
+
+const ENCODED_IMAGE_FORMATS: &[&str] = &[
+    "GIF",
+    "image/gif",
+    "PNG",
+    "image/png",
+    "image/webp",
+    "WEBP",
+    "JFIF",
+    "image/jpeg",
+    "JPEG",
+];
+const DIB_FALLBACK_COPY_LIMIT: usize = 4 * 1024 * 1024;
+
+enum ImageCandidate {
+    Encoded(Vec<u8>),
+    Dib(Vec<u8>),
+}
+
+struct PreparedImage {
+    bytes: Vec<u8>,
+    format: StoredImageFormat,
+    dimensions: (u32, u32),
 }
 
 enum Snapshot {
@@ -412,7 +437,76 @@ enum Snapshot {
         raw: Option<Vec<u8>>,
     },
     Files(Vec<String>),
-    Image(Vec<u8>, bool),
+    QqPicture {
+        files: Vec<String>,
+        fallback: Option<Vec<ImageCandidate>>,
+    },
+    Image(Vec<ImageCandidate>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptureRoute {
+    Files,
+    QqPicture,
+    Image,
+    Html,
+    Rtf,
+    Text,
+}
+
+fn is_default_capture_order(order: &[String]) -> bool {
+    order.len() == 5
+        && order[0] == "files"
+        && order[1] == "image"
+        && order[2] == "html"
+        && order[3] == "rtf"
+        && order[4] == "text"
+}
+
+fn choose_capture_route(
+    config: &ClipboardConfig,
+    has_files: bool,
+    is_qq_picture: bool,
+    has_image: bool,
+    html_raw: Option<&[u8]>,
+    has_rtf: bool,
+    has_text: bool,
+) -> Option<CaptureRoute> {
+    let prefer_mixed_html = config.capture.html
+        && is_default_capture_order(&config.capture.order)
+        && html_raw.is_some_and(content::html_has_visible_text);
+    for kind in &config.capture.order {
+        let route = match kind.as_str() {
+            "files" if config.capture.files && has_files => {
+                if is_qq_picture {
+                    if prefer_mixed_html {
+                        Some(CaptureRoute::Html)
+                    } else {
+                        Some(CaptureRoute::QqPicture)
+                    }
+                } else {
+                    Some(CaptureRoute::Files)
+                }
+            }
+            "image" if config.capture.image && (has_image || is_qq_picture) => {
+                if prefer_mixed_html {
+                    Some(CaptureRoute::Html)
+                } else if has_image {
+                    Some(CaptureRoute::Image)
+                } else {
+                    Some(CaptureRoute::QqPicture)
+                }
+            }
+            "html" if config.capture.html && html_raw.is_some() => Some(CaptureRoute::Html),
+            "rtf" if config.capture.rtf && has_rtf => Some(CaptureRoute::Rtf),
+            "text" if config.capture.text && has_text => Some(CaptureRoute::Text),
+            _ => None,
+        };
+        if route.is_some() {
+            return route;
+        }
+    }
+    None
 }
 
 fn dropped_files(max: usize) -> Result<Vec<String>> {
@@ -435,17 +529,110 @@ fn dropped_files(max: usize) -> Result<Vec<String>> {
     Ok(files)
 }
 
-fn clipboard_image(max: usize) -> Result<Option<Snapshot>> {
-    let png = format("PNG")?;
-    Ok(if available(png) {
-        Some(Snapshot::Image(bytes(png, max)?, false))
-    } else if available(CF_DIBV5) {
-        Some(Snapshot::Image(bytes(CF_DIBV5, max)?, true))
-    } else if available(CF_DIB) {
-        Some(Snapshot::Image(bytes(CF_DIB, max)?, true))
+fn read_format_within_limit(
+    id: u32,
+    max: usize,
+    saw_too_large: &mut bool,
+) -> Result<Option<Vec<u8>>> {
+    if !available(id) {
+        return Ok(None);
+    }
+    let handle = unsafe { GetClipboardData(id) };
+    if handle == 0 {
+        return Ok(None);
+    }
+    let size = unsafe { GlobalSize(handle) };
+    if size == 0 {
+        return Ok(None);
+    }
+    if size > max {
+        *saw_too_large = true;
+        return Ok(None);
+    }
+    let ptr = unsafe { GlobalLock(handle) };
+    ensure!(
+        !ptr.is_null(),
+        "{}: {}",
+        tr("clipboard.error.native"),
+        os_error()
+    );
+    let data = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), size).to_vec() };
+    unsafe {
+        GlobalUnlock(handle);
+    }
+    Ok(Some(data))
+}
+
+fn quick_valid_encoded_image(data: &[u8], max: usize) -> bool {
+    if data.is_empty() || data.len() > max {
+        return false;
+    }
+    let Ok(guessed) = image::guess_format(data) else {
+        return false;
+    };
+    if StoredImageFormat::from_image_format(guessed).is_none() {
+        return false;
+    }
+    let Ok(reader) = image::ImageReader::new(Cursor::new(data)).with_guessed_format() else {
+        return false;
+    };
+    let Ok((width, height)) = reader.into_dimensions() else {
+        return false;
+    };
+    width > 0
+        && height > 0
+        && u64::from(width)
+            .saturating_mul(u64::from(height))
+            .saturating_mul(4)
+            <= max as u64
+}
+
+fn clipboard_image_available() -> Result<bool> {
+    for &name in ENCODED_IMAGE_FORMATS {
+        if available(format(name)?) {
+            return Ok(true);
+        }
+    }
+    Ok(available(CF_DIBV5) || available(CF_DIB))
+}
+
+fn clipboard_image(max: usize) -> Result<Option<Vec<ImageCandidate>>> {
+    let mut candidates = Vec::new();
+    let mut seen_formats = Vec::new();
+    let mut saw_too_large = false;
+    for &name in ENCODED_IMAGE_FORMATS {
+        let id = format(name)?;
+        if let Some(data) = read_format_within_limit(id, max, &mut saw_too_large)?
+            && quick_valid_encoded_image(&data, max)
+            && let Ok(guessed) = image::guess_format(&data)
+            && let Some(stored) = StoredImageFormat::from_image_format(guessed)
+            && !seen_formats.contains(&stored)
+        {
+            seen_formats.push(stored);
+            candidates.push(ImageCandidate::Encoded(data));
+        }
+    }
+    let dib_limit = if candidates.is_empty() {
+        max
     } else {
-        None
-    })
+        max.min(DIB_FALLBACK_COPY_LIMIT)
+    };
+    let mut dib_too_large = false;
+    for dib_format in [CF_DIBV5, CF_DIB] {
+        if let Some(data) = read_format_within_limit(dib_format, dib_limit, &mut dib_too_large)? {
+            candidates.push(ImageCandidate::Dib(data));
+            break;
+        }
+    }
+    if candidates.is_empty() {
+        ensure!(
+            !(saw_too_large || dib_too_large),
+            "{}",
+            tr("clipboard.error.too_large")
+        );
+        return Ok(None);
+    }
+    Ok(Some(candidates))
 }
 
 // QQ's “Copy image” can publish just one file in its NT chat picture cache.
@@ -475,13 +662,13 @@ fn qq_picture(files: &[String]) -> Option<&Path> {
         }
     }
     let ext = path.extension()?.to_str()?;
-    ["jpg", "jpeg", "png", "bmp"]
+    ["jpg", "jpeg", "png", "bmp", "gif", "webp"]
         .iter()
         .any(|name| ext.eq_ignore_ascii_case(name))
         .then_some(path)
 }
 
-fn read_picture(path: &Path, max: usize) -> Result<(Vec<u8>, (u32, u32))> {
+fn read_picture(path: &Path, max: usize) -> Result<PreparedImage> {
     let file = std::fs::File::open(path)?;
     ensure!(
         file.metadata()?.len() <= max as u64,
@@ -492,17 +679,60 @@ fn read_picture(path: &Path, max: usize) -> Result<(Vec<u8>, (u32, u32))> {
     file.take((max as u64).saturating_add(1))
         .read_to_end(&mut data)?;
     ensure!(data.len() <= max, "{}", tr("clipboard.error.too_large"));
-    picture_png(&data, max)
+    prepare_image_media(data, max)
 }
 
-fn picture_png(data: &[u8], max: usize) -> Result<(Vec<u8>, (u32, u32))> {
-    let image = decode_image(data, max)?;
+fn prepare_image_media(data: Vec<u8>, max: usize) -> Result<PreparedImage> {
+    ensure!(!data.is_empty(), "{}", tr("clipboard.error.invalid_image"));
+    ensure!(data.len() <= max, "{}", tr("clipboard.error.too_large"));
+    let guessed = image::guess_format(&data)?;
+    let image = decode_image(&data, max)?;
     let dimensions = (image.width(), image.height());
+    if let Some(format) = StoredImageFormat::from_image_format(guessed) {
+        return Ok(PreparedImage {
+            bytes: data,
+            format,
+            dimensions,
+        });
+    }
     let mut png = Cursor::new(Vec::new());
     image.write_to(&mut png, ImageFormat::Png)?;
     let png = png.into_inner();
     ensure!(png.len() <= max, "{}", tr("clipboard.error.too_large"));
-    Ok((png, dimensions))
+    Ok(PreparedImage {
+        bytes: png,
+        format: StoredImageFormat::Png,
+        dimensions,
+    })
+}
+
+fn resolve_image_candidates(candidates: Vec<ImageCandidate>, max: usize) -> Result<PreparedImage> {
+    let mut last_error = None;
+    for candidate in candidates {
+        let attempt = match candidate {
+            ImageCandidate::Encoded(data) => prepare_image_media(data, max),
+            ImageCandidate::Dib(dib) => {
+                dib_to_bmp(&dib).and_then(|bmp| prepare_image_media(bmp, max))
+            }
+        };
+        match attempt {
+            Ok(prepared) => return Ok(prepared),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!(tr("clipboard.error.invalid_image"))))
+}
+
+fn read_html_snapshot(raw: Vec<u8>, max_text: usize) -> Result<Snapshot> {
+    let text = match plain_text(max_text)? {
+        Some(text) if !text.trim().is_empty() => text,
+        _ => content::html_plain(&raw)?,
+    };
+    Ok(Snapshot::Text {
+        content: text,
+        sub_kind: "html".into(),
+        raw: Some(raw),
+    })
 }
 
 pub(crate) fn capture(
@@ -529,74 +759,79 @@ pub(crate) fn capture(
             .as_ref()
             .is_some_and(|app| app.name.eq_ignore_ascii_case("QQ.exe"));
     let max_image = limit(config.capture.max_image_mb);
+    let max_text = limit(config.capture.max_text_mb);
+    let html_format = format("HTML Format")?;
+    let rtf_format = format("Rich Text Format")?;
     let snapshot = {
         let _clipboard = Clipboard::open(hwnd)?;
         if private_clipboard()? {
             return Ok(None);
         }
-        let mut snapshot = None;
-        for kind in &config.capture.order {
-            snapshot = match kind.as_str() {
-                "files" if config.capture.files && available(CF_HDROP) => {
-                    let files = dropped_files(limit(config.capture.max_text_mb))?;
-                    if files.is_empty() {
-                        None
-                    } else if qq_images && qq_picture(&files).is_some() {
-                        clipboard_image(max_image)?.or(Some(Snapshot::Files(files)))
-                    } else {
-                        Some(Snapshot::Files(files))
-                    }
-                }
-                "image" if config.capture.image => match clipboard_image(max_image)? {
-                    Some(image) => Some(image),
-                    None if qq_images && available(CF_HDROP) => {
-                        let files = dropped_files(limit(config.capture.max_text_mb))?;
-                        qq_picture(&files)
-                            .is_some()
-                            .then_some(Snapshot::Files(files))
-                    }
-                    None => None,
-                },
-                "html" if config.capture.html && available(format("HTML Format")?) => {
-                    let raw = bytes(format("HTML Format")?, limit(config.capture.max_text_mb))?;
-                    let text = match plain_text(limit(config.capture.max_text_mb))? {
-                        Some(text) => text,
-                        None => content::html_plain(&raw)?,
-                    };
-                    Some(Snapshot::Text {
-                        content: text,
-                        sub_kind: "html".into(),
-                        raw: Some(raw),
-                    })
-                }
-                "rtf" if config.capture.rtf && available(format("Rich Text Format")?) => {
-                    let raw = bytes(
-                        format("Rich Text Format")?,
-                        limit(config.capture.max_text_mb),
-                    )?;
-                    let text = match plain_text(limit(config.capture.max_text_mb))? {
-                        Some(text) => text,
-                        None => content::rtf_plain(&raw)?,
-                    };
-                    Some(Snapshot::Text {
-                        content: text,
-                        sub_kind: "rtf".into(),
-                        raw: Some(raw),
-                    })
-                }
-                "text" if config.capture.text => plain_text(limit(config.capture.max_text_mb))?
-                    .map(|text| Snapshot::Text {
-                        sub_kind: content::sub_kind(&text).into(),
-                        content: text,
-                        raw: None,
-                    }),
-                _ => None,
-            };
-            if snapshot.is_some() {
-                break;
+        let files = if (config.capture.files || qq_images) && available(CF_HDROP) {
+            let dropped = dropped_files(max_text)?;
+            (!dropped.is_empty()).then_some(dropped)
+        } else {
+            None
+        };
+        let is_qq_picture = qq_images && files.as_deref().is_some_and(|f| qq_picture(f).is_some());
+        let has_image = config.capture.image && clipboard_image_available()?;
+        let has_html = config.capture.html && available(html_format);
+        let html_for_decision = if has_html
+            && is_default_capture_order(&config.capture.order)
+            && (has_image || is_qq_picture)
+        {
+            bytes(html_format, max_text).ok()
+        } else {
+            None
+        };
+        let route = choose_capture_route(
+            config,
+            files.is_some(),
+            is_qq_picture,
+            has_image,
+            if html_for_decision.is_some() {
+                html_for_decision.as_deref()
+            } else if has_html {
+                Some(b"".as_slice())
+            } else {
+                None
+            },
+            config.capture.rtf && available(rtf_format),
+            config.capture.text && available(CF_UNICODETEXT),
+        );
+        match route {
+            Some(CaptureRoute::Files) => files.map(Snapshot::Files),
+            Some(CaptureRoute::QqPicture) => files.map(|files| {
+                let fallback = clipboard_image(max_image).ok().flatten();
+                Snapshot::QqPicture { files, fallback }
+            }),
+            Some(CaptureRoute::Image) => clipboard_image(max_image)?.map(Snapshot::Image),
+            Some(CaptureRoute::Html) => {
+                let raw = match html_for_decision {
+                    Some(raw) => raw,
+                    None => bytes(html_format, max_text)?,
+                };
+                Some(read_html_snapshot(raw, max_text)?)
             }
+            Some(CaptureRoute::Rtf) => {
+                let raw = bytes(rtf_format, max_text)?;
+                let text = match plain_text(max_text)? {
+                    Some(text) => text,
+                    None => content::rtf_plain(&raw)?,
+                };
+                Some(Snapshot::Text {
+                    content: text,
+                    sub_kind: "rtf".into(),
+                    raw: Some(raw),
+                })
+            }
+            Some(CaptureRoute::Text) => plain_text(max_text)?.map(|text| Snapshot::Text {
+                sub_kind: content::sub_kind(&text).into(),
+                content: text,
+                raw: None,
+            }),
+            None => None,
         }
-        snapshot
     };
     let Some(snapshot) = snapshot else {
         return Ok(None);
@@ -635,47 +870,90 @@ pub(crate) fn capture(
                 source,
             })
         }
-        Snapshot::Files(files) => {
-            if qq_images && let Some(path) = qq_picture(&files) {
+        Snapshot::QqPicture {
+            files,
+            mut fallback,
+        } => {
+            if let Some(path) = qq_picture(&files) {
+                let is_gif_file = path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("gif"));
+                let prefer_clipboard = fallback.as_ref().is_some_and(|candidates| {
+                    candidates.first().is_some_and(|candidate| match candidate {
+                        ImageCandidate::Encoded(data) if is_gif_file => {
+                            image::guess_format(data).ok() == Some(ImageFormat::Gif)
+                        }
+                        ImageCandidate::Encoded(_) => true,
+                        ImageCandidate::Dib(_) => false,
+                    })
+                });
+                if prefer_clipboard
+                    && let Some(candidates) = fallback.take()
+                    && let Ok(prepared) = resolve_image_candidates(candidates, max_image)
+                {
+                    return Ok(Some(Capture::Image {
+                        bytes: prepared.bytes,
+                        format: prepared.format,
+                        dimensions: prepared.dimensions,
+                        source,
+                    }));
+                }
                 match read_picture(path, max_image) {
-                    Ok((png, dimensions)) => {
+                    Ok(prepared) => {
                         return Ok(Some(Capture::Image {
-                            png,
-                            dimensions,
+                            bytes: prepared.bytes,
+                            format: prepared.format,
+                            dimensions: prepared.dimensions,
                             source,
                         }));
                     }
                     Err(error) => tracing::debug!(%error, "QQ clipboard picture unavailable"),
                 }
+                if let Some(candidates) = fallback
+                    && let Ok(prepared) = resolve_image_candidates(candidates, max_image)
+                {
+                    return Ok(Some(Capture::Image {
+                        bytes: prepared.bytes,
+                        format: prepared.format,
+                        dimensions: prepared.dimensions,
+                        source,
+                    }));
+                }
                 if !config.capture.files {
                     return Ok(None);
                 }
             }
-            let size = files
-                .iter()
-                .filter_map(|p| std::fs::metadata(p).ok())
-                .map(|m| m.len())
-                .fold(0u64, u64::saturating_add);
-            Capture::Item(Captured {
-                kind: "files".into(),
-                sub_kind: None,
-                content: serde_json::to_string(&files)?,
-                raw_payload: None,
-                search_text: Some(files.join("\n")),
-                size,
-                dimensions: None,
-                source,
-            })
+            files_capture(files, source)?
         }
-        Snapshot::Image(data, dib) => {
-            let data = if dib { dib_to_bmp(&data)? } else { data };
-            let (png, dimensions) = picture_png(&data, max_image)?;
+        Snapshot::Files(files) => files_capture(files, source)?,
+        Snapshot::Image(candidates) => {
+            let prepared = resolve_image_candidates(candidates, max_image)?;
             Capture::Image {
-                png,
-                dimensions,
+                bytes: prepared.bytes,
+                format: prepared.format,
+                dimensions: prepared.dimensions,
                 source,
             }
         }
+    }))
+}
+
+fn files_capture(files: Vec<String>, source: Option<SourceApp>) -> Result<Capture> {
+    let size = files
+        .iter()
+        .filter_map(|p| std::fs::metadata(p).ok())
+        .map(|m| m.len())
+        .fold(0u64, u64::saturating_add);
+    Ok(Capture::Item(Captured {
+        kind: "files".into(),
+        sub_kind: None,
+        content: serde_json::to_string(&files)?,
+        raw_payload: None,
+        search_text: Some(files.join("\n")),
+        size,
+        dimensions: None,
+        source,
     }))
 }
 
@@ -897,22 +1175,76 @@ fn icon_png(icon: isize) -> Result<Option<Vec<u8>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::{Delay, Frame, Rgba, codecs::gif::GifEncoder};
+
+    fn synthetic_animated_gif(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = GifEncoder::new(&mut bytes);
+            let f1 = RgbaImage::from_pixel(width, height, Rgba([240, 60, 60, 255]));
+            let f2 = RgbaImage::from_pixel(width, height, Rgba([60, 190, 120, 255]));
+            encoder
+                .encode_frame(Frame::from_parts(
+                    f1,
+                    0,
+                    0,
+                    Delay::from_numer_denom_ms(50, 1),
+                ))
+                .unwrap();
+            encoder
+                .encode_frame(Frame::from_parts(
+                    f2,
+                    0,
+                    0,
+                    Delay::from_numer_denom_ms(70, 1),
+                ))
+                .unwrap();
+        }
+        bytes
+    }
+
+    fn synthetic_dib(width: u32, height: u32) -> Vec<u8> {
+        let mut dib = vec![0u8; 40];
+        dib[..4].copy_from_slice(&40u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&width.to_le_bytes());
+        dib[8..12].copy_from_slice(&height.to_le_bytes());
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+        for _ in 0..(width * height) {
+            dib.extend_from_slice(&[20, 120, 220, 255]);
+        }
+        dib
+    }
 
     #[test]
     fn qq_cache_picture_survives_source_removal_as_a_pasteable_image() -> Result<()> {
         let root = std::env::temp_dir().join(format!("orbment-qq-test-{}", uuid::Uuid::new_v4()));
         let cache = root.join(r"nt_qq\nt_data\Pic\2026-12");
         let store = ClipboardStore::open(&root, &ClipboardConfig::default())?;
-        for (folder, filename) in [("Ori", "sample.png"), ("Thumb", "sample_720.jpg")] {
+        let gif = synthetic_animated_gif(8, 6);
+        for (folder, filename, expected_format) in [
+            ("Ori", "sample.png", StoredImageFormat::Png),
+            ("Thumb", "sample_720.jpg", StoredImageFormat::Jpeg),
+            ("Ori", "anim.gif", StoredImageFormat::Gif),
+        ] {
             let path = cache.join(folder).join(filename);
             std::fs::create_dir_all(path.parent().unwrap())?;
-            DynamicImage::new_rgb8(8, 6).save(&path)?;
+            if expected_format == StoredImageFormat::Gif {
+                std::fs::write(&path, &gif)?;
+            } else {
+                DynamicImage::new_rgb8(8, 6).save(&path)?;
+            }
+            let original = std::fs::read(&path)?;
             let files = [path.to_str().unwrap().to_owned()];
             let picture = qq_picture(&files).unwrap();
             assert!(read_picture(picture, 16).is_err());
-            let (png, dimensions) = read_picture(picture, limit(1))?;
-            assert_eq!(dimensions, (8, 6));
-            let seq = store.save_png_capture(&png, dimensions, None)?.unwrap();
+            let prepared = read_picture(picture, limit(1))?;
+            assert_eq!(prepared.format, expected_format);
+            assert_eq!(prepared.dimensions, (8, 6));
+            assert_eq!(prepared.bytes, original);
+            let seq = store
+                .save_image_capture(&prepared.bytes, prepared.format, prepared.dimensions, None)?
+                .unwrap();
             std::fs::remove_file(path)?;
             let item = store.get(seq)?.unwrap();
             assert_eq!(
@@ -923,11 +1255,152 @@ mod tests {
             else {
                 panic!("expected image paste");
             };
-            assert_eq!(std::fs::read(saved)?, png);
+            assert_eq!(std::fs::read(saved)?, original);
         }
         drop(store);
         std::fs::remove_dir_all(root)?;
         Ok(())
+    }
+
+    #[test]
+    fn encoded_originals_preserve_bytes_and_fall_back_to_dib() -> Result<()> {
+        let gif = synthetic_animated_gif(6, 4);
+        let prepared = resolve_image_candidates(
+            vec![
+                ImageCandidate::Encoded(b"corrupt-payload".to_vec()),
+                ImageCandidate::Encoded(gif.clone()),
+                ImageCandidate::Dib(synthetic_dib(6, 4)),
+            ],
+            limit(4),
+        )?;
+        assert_eq!(prepared.format, StoredImageFormat::Gif);
+        assert_eq!(prepared.dimensions, (6, 4));
+        assert_eq!(prepared.bytes, gif);
+
+        let mut webp = Cursor::new(Vec::new());
+        DynamicImage::new_rgba8(5, 3).write_to(&mut webp, ImageFormat::WebP)?;
+        let webp = webp.into_inner();
+        let prepared_webp =
+            resolve_image_candidates(vec![ImageCandidate::Encoded(webp.clone())], limit(4))?;
+        assert_eq!(prepared_webp.format, StoredImageFormat::WebP);
+        assert_eq!(prepared_webp.bytes, webp);
+
+        let prepared_dib = resolve_image_candidates(
+            vec![
+                ImageCandidate::Encoded(b"not-an-image".to_vec()),
+                ImageCandidate::Dib(synthetic_dib(4, 2)),
+            ],
+            limit(4),
+        )?;
+        assert_eq!(prepared_dib.format, StoredImageFormat::Png);
+        assert_eq!(prepared_dib.dimensions, (4, 2));
+        assert_eq!(image::guess_format(&prepared_dib.bytes)?, ImageFormat::Png);
+        Ok(())
+    }
+
+    #[test]
+    fn default_order_distinguishes_mixed_html_and_single_linked_image_while_respecting_custom_order()
+     {
+        let mixed_html =
+            r#"<!--StartFragment--><p>图文说明</p><img src="https://example.com/a.png"><!--EndFragment-->"#.as_bytes();
+        let single_linked_image = br#"<!--StartFragment--><a href="https://example.com"><img src="https://example.com/a.gif" alt="emoji"></a><!--EndFragment-->"#;
+
+        let default_cfg = ClipboardConfig::default();
+        assert_eq!(
+            choose_capture_route(
+                &default_cfg,
+                false,
+                false,
+                true,
+                Some(mixed_html),
+                false,
+                true
+            ),
+            Some(CaptureRoute::Html)
+        );
+        assert_eq!(
+            choose_capture_route(
+                &default_cfg,
+                false,
+                false,
+                true,
+                Some(single_linked_image),
+                false,
+                true
+            ),
+            Some(CaptureRoute::Image)
+        );
+        assert_eq!(
+            choose_capture_route(
+                &default_cfg,
+                true,
+                true,
+                false,
+                Some(mixed_html),
+                false,
+                true
+            ),
+            Some(CaptureRoute::Html)
+        );
+        assert_eq!(
+            choose_capture_route(
+                &default_cfg,
+                true,
+                true,
+                false,
+                Some(single_linked_image),
+                false,
+                true
+            ),
+            Some(CaptureRoute::QqPicture)
+        );
+        // Ordinary multi-file drops stay files even alongside mixed HTML.
+        assert_eq!(
+            choose_capture_route(
+                &default_cfg,
+                true,
+                false,
+                true,
+                Some(mixed_html),
+                false,
+                true
+            ),
+            Some(CaptureRoute::Files)
+        );
+
+        let mut image_first = ClipboardConfig::default();
+        image_first.capture.order = ["image", "files", "html", "rtf", "text"]
+            .map(String::from)
+            .into();
+        assert_eq!(
+            choose_capture_route(
+                &image_first,
+                false,
+                false,
+                true,
+                Some(mixed_html),
+                false,
+                true
+            ),
+            Some(CaptureRoute::Image)
+        );
+
+        let mut html_first = ClipboardConfig::default();
+        html_first.capture.order = ["files", "html", "image", "rtf", "text"]
+            .map(String::from)
+            .into();
+        assert_eq!(
+            choose_capture_route(
+                &html_first,
+                false,
+                false,
+                true,
+                Some(single_linked_image),
+                false,
+                true
+            ),
+            Some(CaptureRoute::Html)
+        );
     }
 
     #[test]

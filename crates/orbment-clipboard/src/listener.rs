@@ -6,11 +6,11 @@ use orbment_core::{
     ocr::{OcrEngine, WindowsNativeOcr},
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
     ffi::c_void,
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
     },
@@ -19,6 +19,8 @@ use std::{
 };
 
 type OcrRequested = Arc<dyn Fn(i64) + Send + Sync>;
+type ImageCapturedCallback = Arc<dyn Fn(i64) + Send + Sync>;
+const MAX_PENDING_AUTO_IMAGES: usize = 64;
 #[derive(Default)]
 struct OcrRequests {
     callback: Option<OcrRequested>,
@@ -64,6 +66,73 @@ impl OcrRequests {
             callback(seq);
         }
         Ok(())
+    }
+}
+
+struct AutoImageCaptures {
+    enabled: bool,
+    callback: Option<ImageCapturedCallback>,
+    pending: VecDeque<i64>,
+}
+
+impl AutoImageCaptures {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            callback: None,
+            pending: VecDeque::new(),
+        }
+    }
+
+    fn subscribe(shared: &Mutex<Self>, callback: ImageCapturedCallback) {
+        let pending = {
+            let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            state.callback = Some(callback.clone());
+            if state.enabled {
+                std::mem::take(&mut state.pending)
+            } else {
+                state.pending.clear();
+                VecDeque::new()
+            }
+        };
+        for seq in pending {
+            callback(seq);
+        }
+    }
+
+    fn set_enabled(shared: &Mutex<Self>, flag: &AtomicBool, enabled: bool) {
+        let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.enabled != enabled || !enabled {
+            state.pending.clear();
+        }
+        state.enabled = enabled;
+        flag.store(enabled, Ordering::Release);
+    }
+
+    fn notify(shared: &Mutex<Self>, flag: &AtomicBool, seq: i64) {
+        if !flag.load(Ordering::Acquire) {
+            return;
+        }
+        let callback = {
+            let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            if !state.enabled {
+                return;
+            }
+            if let Some(callback) = state.callback.clone() {
+                Some(callback)
+            } else {
+                if !state.pending.contains(&seq) {
+                    if state.pending.len() >= MAX_PENDING_AUTO_IMAGES {
+                        state.pending.pop_front();
+                    }
+                    state.pending.push_back(seq);
+                }
+                None
+            }
+        };
+        if let Some(callback) = callback {
+            callback(seq);
+        }
     }
 }
 
@@ -114,6 +183,8 @@ pub struct ClipboardService {
     stopping: Arc<AtomicBool>,
     has_ocr: bool,
     ocr_requests: Arc<Mutex<OcrRequests>>,
+    auto_image_enabled: Arc<AtomicBool>,
+    auto_image_captures: Arc<Mutex<AutoImageCaptures>>,
 }
 
 impl ClipboardService {
@@ -138,6 +209,9 @@ impl ClipboardService {
         let (ready_tx, ready_rx) = mpsc::channel();
         let stopping = Arc::new(AtomicBool::new(false));
         let requests = Arc::new(Mutex::new(OcrRequests::default()));
+        let auto_enabled = config.image_tags.mode == "auto";
+        let auto_image_enabled = Arc::new(AtomicBool::new(auto_enabled));
+        let auto_image_captures = Arc::new(Mutex::new(AutoImageCaptures::new(auto_enabled)));
         let mut service = Self {
             store: store.clone(),
             sender,
@@ -148,6 +222,8 @@ impl ClipboardService {
             stopping: stopping.clone(),
             has_ocr: engine.is_some(),
             ocr_requests: requests.clone(),
+            auto_image_enabled: auto_image_enabled.clone(),
+            auto_image_captures: auto_image_captures.clone(),
         };
         if let Some(engine) = engine {
             let worker_store = store.clone();
@@ -172,7 +248,13 @@ impl ClipboardService {
                             if worker_stopping.load(Ordering::Acquire) {
                                 return Ok(());
                             }
-                            let result = engine.recognize(&path)?;
+                            let result = match engine.recognize(&path) {
+                                Ok(result) => result,
+                                Err(primary) => match recognize_via_bgra(engine.as_ref(), &path) {
+                                    Some(Ok(result)) => result,
+                                    _ => return Err(primary),
+                                },
+                            };
                             if !worker_stopping.load(Ordering::Acquire) {
                                 worker_store.set_ocr_text(seq, &item.content, &result.text)?;
                             }
@@ -198,7 +280,10 @@ impl ClipboardService {
             ocr_sender,
             has_ocr: service.has_ocr,
             requests,
+            auto_image_enabled,
+            auto_image_captures,
             last_sequence: None,
+            startup_sequence: None,
             last_cleanup: Instant::now(),
             retry_count: 0,
         };
@@ -224,6 +309,7 @@ impl ClipboardService {
                         return;
                     }
                 };
+                state.startup_sequence = Some(unsafe { native::GetClipboardSequenceNumber() });
                 if state.config.history.cleanup_interval_hours > 0
                     && unsafe { native::SetTimer(window.hwnd, 1, 60_000, std::ptr::null()) } == 0
                 {
@@ -276,6 +362,18 @@ impl ClipboardService {
         if !self.has_ocr {
             OcrRequests::subscribe(&self.ocr_requests, callback);
         }
+    }
+
+    pub fn set_on_auto_image_captured(&self, callback: ImageCapturedCallback) {
+        AutoImageCaptures::subscribe(&self.auto_image_captures, callback);
+    }
+
+    pub fn set_auto_image_tagging(&self, enabled: bool) {
+        AutoImageCaptures::set_enabled(
+            &self.auto_image_captures,
+            &self.auto_image_enabled,
+            enabled,
+        );
     }
 
     /// A removed/replaced item is finished. Only a read or enqueue error is retryable.
@@ -381,6 +479,7 @@ impl ClipboardService {
 
     fn shutdown(&mut self) {
         self.stopping.store(true, Ordering::Release);
+        AutoImageCaptures::set_enabled(&self.auto_image_captures, &self.auto_image_enabled, false);
         let _ = self.ocr_sender.send(OcrCommand::Stop);
         // Recognition may block in the engine; the stopping checks discard its late result.
         drop(self.ocr_worker.take());
@@ -413,35 +512,63 @@ struct ListenerState {
     ocr_sender: Sender<OcrCommand>,
     has_ocr: bool,
     requests: Arc<Mutex<OcrRequests>>,
+    auto_image_enabled: Arc<AtomicBool>,
+    auto_image_captures: Arc<Mutex<AutoImageCaptures>>,
     last_sequence: Option<u32>,
+    startup_sequence: Option<u32>,
     last_cleanup: Instant,
     retry_count: u8,
 }
 impl ListenerState {
     fn capture(&mut self, hwnd: isize) -> Result<()> {
         let sequence = unsafe { native::GetClipboardSequenceNumber() };
+        self.capture_with(sequence, |config, store| {
+            native::capture(hwnd, config, store)
+        })
+    }
+
+    fn capture_with<F>(&mut self, sequence: u32, read: F) -> Result<()>
+    where
+        F: FnOnce(&ClipboardConfig, &ClipboardStore) -> Result<Option<native::Capture>>,
+    {
         if self.last_sequence == Some(sequence) {
             return Ok(());
         }
-        let captured = native::capture(hwnd, &self.config, &self.store)?;
+        let is_startup = self.startup_sequence == Some(sequence);
+        if !is_startup {
+            self.startup_sequence = None;
+        }
+        let captured = read(&self.config, &self.store)?;
         match captured {
             Some(native::Capture::Item(item)) => {
                 self.store.save_capture(item)?;
             }
             Some(native::Capture::Image {
-                png,
+                bytes,
+                format,
                 dimensions,
                 source,
             }) => {
-                if let Some(seq) = self.store.save_png_capture(&png, dimensions, source)?
-                    && self.config.capture.image_ocr
+                if let Some(seq) = self
+                    .store
+                    .save_image_capture(&bytes, format, dimensions, source)?
                 {
-                    OcrRequests::enqueue(&self.requests, &self.ocr_sender, self.has_ocr, seq)?;
+                    if self.config.capture.image_ocr {
+                        OcrRequests::enqueue(&self.requests, &self.ocr_sender, self.has_ocr, seq)?;
+                    }
+                    if !is_startup && !self.stopping.load(Ordering::Acquire) {
+                        AutoImageCaptures::notify(
+                            &self.auto_image_captures,
+                            &self.auto_image_enabled,
+                            seq,
+                        );
+                    }
                 }
             }
             None => {}
         }
         self.last_sequence = Some(sequence);
+        self.startup_sequence = None;
         self.retry_count = 0;
         if self.config.history.cleanup_interval_hours == 0
             && (self.config.history.max_count > 0 || self.config.history.retention_value > 0)
@@ -485,6 +612,21 @@ impl ListenerState {
             }
         }
     }
+}
+
+fn recognize_via_bgra(
+    engine: &dyn OcrEngine,
+    path: &Path,
+) -> Option<Result<orbment_core::ocr::OcrResult>> {
+    let data = std::fs::read(path).ok()?;
+    let image = native::decode_image(&data, 128 * 1024 * 1024).ok()?;
+    let width = image.width();
+    let height = image.height();
+    let mut bgra = image.into_rgba8().into_raw();
+    for pixel in bgra.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    engine.recognize_bgra(width, height, &bgra)
 }
 
 unsafe extern "system" fn window_proc(
@@ -612,6 +754,8 @@ mod tests {
             stopping: stopping.clone(),
             has_ocr: true,
             ocr_requests: requests,
+            auto_image_enabled: Arc::new(AtomicBool::new(false)),
+            auto_image_captures: Arc::new(Mutex::new(AutoImageCaptures::new(false))),
         };
         let (stopped, stop_result) = mpsc::channel();
         let shutdown = thread::spawn(move || stopped.send(service.stop()).unwrap());
@@ -644,7 +788,10 @@ mod tests {
             ocr_sender,
             has_ocr: false,
             requests: Arc::new(Mutex::new(OcrRequests::default())),
+            auto_image_enabled: Arc::new(AtomicBool::new(false)),
+            auto_image_captures: Arc::new(Mutex::new(AutoImageCaptures::new(false))),
             last_sequence: None,
+            startup_sequence: None,
             last_cleanup: Instant::now(),
             retry_count: 0,
         };
@@ -713,5 +860,134 @@ mod tests {
             })),
         });
         assert!(observation.try_recv().unwrap());
+    }
+
+    #[test]
+    fn auto_image_capture_notifies_real_captures_only_and_excludes_startup_retries_and_store_writes()
+     {
+        let data_dir = std::env::temp_dir().join(format!(
+            "orbment-clipboard-auto-events-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let mut config = ClipboardConfig::default();
+        config.capture.image_ocr = false;
+        config.image_tags.mode = "auto".into();
+        let store = ClipboardStore::open(&data_dir, &config).unwrap();
+        let (_sender, receiver) = mpsc::channel();
+        let (ocr_sender, _ocr_receiver) = mpsc::channel();
+        let auto_image_enabled = Arc::new(AtomicBool::new(true));
+        let auto_image_captures = Arc::new(Mutex::new(AutoImageCaptures::new(true)));
+        let mut state = ListenerState {
+            store: store.clone(),
+            config,
+            receiver,
+            stopping: Arc::new(AtomicBool::new(false)),
+            ocr_sender,
+            has_ocr: false,
+            requests: Arc::new(Mutex::new(OcrRequests::default())),
+            auto_image_enabled: auto_image_enabled.clone(),
+            auto_image_captures: auto_image_captures.clone(),
+            last_sequence: None,
+            startup_sequence: Some(100),
+            last_cleanup: Instant::now(),
+            retry_count: 0,
+        };
+
+        // Startup read failure followed by retry at the same sequence must not emit auto events.
+        assert!(
+            state
+                .capture_with(100, |_, _| Err(anyhow::anyhow!("clipboard busy")))
+                .is_err()
+        );
+        state
+            .capture_with(100, |_, _| {
+                Ok(Some(native::Capture::Image {
+                    bytes: b"synthetic-startup-image".to_vec(),
+                    format: StoredImageFormat::Png,
+                    dimensions: (16, 16),
+                    source: None,
+                }))
+            })
+            .unwrap();
+
+        // Direct store writes (import/restore, OCR writeback, favorite/group) must not emit.
+        let direct_seq = store
+            .save_png_capture(b"synthetic-imported-image", (16, 16), None)
+            .unwrap()
+            .unwrap();
+        let direct_item = store.get(direct_seq).unwrap().unwrap();
+        store
+            .set_ocr_text(direct_seq, &direct_item.content, "synthetic ocr")
+            .unwrap();
+        store.set_favorite(direct_seq, true).unwrap();
+
+        // Real capture before subscription is buffered and flushed without loss.
+        state
+            .capture_with(101, |_, _| {
+                Ok(Some(native::Capture::Image {
+                    bytes: b"synthetic-live-image-1".to_vec(),
+                    format: StoredImageFormat::Png,
+                    dimensions: (24, 24),
+                    source: None,
+                }))
+            })
+            .unwrap();
+        let live_seq_1 = store.latest().unwrap().unwrap().seq;
+
+        let (tx, rx) = mpsc::channel();
+        AutoImageCaptures::subscribe(
+            &auto_image_captures,
+            Arc::new(move |seq| {
+                let _ = tx.send(seq);
+            }),
+        );
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![live_seq_1]);
+
+        // Real capture while subscribed delivers exact seq immediately.
+        state
+            .capture_with(102, |_, _| {
+                Ok(Some(native::Capture::Image {
+                    bytes: b"synthetic-live-image-2".to_vec(),
+                    format: StoredImageFormat::Png,
+                    dimensions: (32, 32),
+                    source: None,
+                }))
+            })
+            .unwrap();
+        let live_seq_2 = store.latest().unwrap().unwrap().seq;
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![live_seq_2]);
+
+        // Non-auto mode suppresses notifications completely.
+        AutoImageCaptures::set_enabled(&auto_image_captures, &auto_image_enabled, false);
+        state
+            .capture_with(103, |_, _| {
+                Ok(Some(native::Capture::Image {
+                    bytes: b"synthetic-manual-image".to_vec(),
+                    format: StoredImageFormat::Png,
+                    dimensions: (32, 32),
+                    source: None,
+                }))
+            })
+            .unwrap();
+        assert!(rx.try_iter().next().is_none());
+
+        // Re-enabling auto emits only subsequent real captures.
+        AutoImageCaptures::set_enabled(&auto_image_captures, &auto_image_enabled, true);
+        state
+            .capture_with(104, |_, _| {
+                Ok(Some(native::Capture::Image {
+                    bytes: b"synthetic-live-image-3".to_vec(),
+                    format: StoredImageFormat::Png,
+                    dimensions: (32, 32),
+                    source: None,
+                }))
+            })
+            .unwrap();
+        let live_seq_3 = store.latest().unwrap().unwrap().seq;
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![live_seq_3]);
+
+        drop(state);
+        drop(store);
+        std::fs::remove_dir_all(data_dir).unwrap();
     }
 }

@@ -1,6 +1,7 @@
 mod chat_layout;
 mod discord;
 mod qq;
+mod wechat;
 use crate::{CapturedImage, Rect};
 use orbment_core::ocr::{OcrBoundingBox, OcrLine, OcrResult, OcrWord};
 use std::collections::VecDeque;
@@ -24,7 +25,11 @@ pub(crate) fn detect(image: &CapturedImage, ocr: &OcrResult) -> Vec<PrivacyRegio
 
 pub(super) fn chat_masks(image: &CapturedImage) -> Option<super::PrivacyScan> {
     image.validate().ok()?;
-    let automatic = discord::regions(&ImageView::new(image))?;
+    let view = ImageView::new(image);
+    // Cheap window separators first, before scanning every pixel for clocks.
+    let automatic = qq::regions(&view)
+        .or_else(|| wechat::regions(&view))
+        .or_else(|| discord::regions(&view))?;
     Some(super::PrivacyScan {
         targets: automatic.clone(),
         automatic,
@@ -75,6 +80,7 @@ pub(super) fn scan(image: &CapturedImage, ocr: &OcrResult) -> super::PrivacyScan
     if let Some(view) = &view {
         chat_layout::enhance(view, ocr, median_h, &mut raw_regions, &mut targets);
         qq::enhance(view, &mut raw_regions);
+        wechat::enhance(view, &mut raw_regions);
         chat_confirmed |= raw_regions.iter().any(|region| region.avatar);
     }
     for line in &char_lines {
@@ -4059,5 +4065,424 @@ mod tests {
             },
         );
         assert!(regions.is_empty(), "unexpected regions: {regions:?}");
+    }
+
+    fn build_qq_light_canvas() -> Canvas {
+        let mut c = Canvas::new(1130, 820, (245, 245, 245));
+        let line = (235, 235, 235);
+        c.fill_rect(0, 0, 1130, 43, (200, 200, 200));
+        c.fill_rect(56, 43, 1, 777, line);
+        c.fill_rect(368, 43, 2, 777, line);
+        c.fill_rect(370, 101, 760, 1, line);
+        c.fill_rect(370, 645, 760, 1, line);
+        // Left icon rail personal avatar aligned with search bar.
+        c.fill_circle_avatar(11, 56, 34, (75, 130, 210), (240, 225, 210));
+        // Search box & '+' button.
+        c.fill_rect(74, 57, 243, 32, line);
+        c.fill_rect(330, 62, 22, 22, (232, 232, 232));
+        // Group title & right-side toolbar buttons.
+        c.fill_rect(390, 65, 190, 16, (25, 25, 25));
+        c.fill_rect(1040, 65, 16, 16, (95, 95, 95));
+        c.fill_rect(1080, 65, 16, 16, (95, 95, 95));
+        // Left sidebar previews: normal row + highlighted selected row.
+        c.fill_rect(71, 128, 45, 45, (65, 71, 117));
+        c.fill_rect(132, 132, 148, 15, (20, 20, 20));
+        c.fill_rect(132, 160, 198, 12, (154, 154, 154));
+        c.fill_rect(58, 198, 309, 68, (0, 153, 255));
+        c.fill_rect(71, 210, 45, 45, (220, 145, 85));
+        c.fill_rect(132, 214, 140, 15, (255, 255, 255));
+        c.fill_rect(132, 242, 185, 12, (230, 244, 255));
+        // Message 1: colored rank chip + full light-gray nickname + white bubble.
+        c.fill_rounded_avatar(390, 150, 38, (95, 108, 138), (235, 205, 190));
+        c.fill_rect(436, 150, 56, 18, (255, 192, 72));
+        c.fill_rect(443, 155, 42, 9, (255, 255, 255));
+        c.fill_rect(502, 152, 78, 14, (152, 152, 152));
+        c.fill_rect(436, 174, 230, 64, (255, 255, 255));
+        c.fill_rect(450, 194, 165, 18, (25, 25, 25));
+        // Message 2: plain light-gray nickname (no rank chip) + white bubble.
+        c.fill_rounded_avatar(390, 280, 38, (130, 165, 110), (240, 235, 215));
+        c.fill_rect(436, 282, 84, 14, (156, 156, 156));
+        c.fill_rect(436, 304, 220, 56, (255, 255, 255));
+        c.fill_rect(450, 322, 150, 18, (25, 25, 25));
+        // Message 3: right-side self avatar + blue bubble.
+        c.fill_rounded_avatar(1072, 410, 38, (195, 105, 130), (250, 235, 225));
+        c.fill_rect(860, 412, 200, 46, (0, 153, 255));
+        c.fill_rect(878, 426, 140, 16, (255, 255, 255));
+        // Composer draft prose (must stay unmasked).
+        c.fill_rect(392, 692, 180, 16, (30, 30, 30));
+        c
+    }
+
+    #[test]
+    fn light_qq_chat_masks_covers_identities_and_falls_back_on_mentions_or_non_chat() {
+        let base = build_qq_light_canvas();
+        let masks = chat_masks(&base.into_image())
+            .expect("confirmed light QQ layout should skip OCR")
+            .automatic;
+        let covered = |x, y| {
+            masks
+                .iter()
+                .any(|b| b.bounds.contains(crate::Point { x, y }))
+        };
+        for (x, y) in [
+            (28., 72.),    // left rail personal avatar
+            (80., 20.),    // title bar personal avatar
+            (130., 20.),   // title bar personal name
+            (485., 72.),   // group title
+            (92., 150.),   // sidebar preview 1 avatar
+            (210., 140.),  // sidebar preview 1 name
+            (280., 165.),  // sidebar preview 1 snippet
+            (92., 230.),   // selected sidebar preview avatar
+            (220., 225.),  // selected sidebar preview name
+            (408., 168.),  // message 1 avatar
+            (462., 159.),  // message 1 colored rank chip
+            (545., 159.),  // message 1 nickname after colored rank chip
+            (408., 298.),  // message 2 avatar
+            (476., 289.),  // message 2 plain light-gray nickname
+            (1090., 428.), // right-side self avatar
+        ] {
+            assert!(covered(x, y), "missed QQ identity at ({x}, {y})");
+        }
+        for (x, y) in [
+            (160., 72.),  // search box
+            (1048., 72.), // right header tool button
+            (520., 202.), // message 1 prose
+            (520., 330.), // message 2 prose
+            (940., 434.), // self blue bubble prose
+            (470., 700.), // composer input prose
+        ] {
+            assert!(!covered(x, y), "unexpected QQ mask at ({x}, {y})");
+        }
+
+        // Suspected blue @mention inside a white bubble must fall back to OCR.
+        let mut with_mention = build_qq_light_canvas();
+        with_mention.fill_rect(450, 192, 60, 22, (255, 255, 255));
+        for dx in (0..42).step_by(3) {
+            with_mention.fill_rect(456 + dx, 197, 2, 11, (0, 148, 255));
+        }
+        let mention_img = with_mention.into_image();
+        assert!(chat_masks(&mention_img).is_none());
+
+        // Detailed/fallback scan with OCR still masks both QQ layout and @mention.
+        let ocr = OcrResult {
+            text: String::new(),
+            lines: vec![ocr_line(vec![
+                ocr_word("@alice_dev", 454., 195., 82., 16.),
+                ocr_word("看看这个", 544., 195., 66., 16.),
+            ])],
+        };
+        let fallback = scan(&mention_img, &ocr).automatic;
+        assert!(
+            fallback
+                .iter()
+                .any(|b| b.bounds.contains(crate::Point { x: 472., y: 202. }))
+        );
+        assert!(
+            fallback
+                .iter()
+                .any(|b| b.bounds.contains(crate::Point { x: 545., y: 159. }))
+        );
+
+        // Non-chat view (no chat avatars in right pane) must not take the fast path.
+        let mut non_chat = build_qq_light_canvas();
+        non_chat.fill_rect(372, 104, 756, 538, (245, 245, 245));
+        assert!(chat_masks(&non_chat.into_image()).is_none());
+    }
+
+    fn build_wechat_light_canvas(scale: f64, include_quote_colon: bool) -> Canvas {
+        let px = |v: f64| (v * scale).round() as i32;
+        let w = px(1158.) as u32;
+        let h = px(732.) as u32;
+        let mut c = Canvas::new(w, h, (250, 250, 250));
+        let top = px(31.);
+        let rail = px(59.);
+        let chat = px(299.);
+        let messages = px(78.);
+        let input = px(585.);
+
+        // Three-pane chrome: icon rail, cooler gray session column, near-white chat pane.
+        c.fill_rect(0, 0, rail, h as i32, (232, 232, 234));
+        c.fill_rect(rail, 0, chat - rail, h as i32, (238, 238, 240));
+        c.fill_rect(0, 0, w as i32, top, (242, 242, 244));
+        c.fill_rect(chat, messages - 1, w as i32 - chat, 1, (228, 228, 228));
+        c.fill_rect(chat, input, w as i32 - chat, 1, (228, 228, 228));
+
+        // Left personal avatar in icon rail.
+        c.fill_rounded_avatar(
+            px(12.),
+            top + px(10.),
+            px(35.),
+            (82, 138, 198),
+            (242, 222, 205),
+        );
+        // Search box in session header.
+        c.fill_rect(
+            rail + px(12.),
+            top + px(12.),
+            chat - rail - px(46.),
+            messages - top - px(24.),
+            (226, 226, 228),
+        );
+        // Right group name & far-right tool icons.
+        c.fill_rect(
+            chat + px(16.),
+            top + px(16.),
+            px(244.),
+            px(14.),
+            (25, 25, 25),
+        );
+        for offset in [115., 75., 35.] {
+            c.fill_rect(
+                w as i32 - px(offset),
+                top + px(16.),
+                px(14.),
+                px(14.),
+                (92, 92, 92),
+            );
+        }
+
+        // Sidebar session previews from messages downward, including green selected row.
+        for row in 0u8..3 {
+            let ry = messages + px(65. * f64::from(row));
+            let selected = row == 1;
+            if selected {
+                c.fill_rect(rail, ry, chat - rail, px(65.), (7, 193, 96));
+            }
+            c.fill_rounded_avatar(
+                rail + px(12.),
+                ry + px(14.),
+                px(36.),
+                (110 + row * 30, 95, 165),
+                (235, 220, 195),
+            );
+            let name_fg = if selected {
+                (255, 255, 255)
+            } else {
+                (30, 30, 30)
+            };
+            let sub_fg = if selected {
+                (230, 250, 238)
+            } else {
+                (155, 155, 155)
+            };
+            c.fill_rect(rail + px(58.), ry + px(16.), px(112.), px(12.), name_fg);
+            c.fill_rect(rail + px(58.), ry + px(38.), px(152.), px(10.), sub_fg);
+        }
+
+        // Top-clipped left avatar + image beside it (image must stay unmasked).
+        c.fill_rect(
+            chat + px(20.),
+            messages + 1,
+            px(36.),
+            px(11.),
+            (120, 105, 150),
+        );
+        c.fill_rect(
+            chat + px(70.),
+            messages + px(6.),
+            px(145.),
+            px(88.),
+            (88, 160, 128),
+        );
+
+        // Three full left avatars with light-gray nicknames and white bubbles below.
+        for av_y in [px(234.), px(414.), px(516.)] {
+            c.fill_rounded_avatar(
+                chat + px(20.),
+                av_y,
+                px(36.),
+                (95, 130, 175),
+                (242, 224, 200),
+            );
+            c.fill_rect(
+                chat + px(70.),
+                av_y + px(4.5),
+                px(36.),
+                px(10.),
+                (162, 162, 162),
+            );
+            c.fill_rect(
+                chat + px(70.),
+                av_y + px(21.),
+                px(185.),
+                px(34.),
+                (255, 255, 255),
+            );
+            c.fill_rect(
+                chat + px(82.),
+                av_y + px(31.),
+                px(135.),
+                px(13.),
+                (25, 25, 25),
+            );
+        }
+
+        // Right-side self avatar + green self bubble.
+        c.fill_rounded_avatar(
+            w as i32 - px(56.),
+            px(320.),
+            px(36.),
+            (188, 108, 128),
+            (250, 236, 220),
+        );
+        c.fill_rect(
+            w as i32 - px(212.),
+            px(322.),
+            px(142.),
+            px(34.),
+            (149, 236, 105),
+        );
+        c.fill_rect(
+            w as i32 - px(198.),
+            px(332.),
+            px(108.),
+            px(13.),
+            (22, 22, 22),
+        );
+
+        // Quoted message: vertical gray bar + spaced English name (with 'i') + ':' + body.
+        let bar_x = chat + px(70.);
+        let bar_y0 = px(480.);
+        let bar_h = px(17.);
+        c.fill_rect(bar_x, bar_y0, px(2.).max(2), bar_h, (195, 195, 195));
+        let q_fg = (135, 135, 135);
+        let ty0 = px(484.);
+        let lh = px(10.).max(8);
+        let qx0 = bar_x + px(11.);
+        // Word 1: 'A', 'l', 'i' (testing that 'i' is not mistaken for ':').
+        c.fill_rect(qx0, ty0, px(6.).max(4), lh, q_fg);
+        c.fill_rect(qx0 + px(8.).max(6), ty0, px(4.).max(3), lh, q_fg);
+        let ix = qx0 + px(14.).max(11);
+        let dot_h = ((lh as f64 * 0.22).round() as i32).max(2);
+        c.fill_rect(ix, ty0, px(1.5).max(2), dot_h, q_fg);
+        c.fill_rect(
+            ix,
+            ty0 + dot_h + (lh / 5).max(2),
+            px(1.5).max(2),
+            lh - dot_h - (lh / 5).max(2),
+            q_fg,
+        );
+        // Space + Word 2: 'B', 'o'.
+        let w2 = ix + px(9.).max(7);
+        c.fill_rect(w2, ty0, px(7.).max(5), lh, q_fg);
+        c.fill_rect(
+            w2 + px(9.).max(7),
+            ty0 + lh / 4,
+            px(6.).max(4),
+            lh - lh / 4,
+            q_fg,
+        );
+        // Colon ':' right after Word 2.
+        let colon_x = w2 + px(17.).max(13);
+        if include_quote_colon {
+            let cw = px(1.5).max(2);
+            c.fill_rect(colon_x, ty0 + (lh * 2) / 10, cw, dot_h, q_fg);
+            c.fill_rect(colon_x, ty0 + (lh * 7) / 10, cw, dot_h, q_fg);
+        }
+        // Quoted message body after colon (must stay unmasked).
+        let body_x = colon_x + px(8.).max(6);
+        c.fill_rect(body_x, ty0, px(86.), lh, q_fg);
+
+        // Composer input draft (must stay unmasked).
+        c.fill_rect(
+            chat + px(22.),
+            input + px(42.),
+            px(160.),
+            px(14.),
+            (28, 28, 28),
+        );
+        c
+    }
+
+    #[test]
+    fn light_wechat_chat_masks_scales_cleanly_and_masks_quote_nickname_to_colon() {
+        for scale in [1.0, 1.75] {
+            let px = |v: f64| v * scale;
+            let canvas = build_wechat_light_canvas(scale, true);
+            let w = canvas.width as f64;
+            let masks = chat_masks(&canvas.into_image())
+                .expect("confirmed light WeChat layout should skip OCR")
+                .automatic;
+            let covered = |x, y| {
+                masks
+                    .iter()
+                    .any(|b| b.bounds.contains(crate::Point { x, y }))
+            };
+            let chat = px(299.);
+            let rail = px(59.);
+            let top = px(31.);
+            let messages = px(78.);
+            let input = px(585.);
+
+            // Personal avatar, group title, sidebar rows (including green selected row),
+            // top-clipped avatar, 3 full avatars & light-gray nicknames, self avatar,
+            // and spaced quoted nickname up to colon.
+            for (x, y) in [
+                (px(28.), top + px(26.)),               // left personal avatar
+                (chat + px(120.), top + px(22.)),       // right group title
+                (rail + px(28.), messages + px(30.)),   // sidebar row 0 avatar
+                (rail + px(110.), messages + px(22.)),  // sidebar row 0 name
+                (rail + px(28.), messages + px(95.)),   // green selected row avatar
+                (rail + px(120.), messages + px(106.)), // green selected row snippet
+                (chat + px(38.), messages + px(6.)),    // top-clipped left avatar
+                (chat + px(38.), px(250.)),             // full left avatar 1
+                (chat + px(86.), px(243.)),             // light-gray nickname 1
+                (chat + px(38.), px(430.)),             // full left avatar 2
+                (chat + px(86.), px(423.)),             // light-gray nickname 2
+                (chat + px(38.), px(532.)),             // full left avatar 3
+                (chat + px(86.), px(525.)),             // light-gray nickname 3
+                (w - px(38.), px(338.)),                // right self avatar
+                (chat + px(84.), px(489.)),             // quoted nickname word 1
+                (chat + px(107.), px(489.)),            // quoted nickname word 2 before colon
+            ] {
+                assert!(
+                    covered(x, y),
+                    "scale {scale}: missed WeChat identity at ({x}, {y})"
+                );
+            }
+
+            // Preserved: tool icons, image beside clipped avatar, bubble prose,
+            // green self bubble prose, quoted body after colon, and composer input.
+            for (x, y) in [
+                (w - px(108.), top + px(22.)),         // right tool icon 1
+                (w - px(28.), top + px(22.)),          // right tool icon 3
+                (chat + px(130.), messages + px(42.)), // image beside clipped avatar
+                (chat + px(135.), px(270.)),           // white bubble prose 1
+                (chat + px(135.), px(450.)),           // white bubble prose 2
+                (w - px(140.), px(338.)),              // green self bubble prose
+                (chat + px(165.), px(489.)),           // quoted body after colon
+                (chat + px(90.), input + px(48.)),     // composer input draft
+            ] {
+                assert!(
+                    !covered(x, y),
+                    "scale {scale}: unexpected WeChat mask at ({x}, {y})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn light_wechat_rejects_generic_webpage_and_falls_back_when_uncertain() {
+        // Generic three-column documentation webpage must never trigger chat_masks.
+        let mut web = Canvas::new(1280, 800, (255, 255, 255));
+        web.fill_rect(0, 0, 260, 800, (244, 245, 247));
+        web.fill_rect(0, 0, 1280, 56, (250, 250, 252));
+        web.fill_rect(0, 56, 1280, 1, (226, 228, 232));
+        web.fill_rect(260, 56, 1, 744, (226, 228, 232));
+        web.fill_rect(320, 120, 620, 32, (28, 32, 38));
+        web.fill_rect(320, 180, 740, 240, (240, 244, 248));
+        assert!(chat_masks(&web.into_image()).is_none());
+
+        // Quote bar without a detectable colon falls back to OCR in smart mode.
+        let uncertain_quote = build_wechat_light_canvas(1.5, false);
+        assert!(chat_masks(&uncertain_quote.into_image()).is_none());
+
+        // Link-blue text inside a white bubble also falls back to OCR.
+        let mut with_link = build_wechat_light_canvas(1.0, true);
+        with_link.fill_rect(299 + 80, 234 + 28, 60, 18, (255, 255, 255));
+        for dx in (0..48).step_by(3) {
+            with_link.fill_rect(299 + 84 + dx, 234 + 32, 2, 10, (87, 107, 149));
+        }
+        assert!(chat_masks(&with_link.into_image()).is_none());
     }
 }

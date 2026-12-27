@@ -6,11 +6,14 @@ mod paste;
 mod store;
 mod types;
 
-pub use content::{display_text, is_sensitive, truncate_search_text};
+pub use content::{
+    TextTransform, clean_whitespace_keep_paragraphs, collapse_to_single_line, display_text,
+    is_sensitive, transform_text, truncate_search_text,
+};
 pub use listener::ClipboardService;
 pub use orbment_core::config::ClipboardConfig;
 pub use paste::paste_key_sequence;
-pub use store::ClipboardStore;
+pub use store::{BackfillProgress, ClipboardStore};
 pub use types::{
     CleanupReport, ClipboardGroup, ClipboardItem, ClipboardQuery, DeleteOptions, WriteContent,
     WriteOptions,

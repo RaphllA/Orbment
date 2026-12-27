@@ -1,3 +1,6 @@
+mod image_tags;
+pub use image_tags::ImageTagTarget;
+
 use crate::theme::{self, IconKind};
 use egui::{Context, Key};
 use orbment_core::{
@@ -21,6 +24,7 @@ pub struct ClipboardRow {
     pub content: String,
     pub summary: Option<String>,
     pub note: Option<String>,
+    pub image_tags: Option<String>,
     pub is_sensitive: bool,
     pub is_favorite: bool,
     pub is_pinned: bool,
@@ -96,10 +100,50 @@ const MAX_THUMB_RESULTS: usize = 32;
 const MAX_THUMB_TEXTURES: usize = 48;
 const MAX_PREVIEW_TEXTURES: usize = 6;
 const MAX_PREVIEW_BYTES: usize = 32 * 1024 * 1024;
+const MAX_GIF_FRAMES: usize = 120;
+const MAX_GIF_TOTAL_BYTES: usize = 24 * 1024 * 1024;
+const MAX_GIF_CANVAS_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_STATIC_GIFS: usize = 64;
+const MIN_GIF_DELAY_MS: u64 = 20;
+const DEFAULT_GIF_DELAY_MS: u64 = 100;
+const MAX_GIF_DELAY_MS: u64 = 5_000;
 
 type ImageKey = (PathBuf, bool);
 type ImageDecodeResult = Result<egui::ColorImage, String>;
 type DecodedImage = (PathBuf, ImageDecodeResult);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GifTarget {
+    path: PathBuf,
+    preview: bool,
+}
+
+struct GifFrame {
+    image: egui::ColorImage,
+    delay: Duration,
+}
+
+enum GifDecodeOutcome {
+    Animated(Vec<GifFrame>),
+    Static,
+    Cancelled,
+}
+
+type GifDecodeResult = Result<GifDecodeOutcome, String>;
+
+struct GifPlayback {
+    target: GifTarget,
+    frames: Vec<GifFrame>,
+    current: usize,
+    next_frame_at: Instant,
+    texture: egui::TextureHandle,
+}
+
+fn is_gif_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gif"))
+}
 
 #[derive(Clone, Copy)]
 struct ImageLimits {
@@ -130,9 +174,13 @@ struct CachedTexture {
 struct ImageQueueState {
     active_preview: Option<PathBuf>,
     queued_preview: Option<PathBuf>,
+    active_gif: Option<GifTarget>,
+    queued_gif: Option<GifTarget>,
     thumb_requests: VecDeque<PathBuf>,
     in_flight: Option<ImageKey>,
+    gif_in_flight: Option<GifTarget>,
     preview_result: Option<DecodedImage>,
+    gif_result: Option<(GifTarget, GifDecodeResult)>,
     thumb_results: VecDeque<DecodedImage>,
     closed: bool,
 }
@@ -159,17 +207,100 @@ impl ImageQueue {
 
 fn decode_image(path: &Path, preview: bool) -> ImageDecodeResult {
     (|| -> anyhow::Result<egui::ColorImage> {
-        let mut reader = image::ImageReader::open(path)?;
+        let mut reader = image::ImageReader::open(path)?.with_guessed_format()?;
         let mut limits = image::Limits::default();
         limits.max_alloc = Some(128 * 1024 * 1024);
         reader.limits(limits);
         let image = reader.decode()?;
         let edge = if preview { 1600 } else { 512 };
-        let image = image.thumbnail(edge, edge).to_rgba8();
+        let image = if image.width() > edge || image.height() > edge {
+            image.thumbnail(edge, edge).into_rgba8()
+        } else {
+            image.into_rgba8()
+        };
         Ok(egui::ColorImage::from_rgba_unmultiplied(
             [image.width() as usize, image.height() as usize],
             image.as_raw(),
         ))
+    })()
+    .map_err(|error| error.to_string())
+}
+
+fn decode_gif_frames(
+    path: &Path,
+    preview: bool,
+    is_still_active: &dyn Fn() -> bool,
+) -> GifDecodeResult {
+    use image::{AnimationDecoder, ImageDecoder, codecs::gif::GifDecoder};
+    (|| -> anyhow::Result<GifDecodeOutcome> {
+        if !is_still_active() {
+            return Ok(GifDecodeOutcome::Cancelled);
+        }
+        let file = std::fs::File::open(path)?;
+        let mut decoder = GifDecoder::new(std::io::BufReader::new(file))?;
+        let (width, height) = decoder.dimensions();
+        anyhow::ensure!(
+            width > 0
+                && height > 0
+                && u64::from(width)
+                    .saturating_mul(u64::from(height))
+                    .saturating_mul(4)
+                    <= MAX_GIF_CANVAS_BYTES,
+            "GIF canvas exceeds decode budget"
+        );
+        let mut limits = image::Limits::default();
+        limits.max_alloc = Some(MAX_GIF_CANVAS_BYTES);
+        decoder.set_limits(limits)?;
+
+        let edge = if preview { 960 } else { 360 };
+        let mut frames = Vec::new();
+        let mut total_bytes = 0usize;
+        for next in decoder.into_frames() {
+            if !is_still_active() {
+                return Ok(GifDecodeOutcome::Cancelled);
+            }
+            let frame = next?;
+            let (numer, denom) = frame.delay().numer_denom_ms();
+            let raw_ms = if denom == 0 {
+                0
+            } else {
+                u64::from(numer) / u64::from(denom)
+            };
+            let delay_ms = if raw_ms == 0 {
+                DEFAULT_GIF_DELAY_MS
+            } else {
+                raw_ms.clamp(MIN_GIF_DELAY_MS, MAX_GIF_DELAY_MS)
+            };
+            let rgba = frame.into_buffer();
+            let rgba = if rgba.width() > edge || rgba.height() > edge {
+                image::DynamicImage::ImageRgba8(rgba)
+                    .thumbnail(edge, edge)
+                    .into_rgba8()
+            } else {
+                rgba
+            };
+            let color = egui::ColorImage::from_rgba_unmultiplied(
+                [rgba.width() as usize, rgba.height() as usize],
+                rgba.as_raw(),
+            );
+            let bytes = image_bytes(&color);
+            if !frames.is_empty()
+                && (frames.len() >= MAX_GIF_FRAMES
+                    || total_bytes.saturating_add(bytes) > MAX_GIF_TOTAL_BYTES)
+            {
+                break;
+            }
+            total_bytes = total_bytes.saturating_add(bytes);
+            frames.push(GifFrame {
+                image: color,
+                delay: Duration::from_millis(delay_ms),
+            });
+        }
+        if frames.len() <= 1 {
+            Ok(GifDecodeOutcome::Static)
+        } else {
+            Ok(GifDecodeOutcome::Animated(frames))
+        }
     })()
     .map_err(|error| error.to_string())
 }
@@ -207,6 +338,8 @@ struct Images {
     queue: Arc<ImageQueue>,
     thumbs: BTreeMap<PathBuf, CachedTexture>,
     previews: BTreeMap<PathBuf, CachedTexture>,
+    gif_playback: Option<GifPlayback>,
+    static_gifs: BTreeSet<PathBuf>,
     preview_bytes: usize,
     access_clock: u64,
     limits: ImageLimits,
@@ -217,27 +350,55 @@ struct Images {
 
 impl Drop for Images {
     fn drop(&mut self) {
+        self.gif_playback = None;
         {
             let mut state = self.queue.lock();
             state.closed = true;
             state.active_preview = None;
             state.queued_preview = None;
+            state.active_gif = None;
+            state.queued_gif = None;
             state.thumb_requests.clear();
             state.preview_result = None;
+            state.gif_result = None;
             state.thumb_results.clear();
         }
         self.queue.wake.notify_all();
     }
 }
 
+enum DecodeJob {
+    Static(ImageKey),
+    Gif(GifTarget),
+}
+
 impl Images {
     fn new(context: Context) -> anyhow::Result<Self> {
-        Self::with_decoder(context, ImageLimits::default(), decode_image)
+        Self::with_decoders(
+            context,
+            ImageLimits::default(),
+            decode_image,
+            decode_gif_frames,
+        )
     }
 
-    fn with_decoder<F>(context: Context, limits: ImageLimits, mut decode: F) -> anyhow::Result<Self>
+    #[cfg(test)]
+    fn with_decoder<F>(context: Context, limits: ImageLimits, decode: F) -> anyhow::Result<Self>
     where
         F: FnMut(&Path, bool) -> ImageDecodeResult + Send + 'static,
+    {
+        Self::with_decoders(context, limits, decode, decode_gif_frames)
+    }
+
+    fn with_decoders<F, G>(
+        context: Context,
+        limits: ImageLimits,
+        mut decode: F,
+        mut decode_gif: G,
+    ) -> anyhow::Result<Self>
+    where
+        F: FnMut(&Path, bool) -> ImageDecodeResult + Send + 'static,
+        G: FnMut(&Path, bool, &dyn Fn() -> bool) -> GifDecodeResult + Send + 'static,
     {
         let queue = Arc::new(ImageQueue::new());
         let worker_queue = Arc::clone(&queue);
@@ -247,7 +408,7 @@ impl Images {
             .name("orbment-popup-images".into())
             .spawn(move || {
                 loop {
-                    let key = {
+                    let job = {
                         let mut state = worker_queue.lock();
                         loop {
                             if state.closed || weak_context.strong_count() == 0 {
@@ -257,14 +418,21 @@ impl Images {
                                 if state.active_preview.as_ref() == Some(&path) {
                                     let key = (path, true);
                                     state.in_flight = Some(key.clone());
-                                    break key;
+                                    break DecodeJob::Static(key);
+                                }
+                                continue;
+                            }
+                            if let Some(target) = state.queued_gif.take() {
+                                if state.active_gif.as_ref() == Some(&target) {
+                                    state.gif_in_flight = Some(target.clone());
+                                    break DecodeJob::Gif(target);
                                 }
                                 continue;
                             }
                             if let Some(path) = state.thumb_requests.pop_front() {
                                 let key = (path, false);
                                 state.in_flight = Some(key.clone());
-                                break key;
+                                break DecodeJob::Static(key);
                             }
                             state = worker_queue
                                 .wake
@@ -273,29 +441,54 @@ impl Images {
                         }
                     };
 
-                    let result = decode(&key.0, key.1);
-
-                    let notify_ui = {
-                        let mut state = worker_queue.lock();
-                        if state.in_flight.as_ref() == Some(&key) {
-                            state.in_flight = None;
+                    let notify_ui = match job {
+                        DecodeJob::Static(key) => {
+                            let result = decode(&key.0, key.1);
+                            let mut state = worker_queue.lock();
+                            if state.in_flight.as_ref() == Some(&key) {
+                                state.in_flight = None;
+                            }
+                            if state.closed || weak_context.strong_count() == 0 {
+                                return;
+                            }
+                            if key.1 {
+                                if state.active_preview.as_ref() == Some(&key.0) {
+                                    state.preview_result = Some((key.0, result));
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                if state.thumb_results.len() >= MAX_THUMB_RESULTS {
+                                    state.thumb_results.pop_front();
+                                }
+                                state.thumb_results.push_back((key.0, result));
+                                true
+                            }
                         }
-                        if state.closed || weak_context.strong_count() == 0 {
-                            return;
-                        }
-                        if key.1 {
-                            if state.active_preview.as_ref() == Some(&key.0) {
-                                state.preview_result = Some((key.0, result));
+                        DecodeJob::Gif(target) => {
+                            let still_active = || {
+                                let state = worker_queue.lock();
+                                !state.closed
+                                    && weak_context.strong_count() > 0
+                                    && state.active_gif.as_ref() == Some(&target)
+                            };
+                            let result = decode_gif(&target.path, target.preview, &still_active);
+                            let mut state = worker_queue.lock();
+                            if state.gif_in_flight.as_ref() == Some(&target) {
+                                state.gif_in_flight = None;
+                            }
+                            if state.closed || weak_context.strong_count() == 0 {
+                                return;
+                            }
+                            if state.active_gif.as_ref() == Some(&target)
+                                && !matches!(result, Ok(GifDecodeOutcome::Cancelled))
+                            {
+                                state.gif_result = Some((target, result));
                                 true
                             } else {
                                 false
                             }
-                        } else {
-                            if state.thumb_results.len() >= MAX_THUMB_RESULTS {
-                                state.thumb_results.pop_front();
-                            }
-                            state.thumb_results.push_back((key.0, result));
-                            true
                         }
                     };
 
@@ -310,6 +503,8 @@ impl Images {
             queue,
             thumbs: BTreeMap::new(),
             previews: BTreeMap::new(),
+            gif_playback: None,
+            static_gifs: BTreeSet::new(),
             preview_bytes: 0,
             access_clock: 0,
             limits,
@@ -325,10 +520,145 @@ impl Images {
     }
 
     fn clear_preview(&mut self) {
+        if self
+            .gif_playback
+            .as_ref()
+            .is_some_and(|playback| playback.target.preview)
+        {
+            self.gif_playback = None;
+        }
         let mut state = self.queue.lock();
         state.active_preview = None;
         state.queued_preview = None;
         state.preview_result = None;
+        if state
+            .active_gif
+            .as_ref()
+            .is_some_and(|target| target.preview)
+        {
+            state.active_gif = None;
+            state.queued_gif = None;
+            state.gif_result = None;
+        }
+    }
+
+    fn stop_gif(&mut self) {
+        self.gif_playback = None;
+        let mut state = self.queue.lock();
+        state.active_gif = None;
+        state.queued_gif = None;
+        state.gif_result = None;
+    }
+
+    fn drain_gif_result(&mut self, context: &Context) {
+        let ready = {
+            let mut state = self.queue.lock();
+            state
+                .gif_result
+                .take()
+                .filter(|(target, _)| state.active_gif.as_ref() == Some(target))
+        };
+        let Some((target, result)) = ready else {
+            return;
+        };
+        match result {
+            Ok(GifDecodeOutcome::Animated(frames)) if frames.len() > 1 => {
+                let first_delay = frames[0].delay;
+                let texture = context.load_texture(
+                    "clipboard-gif",
+                    frames[0].image.clone(),
+                    egui::TextureOptions::LINEAR,
+                );
+                self.gif_playback = Some(GifPlayback {
+                    target,
+                    frames,
+                    current: 0,
+                    next_frame_at: Instant::now() + first_delay,
+                    texture,
+                });
+            }
+            Ok(GifDecodeOutcome::Animated(_) | GifDecodeOutcome::Static) | Err(_) => {
+                if self.static_gifs.len() >= MAX_STATIC_GIFS {
+                    self.static_gifs.clear();
+                }
+                self.static_gifs.insert(target.path);
+            }
+            Ok(GifDecodeOutcome::Cancelled) => {}
+        }
+    }
+
+    fn sync_hover_gif(&mut self, context: &Context, target: Option<GifTarget>) {
+        let Some(target) = target else {
+            self.stop_gif();
+            return;
+        };
+        if self.static_gifs.contains(&target.path) {
+            self.stop_gif();
+            return;
+        }
+        if self
+            .gif_playback
+            .as_ref()
+            .is_some_and(|playback| playback.target != target)
+        {
+            self.gif_playback = None;
+        }
+        self.drain_gif_result(context);
+        if self
+            .gif_playback
+            .as_ref()
+            .is_some_and(|playback| playback.target == target)
+        {
+            return;
+        }
+        let mut state = self.queue.lock();
+        if state.closed {
+            return;
+        }
+        state.active_gif = Some(target.clone());
+        if state
+            .gif_result
+            .as_ref()
+            .is_some_and(|(ready, _)| ready != &target)
+        {
+            state.gif_result = None;
+        }
+        if state.gif_in_flight.as_ref() == Some(&target) {
+            state.queued_gif = None;
+            return;
+        }
+        if state.queued_gif.as_ref() != Some(&target) {
+            state.queued_gif = Some(target);
+            self.queue.wake.notify_one();
+        }
+    }
+
+    fn gif_texture(
+        &mut self,
+        context: &Context,
+        path: &Path,
+        preview: bool,
+    ) -> Option<egui::TextureHandle> {
+        self.drain_gif_result(context);
+        let playback = self.gif_playback.as_mut()?;
+        if playback.target.path.as_path() != path || playback.target.preview != preview {
+            return None;
+        }
+        let now = Instant::now();
+        if now >= playback.next_frame_at {
+            playback.current = (playback.current + 1) % playback.frames.len();
+            let frame = &playback.frames[playback.current];
+            playback
+                .texture
+                .set(frame.image.clone(), egui::TextureOptions::LINEAR);
+            playback.next_frame_at = now + frame.delay;
+        }
+        let wait = playback
+            .next_frame_at
+            .saturating_duration_since(now)
+            .max(Duration::from_millis(1));
+        context.request_repaint_after(wait);
+        Some(playback.texture.clone())
     }
 
     fn is_failed(&self, path: &Path, preview: bool) -> bool {
@@ -503,6 +833,92 @@ impl Images {
 const TAB_LIMIT: usize = 5;
 const TAB_BUDGET: usize = 4 * 1024 * 1024;
 const FRAME_GRACE: Duration = Duration::from_millis(100);
+const PREVIEW_MAX_CHARS: usize = 2048;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TextStats {
+    chars: usize,
+    bytes: u64,
+    approx_tokens: usize,
+    truncated: bool,
+}
+
+struct CachedPreviewStats {
+    row: Rc<ClipboardRow>,
+    stats: TextStats,
+    label: String,
+}
+
+impl TextStats {
+    fn estimate(text: &str, full_bytes: Option<u64>) -> Self {
+        let mut sample_chars = 0usize;
+        let mut non_ascii = 0usize;
+        let mut ascii = 0usize;
+        for ch in text.chars() {
+            sample_chars += 1;
+            if ch.is_ascii() {
+                ascii += 1;
+            } else {
+                non_ascii += 1;
+            }
+        }
+        let sample_bytes = text.len() as u64;
+        let sample_tokens = if sample_chars == 0 {
+            0
+        } else {
+            non_ascii.saturating_add(ascii.div_ceil(4)).max(1)
+        };
+        let total_bytes = full_bytes.unwrap_or(sample_bytes).max(sample_bytes);
+        if total_bytes > sample_bytes && sample_bytes > 0 {
+            let chars = ((sample_chars as u128 * total_bytes as u128) / sample_bytes as u128)
+                .max(sample_chars as u128)
+                .min(usize::MAX as u128) as usize;
+            let approx_tokens = ((sample_tokens as u128 * total_bytes as u128)
+                / sample_bytes as u128)
+                .max(sample_tokens as u128)
+                .min(usize::MAX as u128) as usize;
+            Self {
+                chars,
+                bytes: total_bytes,
+                approx_tokens,
+                truncated: true,
+            }
+        } else {
+            Self {
+                chars: sample_chars,
+                bytes: total_bytes,
+                approx_tokens: sample_tokens,
+                truncated: false,
+            }
+        }
+    }
+
+    fn format_label(&self) -> String {
+        let bytes = crate::treemap::bytes(self.bytes);
+        if self.truncated {
+            format!(
+                "约 {} 字符 · {} · 约 {} Token",
+                self.chars, bytes, self.approx_tokens
+            )
+        } else {
+            format!(
+                "{} 字符 · {} · 约 {} Token",
+                self.chars, bytes, self.approx_tokens
+            )
+        }
+    }
+}
+
+fn is_text_like(kind: &str) -> bool {
+    matches!(kind, "text" | "html" | "rtf")
+}
+
+fn preview_excerpt(text: &str, max_chars: usize) -> (&str, bool) {
+    match text.char_indices().nth(max_chars) {
+        Some((end, _)) => (&text[..end], true),
+        None => (text, false),
+    }
+}
 
 /// Only valid for the current search text and history. Never carries disclosure
 /// state, decoded pixels, dialogs or a pending operation across filters.
@@ -525,7 +941,13 @@ struct RecentPage {
 
 impl ClipboardRow {
     fn retained_bytes(&self) -> usize {
-        let strings = [&self.summary, &self.note, &self.source, &self.created_at];
+        let strings = [
+            &self.summary,
+            &self.note,
+            &self.image_tags,
+            &self.source,
+            &self.created_at,
+        ];
         std::mem::size_of::<Self>()
             + 96
             + self.content.capacity()
@@ -562,18 +984,27 @@ pub(crate) struct ClipboardView {
     visible_range: std::ops::Range<usize>,
     groups: Vec<ClipboardGroup>,
     selected: usize,
+    multi_selected: Vec<String>,
     scroll_selection: bool,
     focus_search: bool,
     reset_scroll: bool,
     preview_open: bool,
+    preview_stats: Option<CachedPreviewStats>,
+    #[cfg(test)]
+    preview_stats_computes: usize,
     reveal_sensitive_for: Option<String>,
     copied_feedback: Option<(String, Instant)>,
     fixed: bool,
     confirm_delete: Option<Rc<ClipboardRow>>,
     note_editor: Option<(String, String)>,
+    tag_confirm: Option<image_tags::TagConfirmDialog>,
+    tag_editor: Option<(String, String)>,
+    tag_statuses: BTreeMap<String, String>,
+    tag_target: ImageTagTarget,
     group_editor: Option<(String, String)>,
     manage_groups: bool,
     images: Option<Images>,
+    frame_hovered_gif: Option<GifTarget>,
     commands: Vec<PopupCommand>,
     composing: bool,
 }
@@ -603,18 +1034,27 @@ impl ClipboardView {
             visible_range: 0..0,
             groups: Vec::new(),
             selected: 0,
+            multi_selected: Vec::new(),
             scroll_selection: false,
             focus_search: false,
             reset_scroll: true,
             preview_open: false,
+            preview_stats: None,
+            #[cfg(test)]
+            preview_stats_computes: 0,
             reveal_sensitive_for: None,
             copied_feedback: None,
             fixed: false,
             confirm_delete: None,
             note_editor: None,
+            tag_confirm: None,
+            tag_editor: None,
+            tag_statuses: BTreeMap::new(),
+            tag_target: ImageTagTarget::default(),
             group_editor: None,
             manage_groups: false,
             images: None,
+            frame_hovered_gif: None,
             commands: Vec::new(),
             composing: false,
         }
@@ -648,9 +1088,14 @@ impl ClipboardView {
             };
         }
         self.preview_open = false;
+        self.preview_stats = None;
         self.reveal_sensitive_for = None;
+        self.multi_selected.clear();
+
+        self.frame_hovered_gif = None;
         if let Some(images) = &mut self.images {
             images.clear_preview();
+            images.stop_gif();
         }
         self.reset_results();
     }
@@ -661,12 +1106,19 @@ impl ClipboardView {
             self.query.text.clear();
         }
         self.preview_open = false;
+        self.preview_stats = None;
         self.reveal_sensitive_for = None;
+        self.multi_selected.clear();
+
+        self.frame_hovered_gif = None;
         if let Some(images) = &mut self.images {
             images.clear_preview();
+            images.stop_gif();
         }
         self.confirm_delete = None;
         self.note_editor = None;
+        self.tag_confirm = None;
+        self.tag_editor = None;
         self.group_editor = None;
         self.manage_groups = false;
         self.composing = false;
@@ -678,9 +1130,17 @@ impl ClipboardView {
         self.rows.clear();
         self.row_heights.clear();
         self.row_geometry = None;
+        self.preview_stats = None;
         self.reveal_sensitive_for = None;
         self.confirm_delete = None;
+        self.multi_selected.clear();
+
+        self.tag_confirm = None;
         self.scroll_selection = false;
+        self.frame_hovered_gif = None;
+        if let Some(images) = &mut self.images {
+            images.stop_gif();
+        }
     }
     fn reset_results(&mut self) {
         self.clear_cards();
@@ -879,6 +1339,41 @@ impl ClipboardView {
     }
     fn selected_row(&self) -> Option<Rc<ClipboardRow>> {
         self.rows.get(&self.selected).cloned()
+    }
+    fn is_multi_selected(&self, row_id: &str) -> bool {
+        self.multi_selected.iter().any(|id| id == row_id)
+    }
+    fn multi_select_position(&self, row_id: &str) -> Option<usize> {
+        self.multi_selected.iter().position(|id| id == row_id)
+    }
+    fn toggle_multi_select(&mut self, row: &ClipboardRow) -> bool {
+        if !can_collage_row(row) {
+            return false;
+        }
+        if let Some(pos) = self.multi_select_position(&row.id) {
+            self.multi_selected.remove(pos);
+        } else {
+            self.multi_selected.push(row.id.clone());
+        }
+        true
+    }
+    fn collage_targets_for(&self, row: &ClipboardRow) -> Vec<String> {
+        if !can_collage_row(row) {
+            return Vec::new();
+        }
+        if self.is_multi_selected(&row.id) {
+            self.multi_selected.clone()
+        } else {
+            vec![row.id.clone()]
+        }
+    }
+    fn emit_collage(&mut self, ids: Vec<String>) {
+        let Some(first) = ids.first().cloned() else {
+            return;
+        };
+        let value = Some(ids.join(","));
+        self.multi_selected.clear();
+        self.emit_action(&first, "addToCollage", value, false);
     }
     fn is_sensitive_redacted(&self, row: &ClipboardRow) -> bool {
         row.is_sensitive
@@ -1139,6 +1634,7 @@ impl ClipboardView {
                     }
                     _ => {}
                 }
+                self.multi_selected.retain(|id| id != &row.id);
                 self.emit_action(&row.id, action, None, confirmed);
             }
             "copy" | "copyPlain" => {
@@ -1150,6 +1646,15 @@ impl ClipboardView {
                 };
                 self.emit_action(&row.id, action, None, confirmed);
                 // The adapter hides only after a successful copy, using copy_then_hide_window.
+            }
+            "copyFile" => {
+                self.copied_feedback = Some((row.id.clone(), Instant::now()));
+                self.emit_action(&row.id, "copyFile", None, confirmed);
+            }
+
+            "copyClean" | "copySingleLine" => {
+                self.copied_feedback = Some((row.id.clone(), Instant::now()));
+                self.emit_action(&row.id, action, None, confirmed);
             }
             _ => self.emit_action(&row.id, action, None, confirmed),
         }
@@ -1167,6 +1672,7 @@ impl ClipboardView {
         if self.preview_open != open {
             self.preview_open = open;
             if !open {
+                self.preview_stats = None;
                 self.reveal_sensitive_for = None;
                 if let Some(images) = &mut self.images {
                     images.clear_preview();
@@ -1174,6 +1680,30 @@ impl ClipboardView {
             }
             self.commands.push(PopupCommand::Preview(open));
         }
+    }
+    fn ensure_preview_stats(&mut self, row: &Rc<ClipboardRow>) {
+        if !is_text_like(&row.kind) {
+            self.preview_stats = None;
+            return;
+        }
+        if self
+            .preview_stats
+            .as_ref()
+            .is_some_and(|cached| Rc::ptr_eq(&cached.row, row))
+        {
+            return;
+        }
+        let stats = TextStats::estimate(&row.content, row.size);
+        let label = stats.format_label();
+        #[cfg(test)]
+        {
+            self.preview_stats_computes += 1;
+        }
+        self.preview_stats = Some(CachedPreviewStats {
+            row: Rc::clone(row),
+            stats,
+            label,
+        });
     }
     /// Sets initial expanded state for offscreen preview captures without queueing a native resize.
     pub(crate) fn with_preview_open(mut self, open: bool) -> Self {
@@ -1537,6 +2067,51 @@ impl ClipboardView {
                         self.group_editor = Some((String::new(), String::new()));
                     }
                 });
+                if !self.multi_selected.is_empty() {
+                    ui.add_space(6.0);
+                    egui::Frame::new()
+                        .fill(theme::ACCENT_SOFT)
+                        .stroke(theme::stroke(1.0, theme::ACCENT_BORDER))
+                        .corner_radius(7)
+                        .inner_margin(egui::Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.label(theme::strong(
+                                    ui,
+                                    format!("已选 {} 张图片", self.multi_selected.len()),
+                                    12.5,
+                                ));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        if ui
+                                            .add(
+                                                theme::small_button("清空")
+                                                    .min_size(egui::vec2(0.0, 24.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.multi_selected.clear();
+                                        }
+                                        if ui
+                                            .add(
+                                                theme::primary_button("加入拼图")
+                                                    .icon(IconKind::Puzzle)
+                                                    .min_size(egui::vec2(0.0, 24.0)),
+                                            )
+                                            .on_hover_text("将选中的图片一并加入拼图画布")
+                                            .clicked()
+                                        {
+                                            let targets = self.multi_selected.clone();
+                                            self.emit_collage(targets);
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                }
             });
     }
     fn draw_preview(&mut self, context: &Context) {
@@ -1590,6 +2165,7 @@ impl ClipboardView {
                     images.clear_preview();
                 }
                 let Some(row) = self.selected_row() else {
+                    self.preview_stats = None;
                     ui.add_space(40.0);
                     ui.vertical_centered(|ui| {
                         ui.label(theme::faint(if self.counting || !self.pending.is_empty() {
@@ -1600,17 +2176,26 @@ impl ClipboardView {
                     });
                     return;
                 };
+                let redacted = self.is_sensitive_redacted(&row);
+                let text_like = is_text_like(&row.kind);
+                if !redacted && text_like {
+                    self.ensure_preview_stats(&row);
+                } else {
+                    self.preview_stats = None;
+                }
                 let color = (row.kind == "text")
                     .then(|| parse_color(&row.content))
                     .flatten();
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-                    kind_badge(ui, &row.kind, color);
+                    kind_badge(ui, &row, color);
                     let mut meta_parts = Vec::new();
                     if let Some(source) = &row.source {
                         meta_parts.push(source.clone());
                     }
-                    if let Some(size) = metadata(&row) {
+                    if (!text_like || redacted)
+                        && let Some(size) = metadata(&row)
+                    {
                         meta_parts.push(size);
                     }
                     if let Some(time) = row.created_at.as_deref().and_then(local_time_label) {
@@ -1620,6 +2205,10 @@ impl ClipboardView {
                         ui.label(theme::muted(meta_parts.join(" · ")));
                     }
                 });
+                if let Some(cached) = &self.preview_stats {
+                    ui.add_space(4.0);
+                    ui.label(theme::muted(cached.label.as_str()));
+                }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
@@ -1694,6 +2283,78 @@ impl ClipboardView {
                     {
                         self.action(&row, "note", false);
                     }
+                    if row.kind == "image" && !self.is_sensitive_redacted(&row) {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if ui
+                                .add(theme::small_button("打开").min_size(egui::vec2(0.0, 24.0)))
+                                .on_hover_text("用系统默认程序打开原件")
+                                .clicked()
+                            {
+                                self.action(&row, "openFile", false);
+                            }
+                            if ui
+                                .add(theme::small_button("原文件").min_size(egui::vec2(0.0, 24.0)))
+                                .on_hover_text("复制图片原文件到剪贴板")
+                                .clicked()
+                            {
+                                self.action(&row, "copyFile", false);
+                            }
+                        });
+                    }
+
+                    if !redacted && text_like {
+                        let text_menu_id = ui.make_persistent_id(("preview-text-actions", &row.id));
+                        let text_menu_open = ui.memory(|memory| memory.is_popup_open(text_menu_id));
+                        let text_menu_btn = ui
+                            .add(
+                                theme::IconButton::new(
+                                    if text_menu_open {
+                                        theme::ButtonKind::ChipSelected
+                                    } else {
+                                        theme::ButtonKind::Small
+                                    },
+                                    "纯文本",
+                                )
+                                .icon(IconKind::ChevronDown)
+                                .min_size(egui::vec2(0.0, 24.0)),
+                            )
+                            .on_hover_text("纯文本复制与空白处理（仅影响本次复制）");
+                        if text_menu_btn.clicked() {
+                            ui.memory_mut(|memory| memory.toggle_popup(text_menu_id));
+                        }
+                        egui::popup_below_widget(
+                            ui,
+                            text_menu_id,
+                            &text_menu_btn,
+                            egui::PopupCloseBehavior::CloseOnClickOutside,
+                            |ui| {
+                                ui.set_min_width(148.0);
+                                if matches!(row.kind.as_str(), "html" | "rtf")
+                                    && ui.button("仅复制无格式文本").clicked()
+                                {
+                                    self.action(&row, "copyPlain", false);
+                                    ui.memory_mut(|memory| memory.close_popup());
+                                }
+                                if ui
+                                    .button("清理多余空白并复制")
+                                    .on_hover_text("保留段落，仅影响本次复制")
+                                    .clicked()
+                                {
+                                    self.action(&row, "copyClean", false);
+                                    ui.memory_mut(|memory| memory.close_popup());
+                                }
+                                if ui
+                                    .button("合并为单行并复制")
+                                    .on_hover_text("连续空白换一个空格，仅影响本次复制")
+                                    .clicked()
+                                {
+                                    self.action(&row, "copySingleLine", false);
+                                    ui.memory_mut(|memory| memory.close_popup());
+                                }
+                            },
+                        );
+                    }
                 });
                 let group_names = self.row_group_names(&row);
                 if !group_names.is_empty() {
@@ -1721,7 +2382,6 @@ impl ClipboardView {
                     theme::stroke(1.0, theme::NAV_DIVIDER),
                 );
                 ui.add_space(8.0);
-                let redacted = self.is_sensitive_redacted(&row);
                 if redacted {
                     theme::callout(ui, theme::Tone::Warning, tr("clipboard.sensitive"));
                     ui.add_space(8.0);
@@ -1732,8 +2392,13 @@ impl ClipboardView {
                         self.reveal_sensitive_for = Some(row.id.clone());
                     }
                 } else {
-                    let buttons_height = 34.0;
-                    let pin = !row.is_sensitive && matches!(row.kind.as_str(), "image" | "text");
+                    let stats_truncated = self
+                        .preview_stats
+                        .as_ref()
+                        .is_some_and(|cached| cached.stats.truncated);
+                    let can_collage = can_collage_row(&row);
+                    let buttons_height = if can_collage { 70.0 } else { 34.0 };
+                    let pin = !row.is_sensitive && (row.kind == "image" || text_like);
                     let buttons = egui::Rect::from_min_size(
                         egui::pos2(
                             ui.min_rect().left(),
@@ -1743,45 +2408,65 @@ impl ClipboardView {
                     );
                     let reserve_actions = buttons.top() >= ui.cursor().top() + 45.0;
                     if reserve_actions {
-                        let mut bar = ui.new_child(
-                            egui::UiBuilder::new()
-                                .max_rect(buttons)
-                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                        );
-                        bar.spacing_mut().item_spacing.x = 6.0;
-                        let has_room = pin && buttons.width() >= 222.0;
                         let copied = self.copied_feedback.as_ref().is_some_and(|(id, t)| {
                             *id == row.id && t.elapsed() < Duration::from_secs(1)
                         });
-                        let main_width =
-                            (buttons.width() - if has_room { 156.0 } else { 84.0 }).max(66.0);
-                        if bar
-                            .add(
-                                theme::primary_button("粘贴")
-                                    .icon(IconKind::Clipboard)
-                                    .min_size(egui::vec2(main_width, 32.0)),
-                            )
-                            .on_hover_text("粘贴到之前的窗口 (Enter)")
-                            .clicked()
-                        {
-                            self.action(&row, "paste", false);
-                        }
-                        if bar
-                            .add(
-                                theme::secondary_button("复制")
-                                    .icon(if copied {
-                                        IconKind::Check
-                                    } else {
-                                        IconKind::Copy
-                                    })
-                                    .min_size(egui::vec2(70.0, 32.0)),
-                            )
-                            .clicked()
-                        {
-                            self.action(&row, "copy", false);
-                        }
-                        if has_room
-                            && bar
+                        if can_collage {
+                            let top_row = egui::Rect::from_min_size(
+                                buttons.min,
+                                egui::vec2(buttons.width(), 32.0),
+                            );
+                            let mut bar = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(top_row)
+                                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            );
+                            bar.spacing_mut().item_spacing.x = 6.0;
+                            let main_width = (top_row.width() - 76.0).max(66.0);
+                            if bar
+                                .add(
+                                    theme::primary_button("粘贴")
+                                        .icon(IconKind::Clipboard)
+                                        .min_size(egui::vec2(main_width, 32.0)),
+                                )
+                                .on_hover_text("粘贴到之前的窗口 (Enter)")
+                                .clicked()
+                            {
+                                self.action(&row, "paste", false);
+                            }
+                            if bar
+                                .add(
+                                    theme::secondary_button("复制")
+                                        .icon(if copied {
+                                            IconKind::Check
+                                        } else {
+                                            IconKind::Copy
+                                        })
+                                        .min_size(egui::vec2(70.0, 32.0)),
+                                )
+                                .clicked()
+                            {
+                                self.action(&row, "copy", false);
+                            }
+
+                            let bottom_row = egui::Rect::from_min_size(
+                                egui::pos2(buttons.left(), buttons.top() + 38.0),
+                                egui::vec2(buttons.width(), 32.0),
+                            );
+                            let mut row2 = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(bottom_row)
+                                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            );
+                            row2.spacing_mut().item_spacing.x = 6.0;
+                            let collage_targets = self.collage_targets_for(&row);
+                            let collage_label = if collage_targets.len() > 1 {
+                                format!("加入拼图 ({})", collage_targets.len())
+                            } else {
+                                "加入拼图".to_owned()
+                            };
+                            let collage_width = (bottom_row.width() - 76.0).max(88.0);
+                            if row2
                                 .add(
                                     theme::secondary_button("贴图")
                                         .icon(IconKind::Pin)
@@ -1789,8 +2474,67 @@ impl ClipboardView {
                                 )
                                 .on_hover_text("贴到桌面并保存在贴图历史中")
                                 .clicked()
-                        {
-                            self.emit_action(&row.id, "desktopPin", None, false);
+                            {
+                                self.emit_action(&row.id, "desktopPin", None, false);
+                            }
+                            if row2
+                                .add(
+                                    theme::secondary_button(collage_label)
+                                        .icon(IconKind::Puzzle)
+                                        .min_size(egui::vec2(collage_width, 32.0)),
+                                )
+                                .on_hover_text("直接送入拼图画布，不覆盖剪贴板")
+                                .clicked()
+                            {
+                                self.emit_collage(collage_targets);
+                            }
+                        } else {
+                            let mut bar = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(buttons)
+                                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            );
+                            bar.spacing_mut().item_spacing.x = 6.0;
+                            let has_room = pin && buttons.width() >= 222.0;
+                            let main_width =
+                                (buttons.width() - if has_room { 156.0 } else { 84.0 }).max(66.0);
+                            if bar
+                                .add(
+                                    theme::primary_button("粘贴")
+                                        .icon(IconKind::Clipboard)
+                                        .min_size(egui::vec2(main_width, 32.0)),
+                                )
+                                .on_hover_text("粘贴到之前的窗口 (Enter)")
+                                .clicked()
+                            {
+                                self.action(&row, "paste", false);
+                            }
+                            if bar
+                                .add(
+                                    theme::secondary_button("复制")
+                                        .icon(if copied {
+                                            IconKind::Check
+                                        } else {
+                                            IconKind::Copy
+                                        })
+                                        .min_size(egui::vec2(70.0, 32.0)),
+                                )
+                                .clicked()
+                            {
+                                self.action(&row, "copy", false);
+                            }
+                            if has_room
+                                && bar
+                                    .add(
+                                        theme::secondary_button("贴图")
+                                            .icon(IconKind::Pin)
+                                            .min_size(egui::vec2(70.0, 32.0)),
+                                    )
+                                    .on_hover_text("贴到桌面并保存在贴图历史中")
+                                    .clicked()
+                            {
+                                self.emit_action(&row.id, "desktopPin", None, false);
+                            }
                         }
                     }
                     let content_height = if reserve_actions {
@@ -1819,7 +2563,8 @@ impl ClipboardView {
                                 ui.add_space(8.0);
                             }
                             if row.kind == "image" {
-                                self.image(ui, &row, true, 1200.0);
+                                self.image(ui, &row, true, 1200.0, true);
+                                self.draw_preview_image_tags(ui, &row);
                             } else if row.kind == "files" {
                                 for path in file_paths(&row.content) {
                                     ui.add(
@@ -1832,15 +2577,21 @@ impl ClipboardView {
                                     ui.add_space(4.0);
                                 }
                             } else {
+                                let (excerpt, excerpt_truncated) =
+                                    preview_excerpt(&row.content, PREVIEW_MAX_CHARS);
                                 ui.add(
                                     egui::Label::new(
-                                        egui::RichText::new(&row.content)
-                                            .size(13.5)
-                                            .color(theme::TEXT),
+                                        egui::RichText::new(excerpt).size(13.5).color(theme::TEXT),
                                     )
                                     .wrap()
                                     .selectable(true),
                                 );
+                                if stats_truncated || excerpt_truncated {
+                                    ui.add_space(6.0);
+                                    ui.label(theme::faint(
+                                        "仅展示前段摘要，复制与粘贴仍使用完整原文",
+                                    ));
+                                }
                             }
                             if let Some(note) =
                                 row.note.as_deref().filter(|note| !note.trim().is_empty())
@@ -1870,7 +2621,27 @@ impl ClipboardView {
                 }
             });
     }
+    fn finish_frame(&mut self, context: &Context) -> Vec<PopupCommand> {
+        self.dialogs(context);
+        let modal = self.note_editor.is_some()
+            || self.group_editor.is_some()
+            || self.confirm_delete.is_some()
+            || self.manage_groups;
+        let popup_open = context.memory(|memory| memory.any_popup_open());
+        let hovered_gif = if modal || popup_open {
+            self.frame_hovered_gif = None;
+            None
+        } else {
+            self.frame_hovered_gif.take()
+        };
+        if let Some(images) = &mut self.images {
+            images.sync_hover_gif(context, hovered_gif);
+        }
+        std::mem::take(&mut self.commands)
+    }
+
     pub fn draw(&mut self, context: &Context) -> Vec<PopupCommand> {
+        self.frame_hovered_gif = None;
         if let Some((_, since)) = &self.copied_feedback {
             if since.elapsed() >= Duration::from_secs(1) {
                 self.copied_feedback = None;
@@ -1885,8 +2656,7 @@ impl ClipboardView {
         if self.preview_open {
             self.draw_preview(context);
             if context.screen_rect().width() < 600.0 {
-                self.dialogs(context);
-                return std::mem::take(&mut self.commands);
+                return self.finish_frame(context);
             }
         } else if let Some(images) = &mut self.images {
             images.clear_preview();
@@ -2013,8 +2783,7 @@ impl ClipboardView {
                 });
                 self.scroll_y = drawn.state.offset.y;
             });
-        self.dialogs(context);
-        std::mem::take(&mut self.commands)
+        self.finish_frame(context)
     }
     /// Fixed geometry keeps quick actions and feedback from shifting neighbouring content.
     fn card(
@@ -2032,10 +2801,12 @@ impl ClipboardView {
         let rect = outer.shrink2(egui::vec2(0.0, CARD_GAP * 0.5));
         let is_hovered = ui.rect_contains_pointer(rect);
         let is_selected = index == self.selected;
+        let multi_pos = self.multi_select_position(&row.id);
+        let is_multi_selected = multi_pos.is_some();
         let folder_popup_id = ui.make_persistent_id(("clip-fav-groups", &row.id));
         let folder_popup_open = ui.memory(|memory| memory.is_popup_open(folder_popup_id));
         let show_actions = is_hovered || is_selected || folder_popup_open;
-        let (fill, stroke) = if is_selected {
+        let (fill, stroke) = if is_selected || is_multi_selected {
             (
                 theme::CARD_SELECTED,
                 theme::stroke(1.0, theme::ACCENT_LIGHT),
@@ -2050,7 +2821,7 @@ impl ClipboardView {
         };
         ui.painter()
             .rect(rect, 8, fill, stroke, egui::StrokeKind::Inside);
-        if is_selected {
+        if is_selected || is_multi_selected {
             let accent_bar = egui::Rect::from_min_max(
                 egui::pos2(rect.left() + 1.0, rect.top() + 8.0),
                 egui::pos2(rect.left() + 3.5, rect.bottom() - 8.0),
@@ -2217,7 +2988,18 @@ impl ClipboardView {
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
         meta.set_clip_rect(meta_rect.intersect(ui.clip_rect()));
-        kind_badge(&mut meta, &row.kind, color);
+        kind_badge(&mut meta, row, color);
+        if let Some(pos) = multi_pos {
+            theme::badge(
+                &mut meta,
+                format!("已选 {}", pos + 1),
+                11.0,
+                theme::ACCENT_LIGHT,
+                theme::ACCENT_SOFT,
+                egui::vec2(5.0, 1.0),
+                4,
+            );
+        }
         let mut details = Vec::new();
         if let Some(source) = &row.source {
             details.push(source.clone());
@@ -2254,7 +3036,7 @@ impl ClipboardView {
             let max_height = (self.config.display.image_max_height as f32)
                 .clamp(96.0, 110.0)
                 .min(content_body_height);
-            self.image(&mut card, row, false, max_height);
+            self.image(&mut card, row, false, max_height, is_hovered);
         } else {
             let swatch_size = egui::vec2(40.0, 22.0);
             let text_left = inner.left() + color.map_or(0.0, |_| swatch_size.x + 10.0);
@@ -2329,19 +3111,33 @@ impl ClipboardView {
                 self.commands.push(PopupCommand::FileDrag(paths));
             }
         }
+        let ctrl_image_click = ui.input(|input| input.modifiers.ctrl) && can_collage_row(row);
         if response.clicked() {
             self.selected = index;
             ui.memory_mut(|memory| memory.surrender_focus(egui::Id::new("clipboard-search")));
-            match self.config.content.auto_paste.as_str() {
-                "singleClickPaste" => self.action(row, "paste", false),
-                "singleClickCopy" => self.action(row, "copy", false),
-                _ => {}
+            if ctrl_image_click {
+                self.toggle_multi_select(row);
+            } else {
+                if !ui.input(|input| input.modifiers.ctrl) {
+                    self.multi_selected.clear();
+                }
+                match self.config.content.auto_paste.as_str() {
+                    "singleClickPaste" => self.action(row, "paste", false),
+                    "singleClickCopy" => self.action(row, "copy", false),
+                    _ => {}
+                }
             }
         }
-        if response.double_clicked() && self.config.content.auto_paste == "doubleClickPaste" {
+        if !ctrl_image_click
+            && response.double_clicked()
+            && self.config.content.auto_paste == "doubleClickPaste"
+        {
             self.action(row, "paste", false);
         }
-        if response.double_clicked() && self.config.content.auto_paste == "doubleClickCopy" {
+        if !ctrl_image_click
+            && response.double_clicked()
+            && self.config.content.auto_paste == "doubleClickCopy"
+        {
             self.action(row, "copy", false);
         }
         if response.clicked_by(egui::PointerButton::Middle) {
@@ -2351,7 +3147,23 @@ impl ClipboardView {
             }
         }
         response.context_menu(|ui| {
-            if !row.is_sensitive && matches!(row.kind.as_str(), "text" | "image") {
+            if !row.is_sensitive && (row.kind == "image" || is_text_like(&row.kind)) {
+                if can_collage_row(row) {
+                    let targets = self.collage_targets_for(row);
+                    let label = if targets.len() > 1 {
+                        format!("加入拼图（已选 {} 张）", targets.len())
+                    } else {
+                        "加入拼图".to_owned()
+                    };
+                    if ui
+                        .button(label)
+                        .on_hover_text("直接送入拼图画布，不覆盖剪贴板")
+                        .clicked()
+                    {
+                        self.emit_collage(targets);
+                        ui.close_menu();
+                    }
+                }
                 for (label, action) in [
                     ("钉成便签", "desktopNote"),
                     ("追加到当前便签", "appendNote"),
@@ -2382,6 +3194,7 @@ impl ClipboardView {
                     ui.close_menu();
                 }
             }
+            self.draw_image_tag_context_menu(ui, row);
             ui.separator();
             ui.menu_button("收藏到分组", |ui| {
                 self.draw_favorite_group_picker(ui, &row.id, true);
@@ -2421,6 +3234,8 @@ impl ClipboardView {
             }
         }
         let modal = self.note_editor.is_some()
+            || self.tag_confirm.is_some()
+            || self.tag_editor.is_some()
             || self.group_editor.is_some()
             || self.confirm_delete.is_some()
             || self.manage_groups;
@@ -2450,11 +3265,15 @@ impl ClipboardView {
                 context.memory_mut(|memory| memory.close_popup());
             } else if modal {
                 self.note_editor = None;
+                self.tag_confirm = None;
+                self.tag_editor = None;
                 self.group_editor = None;
                 self.confirm_delete = None;
                 self.manage_groups = false;
             } else if self.preview_open {
                 self.set_preview_open(false);
+            } else if !self.multi_selected.is_empty() {
+                self.multi_selected.clear();
             } else {
                 self.commands.push(PopupCommand::Hide);
             }
@@ -2493,7 +3312,14 @@ impl ClipboardView {
             }
         }
     }
-    fn image(&mut self, ui: &mut egui::Ui, row: &ClipboardRow, preview: bool, max_height: f32) {
+    fn image(
+        &mut self,
+        ui: &mut egui::Ui,
+        row: &ClipboardRow,
+        preview: bool,
+        max_height: f32,
+        play_on_hover: bool,
+    ) {
         let Some(path) = &row.image_path else {
             ui.label(tr("clipboard.image_unavailable"));
             return;
@@ -2511,22 +3337,46 @@ impl ClipboardView {
                 }
             }
         }
-        if let Some(texture) = self
+        let is_gif = is_gif_path(path);
+        let static_texture = self
             .images
             .as_mut()
-            .and_then(|images| images.texture(ui.ctx(), path, preview))
-        {
+            .and_then(|images| images.texture(ui.ctx(), path, preview));
+        let animated_texture = if is_gif && play_on_hover {
+            self.images
+                .as_mut()
+                .and_then(|images| images.gif_texture(ui.ctx(), path, preview))
+        } else {
+            None
+        };
+        if let Some(texture) = animated_texture.or(static_texture) {
             let size = texture.size_vec2();
             let factor = (ui.available_width() / size.x)
                 .min(max_height.max(1.0) / size.y)
                 .min(1.0);
-            ui.add(
-                egui::Image::new((texture.id(), size * factor)).corner_radius(if preview {
-                    8
-                } else {
-                    6
-                }),
-            );
+            let widget = egui::Image::new((texture.id(), size * factor))
+                .corner_radius(if preview { 8 } else { 6 });
+            if preview {
+                let response = ui.add(widget.sense(egui::Sense::drag()));
+                if response.drag_started() {
+                    self.commands
+                        .push(PopupCommand::FileDrag(vec![path.clone()]));
+                }
+                if is_gif && play_on_hover && response.hovered() {
+                    self.frame_hovered_gif = Some(GifTarget {
+                        path: path.clone(),
+                        preview: true,
+                    });
+                }
+            } else {
+                ui.add(widget);
+                if is_gif && play_on_hover {
+                    self.frame_hovered_gif = Some(GifTarget {
+                        path: path.clone(),
+                        preview: false,
+                    });
+                }
+            }
         } else {
             let failed = self
                 .images
@@ -2677,6 +3527,7 @@ impl ClipboardView {
                 });
             self.group_editor = if close { None } else { Some((id, name)) };
         }
+        self.draw_image_tag_dialogs(context);
     }
 }
 fn file_paths(content: &str) -> Vec<String> {
@@ -2759,11 +3610,13 @@ fn truncate_label(text: &str, max_chars: usize) -> String {
     }
 }
 
-fn kind_badge(ui: &mut egui::Ui, kind: &str, color: Option<egui::Color32>) {
-    let (text, fg, bg) = match (kind, color) {
+fn kind_badge(ui: &mut egui::Ui, row: &ClipboardRow, color: Option<egui::Color32>) {
+    let is_gif = row.kind == "image" && row.image_path.as_deref().is_some_and(is_gif_path);
+    let (text, fg, bg) = match (row.kind.as_str(), color) {
         (_, Some(_)) => (tr("clipboard.kind_color"), theme::TEXT, theme::TOOL_CHIP),
         ("html", _) => ("HTML".to_owned(), theme::PURPLE, theme::PURPLE_BG),
         ("rtf", _) => ("RTF".to_owned(), theme::PURPLE, theme::PURPLE_BG),
+        ("image", _) if is_gif => ("GIF".to_owned(), theme::GREEN, theme::GREEN_BG),
         ("image", _) => (
             tr("clipboard.category.image"),
             theme::GREEN,
@@ -2791,11 +3644,17 @@ fn metadata(row: &ClipboardRow) -> Option<String> {
             tr("clipboard.file_unit")
         )),
         "image" => row.size.map(crate::treemap::bytes),
-        _ => Some(format!(
-            "{} {}",
-            row.content.chars().count(),
-            tr("clipboard.char_unit")
-        )),
+        _ => {
+            if let Some(full_bytes) = row.size.filter(|&bytes| bytes as usize > row.content.len()) {
+                Some(crate::treemap::bytes(full_bytes))
+            } else {
+                Some(format!(
+                    "{} {}",
+                    row.content.chars().count(),
+                    tr("clipboard.char_unit")
+                ))
+            }
+        }
     }
 }
 
@@ -2874,9 +3733,18 @@ fn local_time_label(created_at: &str) -> Option<String> {
     )
 }
 
+fn can_collage_row(row: &ClipboardRow) -> bool {
+    !row.is_sensitive && row.kind == "image" && row.image_path.is_some()
+}
+
 fn context_actions(row: &ClipboardRow) -> Vec<(&'static str, String)> {
     let mut actions = match row.kind.as_str() {
-        "image" => vec![("preview", "查看大图"), ("reveal", "打开图片所在文件夹")],
+        "image" => vec![
+            ("preview", "查看大图"),
+            ("copyFile", "复制原文件"),
+            ("openFile", "打开原件"),
+            ("reveal", "打开图片所在文件夹"),
+        ],
         "files" => vec![
             ("reveal", "打开文件所在文件夹"),
             ("copyPlain", "复制文件路径"),
@@ -2884,7 +3752,7 @@ fn context_actions(row: &ClipboardRow) -> Vec<(&'static str, String)> {
         "text" | "html" | "rtf" => vec![("preview", "查看完整内容")],
         _ => Vec::new(),
     };
-    if matches!(row.kind.as_str(), "text" | "html" | "rtf")
+    if is_text_like(&row.kind)
         && (row.content.trim_start().starts_with("https://")
             || row.content.trim_start().starts_with("http://"))
     {
@@ -2892,6 +3760,10 @@ fn context_actions(row: &ClipboardRow) -> Vec<(&'static str, String)> {
     }
     if matches!(row.kind.as_str(), "html" | "rtf") {
         actions.push(("copyPlain", "仅复制无格式文本"));
+    }
+    if is_text_like(&row.kind) {
+        actions.push(("copyClean", "清理多余空白并复制"));
+        actions.push(("copySingleLine", "合并为单行并复制"));
     }
     actions.push(("note", "编辑备注"));
     actions
@@ -2986,6 +3858,7 @@ mod tests {
             content: "example".into(),
             summary: None,
             note: None,
+            image_tags: None,
             is_sensitive: false,
             is_favorite: false,
             is_pinned: false,
@@ -3364,7 +4237,10 @@ mod tests {
                 .map(|(key, _)| key)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(keys(&row("image", "image")), ["preview", "reveal", "note"]);
+        assert_eq!(
+            keys(&row("image", "image")),
+            ["preview", "copyFile", "openFile", "reveal", "note"]
+        );
         assert_eq!(
             keys(&row("files", "files")),
             ["reveal", "copyPlain", "note"]
@@ -3375,9 +4251,15 @@ mod tests {
             assert_eq!(
                 keys(&item),
                 if rich {
-                    vec!["preview", "copyPlain", "note"]
+                    vec![
+                        "preview",
+                        "copyPlain",
+                        "copyClean",
+                        "copySingleLine",
+                        "note",
+                    ]
                 } else {
-                    vec!["preview", "note"]
+                    vec!["preview", "copyClean", "copySingleLine", "note"]
                 }
             );
             for url in ["https://example.com", "http://example.com"] {
@@ -3385,9 +4267,16 @@ mod tests {
                 assert_eq!(
                     keys(&item),
                     if rich {
-                        vec!["preview", "openLink", "copyPlain", "note"]
+                        vec![
+                            "preview",
+                            "openLink",
+                            "copyPlain",
+                            "copyClean",
+                            "copySingleLine",
+                            "note",
+                        ]
                     } else {
-                        vec!["preview", "openLink", "note"]
+                        vec!["preview", "openLink", "copyClean", "copySingleLine", "note"]
                     }
                 );
             }
@@ -4242,5 +5131,294 @@ mod tests {
         let worker = view.images.as_mut().unwrap().worker.take().unwrap();
         view.images = None;
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn collage_multi_select_tracks_only_unredacted_images_and_emits_ordered_batch() {
+        let context = Context::default();
+        let mut img1 = row("10", "image");
+        img1.image_path = Some(PathBuf::from("a.png"));
+        let mut img2 = row("20", "image");
+        img2.image_path = Some(PathBuf::from("b.png"));
+        let mut img3 = row("30", "image");
+        img3.image_path = Some(PathBuf::from("c.png"));
+        let mut secret_img = row("40", "image");
+        secret_img.is_sensitive = true;
+        secret_img.image_path = Some(PathBuf::from("secret.png"));
+        let text = row("50", "text");
+        let missing_path_img = row("60", "image");
+
+        let mut view = ClipboardView::with_rows(
+            ClipboardConfig::default(),
+            vec![
+                img1.clone(),
+                text.clone(),
+                img2.clone(),
+                img3.clone(),
+                secret_img.clone(),
+                missing_path_img.clone(),
+            ],
+            vec![],
+            0,
+        );
+
+        // Only non-sensitive image rows with a local image path can join collage.
+        assert!(view.toggle_multi_select(&img2));
+        assert!(view.toggle_multi_select(&img1));
+        assert!(!view.toggle_multi_select(&text));
+        assert!(!view.toggle_multi_select(&secret_img));
+        assert!(!view.toggle_multi_select(&missing_path_img));
+        assert_eq!(view.multi_selected, vec!["20".to_owned(), "10".to_owned()]);
+
+        // Right-clicking/previewing a selected image targets the whole selection in order;
+        // an unselected image targets only itself.
+        assert_eq!(
+            view.collage_targets_for(&img1),
+            vec!["20".to_owned(), "10".to_owned()]
+        );
+        assert_eq!(view.collage_targets_for(&img3), vec!["30".to_owned()]);
+        assert!(view.collage_targets_for(&text).is_empty());
+        assert!(view.collage_targets_for(&secret_img).is_empty());
+
+        // Header multi-select bar and expanded preview both draw cleanly.
+        view.selected = 0;
+        view.set_preview_open(true);
+        draw_frame(&mut view, &context, 720.0);
+
+        // Escape closes preview first, then clears multi-selection, then hides popup.
+        let cmds = draw_with_events(&mut view, &context, 720.0, vec![key_event(Key::Escape)]);
+        assert!(!view.preview_open);
+        assert_eq!(view.multi_selected, vec!["20".to_owned(), "10".to_owned()]);
+        assert!(!cmds.iter().any(|c| matches!(c, PopupCommand::Hide)));
+
+        let cmds = draw_with_events(&mut view, &context, 420.0, vec![key_event(Key::Escape)]);
+        assert!(view.multi_selected.is_empty());
+        assert!(!cmds.iter().any(|c| matches!(c, PopupCommand::Hide)));
+
+        let cmds = draw_with_events(&mut view, &context, 420.0, vec![key_event(Key::Escape)]);
+        assert!(cmds.iter().any(|c| matches!(c, PopupCommand::Hide)));
+
+        // Re-select, toggle one off, then emit collage batch and verify payload & clear.
+        assert!(view.toggle_multi_select(&img1));
+        assert!(view.toggle_multi_select(&img2));
+        assert!(view.toggle_multi_select(&img3));
+        assert!(view.toggle_multi_select(&img2));
+        let targets = view.collage_targets_for(&img3);
+        assert_eq!(targets, vec!["10".to_owned(), "30".to_owned()]);
+        view.emit_collage(targets);
+        assert!(view.multi_selected.is_empty());
+        assert!(view.commands.iter().any(|cmd| matches!(
+            cmd,
+            PopupCommand::Event(ClipboardPopupEvent::Action {
+                id,
+                action,
+                value,
+                confirmed: false,
+            }) if id == "10" && action == "addToCollage" && value.as_deref() == Some("10,30")
+        )));
+    }
+
+    #[test]
+    fn gif_decodes_only_on_hover_advances_frames_and_stops_when_hover_leaves() {
+        use image::{Delay, Frame, Rgba, RgbaImage, codecs::gif::GifEncoder};
+
+        let dir = std::env::temp_dir().join(format!(
+            "orbment-ui-gif-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gif_path = dir.join("animated.gif");
+        {
+            let mut bytes = Vec::new();
+            {
+                let mut encoder = GifEncoder::new(&mut bytes);
+                let f1 = RgbaImage::from_pixel(6, 4, Rgba([220, 40, 40, 255]));
+                let f2 = RgbaImage::from_pixel(6, 4, Rgba([40, 200, 90, 255]));
+                encoder
+                    .encode_frame(Frame::from_parts(
+                        f1,
+                        0,
+                        0,
+                        Delay::from_numer_denom_ms(40, 1),
+                    ))
+                    .unwrap();
+                encoder
+                    .encode_frame(Frame::from_parts(
+                        f2,
+                        0,
+                        0,
+                        Delay::from_numer_denom_ms(40, 1),
+                    ))
+                    .unwrap();
+            }
+            std::fs::write(&gif_path, bytes).unwrap();
+        }
+        let static_gif_path = dir.join("single.gif");
+        {
+            let mut bytes = Vec::new();
+            {
+                let mut encoder = GifEncoder::new(&mut bytes);
+                let f1 = RgbaImage::from_pixel(4, 4, Rgba([30, 60, 200, 255]));
+                encoder
+                    .encode_frame(Frame::from_parts(
+                        f1,
+                        0,
+                        0,
+                        Delay::from_numer_denom_ms(40, 1),
+                    ))
+                    .unwrap();
+            }
+            std::fs::write(&static_gif_path, bytes).unwrap();
+        }
+
+        // Static thumbnail decoding handles GIF without starting animation.
+        let thumb = decode_image(&gif_path, false).unwrap();
+        assert_eq!(thumb.size, [6, 4]);
+
+        let context = Context::default();
+        let gif_decodes = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&gif_decodes);
+        let mut images = Images::with_decoders(
+            context.clone(),
+            ImageLimits::default(),
+            decode_image,
+            move |path, preview, active| {
+                counter.fetch_add(1, Ordering::Relaxed);
+                decode_gif_frames(path, preview, active)
+            },
+        )
+        .unwrap();
+
+        // Requesting thumbnail alone never triggers multi-frame GIF decode.
+        let _ = wait_for_texture(&mut images, &context, &gif_path, false);
+        assert_eq!(gif_decodes.load(Ordering::Relaxed), 0);
+        assert!(images.gif_playback.is_none());
+
+        // Hover starts on-demand multi-frame decoding and playback.
+        let target = GifTarget {
+            path: gif_path.clone(),
+            preview: false,
+        };
+        images.sync_hover_gif(&context, Some(target.clone()));
+        wait_until(|| {
+            images.drain_gif_result(&context);
+            images.gif_playback.is_some()
+        });
+        assert_eq!(gif_decodes.load(Ordering::Relaxed), 1);
+        assert_eq!(images.gif_playback.as_ref().unwrap().frames.len(), 2);
+        assert!(images.gif_texture(&context, &gif_path, false).is_some());
+
+        // Advancing past frame delay switches to frame 1 in place.
+        images.gif_playback.as_mut().unwrap().next_frame_at =
+            Instant::now() - Duration::from_millis(1);
+        assert!(images.gif_texture(&context, &gif_path, false).is_some());
+        assert_eq!(images.gif_playback.as_ref().unwrap().current, 1);
+
+        // Leaving hover immediately stops playback and frees decoded frames.
+        images.sync_hover_gif(&context, None);
+        assert!(images.gif_playback.is_none());
+        assert!(images.queue.lock().active_gif.is_none());
+        assert!(images.gif_texture(&context, &gif_path, false).is_none());
+
+        // Single-frame GIF is recorded as static and does not keep re-decoding on hover.
+        let static_target = GifTarget {
+            path: static_gif_path.clone(),
+            preview: false,
+        };
+        images.sync_hover_gif(&context, Some(static_target.clone()));
+        wait_until(|| {
+            images.drain_gif_result(&context);
+            images.static_gifs.contains(&static_gif_path)
+        });
+        let after_static = gif_decodes.load(Ordering::Relaxed);
+        images.sync_hover_gif(&context, Some(static_target));
+        assert!(images.gif_playback.is_none());
+        assert_eq!(gif_decodes.load(Ordering::Relaxed), after_static);
+
+        let worker = images.worker.take().unwrap();
+        drop(images);
+        worker.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn text_preview_stats_estimate_locally_and_cache_across_frames() {
+        assert_eq!(
+            TextStats::estimate("", None),
+            TextStats {
+                chars: 0,
+                bytes: 0,
+                approx_tokens: 0,
+                truncated: false,
+            }
+        );
+        let mixed = TextStats::estimate("你好 Rust!", None);
+        assert_eq!(mixed.chars, 8);
+        assert_eq!(mixed.bytes, "你好 Rust!".len() as u64);
+        assert_eq!(mixed.approx_tokens, 4);
+        assert!(!mixed.truncated);
+
+        let scaled = TextStats::estimate(&"a".repeat(100), Some(1000));
+        assert_eq!(scaled.chars, 1000);
+        assert_eq!(scaled.bytes, 1000);
+        assert_eq!(scaled.approx_tokens, 250);
+        assert!(scaled.truncated);
+
+        let context = Context::default();
+        let mut config = ClipboardConfig::default();
+        config.sensitive.redact_secrets = true;
+        let mut first = row("1", "text");
+        first.content = "第一条测试内容 hello world".into();
+        let mut second = row("2", "html");
+        second.content = "第二条富文本".into();
+        let mut secret = row("3", "text");
+        secret.content = "api_key=synthetic_123456".into();
+        secret.is_sensitive = true;
+
+        let mut view = ClipboardView::with_rows(config, vec![first, second, secret], vec![], 0)
+            .with_preview_open(true);
+        draw_frame(&mut view, &context, 720.0);
+        draw_frame(&mut view, &context, 720.0);
+        draw_frame(&mut view, &context, 720.0);
+        assert_eq!(view.preview_stats_computes, 1);
+        assert!(view.preview_stats.is_some());
+
+        // Transform copy actions emit without refreshing or discarding rows.
+        let target = view.rows[&1].clone();
+        view.action(&target, "copyClean", false);
+        view.action(&target, "copySingleLine", false);
+        assert!(view.commands.iter().any(|c| matches!(
+            c,
+            PopupCommand::Event(ClipboardPopupEvent::Action { id, action, .. })
+                if id == "2" && action == "copyClean"
+        )));
+        assert!(view.commands.iter().any(|c| matches!(
+            c,
+            PopupCommand::Event(ClipboardPopupEvent::Action { id, action, .. })
+                if id == "2" && action == "copySingleLine"
+        )));
+
+        // Switching selection recomputes once; redacted sensitive rows clear cached stats.
+        view.selected = 1;
+        draw_frame(&mut view, &context, 720.0);
+        draw_frame(&mut view, &context, 720.0);
+        assert_eq!(view.preview_stats_computes, 2);
+
+        view.selected = 2;
+        draw_frame(&mut view, &context, 720.0);
+        assert!(view.preview_stats.is_none());
+        assert_eq!(view.preview_stats_computes, 2);
+
+        view.reveal_sensitive_for = Some("3".into());
+        draw_frame(&mut view, &context, 720.0);
+        assert!(view.preview_stats.is_some());
+        assert_eq!(view.preview_stats_computes, 3);
+
+        view.set_preview_open(false);
+        assert!(view.preview_stats.is_none());
     }
 }

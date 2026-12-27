@@ -337,6 +337,7 @@ fn sample_clipboard_rows() -> Result<Vec<ClipboardRow>> {
         content: content.into(),
         summary: None,
         note: None,
+        image_tags: None,
         is_sensitive: false,
         is_favorite: false,
         is_pinned: false,

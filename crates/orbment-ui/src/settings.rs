@@ -1,3 +1,5 @@
+mod image_tags;
+
 use crate::{
     main_host::SettingsEvent,
     theme::{self, IconKind, Tone},
@@ -203,6 +205,14 @@ fn form_tabs(module: &str) -> &'static [FormTab] {
                             "capture.max_image_mb",
                             "capture.image_ocr",
                             "capture.order",
+                        ],
+                    ),
+                    (
+                        "图片智能打标",
+                        &[
+                            "image_tags.mode",
+                            "image_tags.daily_limit",
+                            "image_tags.model",
                         ],
                     ),
                     (
@@ -3084,6 +3094,10 @@ impl SettingsView {
         if fields.is_empty() {
             return false;
         }
+        if module == "clipboard" && title == "图片智能打标" {
+            self.draw_clipboard_image_tags_group(ui, &fields, events);
+            return true;
+        }
         theme::section_card(ui, Some(title), |ui| {
             for field in fields {
                 self.draw_form_field(ui, module, field, events);
@@ -4541,6 +4555,11 @@ fn object_title(path: &str, key: &str) -> String {
 }
 
 fn label(key: &str) -> String {
+    match key {
+        "image_tags" => return "图片智能打标".into(),
+        "daily_limit" => return "每日请求上限（0 表示禁用）".into(),
+        _ => {}
+    }
     let key = if key == "family_drafts" {
         "families"
     } else {

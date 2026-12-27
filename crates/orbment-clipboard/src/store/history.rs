@@ -1,5 +1,5 @@
 //! Read-only external history. Never serialize ClipboardItem or load raw payloads.
-use super::{ClipboardStore, ITEMS, query_filter};
+use super::{ClipboardStore, ITEMS, LongTextSearchState, query_filter};
 use crate::ClipboardQuery;
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, SecondsFormat, TimeZone};
@@ -17,7 +17,7 @@ const VISIBLE: &str = "i.is_sensitive=0 AND likely(i.kind IN ('text','files','im
           LEFT JOIN clipboard_groups g ON g.id=fg.group_id
           WHERE fg.item_seq=i.seq AND coalesce(g.is_hidden,1)<>0)";
 const FIELDS: &str = "i.id,i.kind,i.sub_kind,i.created_at,i.is_favorite,a.name,
-    i.source_app_id,a.bundle_or_exe,i.content,i.search_text,i.note,i.summary";
+    i.source_app_id,a.bundle_or_exe,i.content,i.search_text,i.note,i.summary,t.tags_text";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -77,10 +77,21 @@ impl ClipboardStore {
             text.chars().count() <= 512 && !text.contains('\0'),
             "Invalid query"
         );
-        let (mut filter, mut values) = query_filter(&ClipboardQuery {
-            text,
-            ..Default::default()
-        });
+        // Sort only sequence numbers and dates. Do not copy large bodies into
+        // a temporary sort table. All statements share a single read snapshot.
+        let conn = self.read_connection()?;
+        let long_text = if text.is_empty() {
+            LongTextSearchState::IndexedOnly
+        } else {
+            self.long_text_search_state(&conn)?
+        };
+        let (mut filter, mut values) = query_filter(
+            &ClipboardQuery {
+                text,
+                ..Default::default()
+            },
+            long_text,
+        );
         if let Some(source) = search.source_app {
             ensure!(
                 !source.trim().is_empty()
@@ -119,9 +130,6 @@ impl ClipboardStore {
             values.push(Value::Text(end));
         }
 
-        // Sort only sequence numbers and dates. Do not copy large bodies into
-        // a temporary sort table. Both statements share a single read snapshot.
-        let conn = self.read_connection()?;
         let mut candidates = conn.prepare_cached(&format!(
             "SELECT i.seq FROM {ITEMS} WHERE {VISIBLE} AND {filter}
              ORDER BY i.created_at DESC,i.seq DESC"
@@ -186,13 +194,14 @@ impl ClipboardStore {
         }
         // Imported items and editable notes can predate current secret detection.
         // Scan full fields before slicing a page or a short preview.
-        for index in [0, 2, 3, 5, 8, 9, 10, 11] {
+        for index in [0, 2, 3, 5, 8, 9, 10, 11, 12] {
             if is_sensitive_for_export(field(index)?) {
                 return Ok(None);
             }
         }
         let kind = field(1)?;
         let subtype = field(2)?;
+        // Tags participate in search and privacy filtering, not the MCP payload.
         let content = if kind == "image" {
             field(9)?
         } else {
@@ -496,6 +505,145 @@ mod tests {
             store.history_get(json!({"history_id": mixed_fav_id}))?["history_id"],
             mixed_fav_id
         );
+
+        drop(store);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn history_search_covers_long_text_tail_and_boundary_while_staying_read_only_and_private()
+    -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("orbment-history-long-{}", Uuid::new_v4()));
+        let mut config = ClipboardConfig::default();
+        config.filters.excluded_app_ids.push("blocked.exe".into());
+
+        let mut safe_body = "a".repeat(orbment_core::clipboard_content::SEARCH_TEXT_LIMIT - 6);
+        safe_body.push_str("MCP_CROSS_SEAM");
+        safe_body.push_str(&"b".repeat(8_000));
+        safe_body.push_str("MCP_TAIL_OK 尾");
+
+        let mut secret_tail = "s".repeat(orbment_core::clipboard_content::SEARCH_TEXT_LIMIT + 1000);
+        secret_tail.push_str("MCP_TAIL_OK Bearer synthetic_secret_999999");
+
+        let mut hidden_body = "h".repeat(orbment_core::clipboard_content::SEARCH_TEXT_LIMIT + 1000);
+        hidden_body.push_str("MCP_TAIL_OK");
+
+        // Pre-populate legacy rows before ClipboardStore::open so backfill has not run yet.
+        {
+            let conn = orbment_core::db::open(&dir)?;
+            conn.execute_batch(
+                "INSERT INTO clipboard_groups(id,name,icon,is_hidden,created_at,updated_at)
+                   VALUES ('hidden','Hidden','',1,'','');
+                 INSERT INTO clipboard_apps(id,name,bundle_or_exe,created_at,updated_at) VALUES
+                   ('ok','Editor','editor.exe','',''),
+                   ('excluded','Blocked','blocked.exe','','');",
+            )?;
+            for (id, body, group_id, app_id) in [
+                ("legacy-safe", safe_body.as_str(), None, "ok"),
+                ("legacy-secret", secret_tail.as_str(), None, "ok"),
+                ("legacy-hidden", hidden_body.as_str(), Some("hidden"), "ok"),
+                ("legacy-excluded", hidden_body.as_str(), None, "excluded"),
+            ] {
+                conn.execute(
+                    "INSERT INTO clipboard_items(id,kind,sub_kind,content,search_text,content_hash,created_at,updated_at,source_app_id,group_id)
+                     VALUES(?1,'text','plain',?2,?3,?1,'2025-01-01T00:00:00.000Z','2025-01-01T00:00:00.000Z',?4,?5)",
+                    params![
+                        id,
+                        body,
+                        orbment_core::clipboard_content::truncate_search_text(body),
+                        app_id,
+                        group_id
+                    ],
+                )?;
+            }
+        }
+
+        let store = ClipboardStore::open(&dir, &config)?;
+        assert!(!store.is_long_text_backfill_done());
+        let changes = store.write_connection()?.total_changes();
+        for term in ["MCP_CROSS_SEAM", "MCP_TAIL_OK", "尾"] {
+            let hits = store.history_search(json!({"query": term, "limit": 10}))?;
+            assert_eq!(hits["returned"], 1, "pre-backfill {term}");
+            assert_eq!(hits["items"][0]["history_id"], "legacy-safe");
+            assert_eq!(
+                hits["items"][0]["preview"]
+                    .as_str()
+                    .unwrap()
+                    .chars()
+                    .count(),
+                160
+            );
+        }
+        assert_eq!(store.write_connection()?.total_changes(), changes);
+        assert!(store.read_connection()?.is_readonly(rusqlite::MAIN_DB)?);
+
+        // Complete backfill and verify read-only MCP search matches identically via FTS5.
+        assert!(store.backfill_long_text_batch(32, || false)?.done);
+        let changes_after = store.write_connection()?.total_changes();
+        for term in ["MCP_CROSS_SEAM", "MCP_TAIL_OK", "尾"] {
+            let hits = store.history_search(json!({"query": term, "limit": 10}))?;
+            assert_eq!(hits["returned"], 1, "post-backfill {term}");
+            assert_eq!(hits["items"][0]["history_id"], "legacy-safe");
+        }
+        assert_eq!(store.write_connection()?.total_changes(), changes_after);
+
+        drop(store);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn history_search_matches_image_tags_while_preserving_shape_and_privacy() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("orbment-history-tags-{}", Uuid::new_v4()));
+        let store = ClipboardStore::open(&dir, &ClipboardConfig::default())?;
+        let mut hidden = store.create_group("Hidden Images", "")?;
+        hidden.is_hidden = true;
+        store.save_group(&hidden)?;
+
+        let public_seq = store
+            .save_png_capture(b"public-img-bytes", (20, 20), None)?
+            .unwrap();
+        let (public_content, _) = store.image_tags(public_seq)?.unwrap();
+        store.set_ocr_text(public_seq, &public_content, "summer")?;
+        store.set_image_tags(public_seq, &public_content, "海边 日落 帆船")?;
+        let public_id = store.get(public_seq)?.unwrap().id;
+
+        let hidden_seq = store
+            .save_png_capture(b"hidden-img-bytes", (20, 20), None)?
+            .unwrap();
+        let (hidden_content, _) = store.image_tags(hidden_seq)?.unwrap();
+        store.set_group(hidden_seq, Some(&hidden.id))?;
+        store.set_image_tags(hidden_seq, &hidden_content, "海边 隐藏照片")?;
+        let hidden_id = store.get(hidden_seq)?.unwrap().id;
+
+        let secret_seq = store
+            .save_png_capture(b"secret-img-bytes", (20, 20), None)?
+            .unwrap();
+        let (secret_content, _) = store.image_tags(secret_seq)?.unwrap();
+        store.set_image_tags(
+            secret_seq,
+            &secret_content,
+            "海边 password=synthetic_secret_999",
+        )?;
+        let secret_id = store.get(secret_seq)?.unwrap().id;
+
+        let hits = store.history_search(json!({"query": "海边", "limit": 10}))?;
+        assert_eq!(hits["returned"], 1);
+        let hit = &hits["items"][0];
+        assert_eq!(hit["history_id"], public_id);
+        assert_eq!(hit["preview"], "summer");
+        assert!(hit.get("image_tags").is_none());
+        assert!(!hit.to_string().contains(&public_content));
+
+        let detail = store.history_get(json!({"history_id": public_id}))?;
+        assert_eq!(detail["content"], "summer");
+        assert!(detail.get("image_tags").is_none());
+        assert!(!detail.to_string().contains(&public_content));
+
+        for blocked in [hidden_id, secret_id] {
+            assert!(store.history_get(json!({"history_id": blocked})).is_err());
+        }
 
         drop(store);
         std::fs::remove_dir_all(dir)?;

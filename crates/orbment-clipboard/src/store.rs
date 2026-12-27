@@ -1,29 +1,117 @@
 mod history;
+mod image_tags;
 
-use crate::content::{display_text, is_sensitive, truncate_search_text};
+use crate::content::{
+    TextTransform, display_text, html_plain, is_sensitive, rtf_plain, transform_text,
+    truncate_search_text,
+};
 use crate::types::*;
 use anyhow::{Context, Result, ensure};
 use chrono::{Duration, Months, SecondsFormat, Utc};
-use orbment_core::clipboard_content::{content_hash, image_relative_path};
+use orbment_core::clipboard_content::{SEARCH_TEXT_LIMIT, content_hash, image_relative_path};
 use orbment_core::{
     config::{ClipboardConfig, ClipboardDeletePolicy},
     db,
     i18n::tr,
 };
 use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Row, params, params_from_iter, types::Value,
+    Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params, params_from_iter,
+    types::Value,
 };
 use std::{
     collections::{HashMap, HashSet},
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use uuid::Uuid;
 
-const COLUMNS: &str = "i.seq,i.id,i.kind,i.sub_kind,i.group_id,i.source_app_id,i.content,i.raw_payload,i.search_text,i.summary,i.size,i.width,i.height,i.use_count,i.is_favorite,i.is_pinned,i.is_sensitive,i.note,i.created_at,i.updated_at,a.name";
-/// Item rows joined with their source application, which supplies the display name.
-const ITEMS: &str = "clipboard_items i LEFT JOIN clipboard_apps a ON a.id=i.source_app_id";
+const COLUMNS: &str = "i.seq,i.id,i.kind,i.sub_kind,i.group_id,i.source_app_id,i.content,i.raw_payload,i.search_text,i.summary,i.size,i.width,i.height,i.use_count,i.is_favorite,i.is_pinned,i.is_sensitive,i.note,i.created_at,i.updated_at,a.name,t.tags_text";
+/// Item rows joined with their source application and optional image tags.
+const ITEMS: &str = "clipboard_items i LEFT JOIN clipboard_apps a ON a.id=i.source_app_id LEFT JOIN clipboard_image_tags t ON t.item_seq=i.seq";
+
+/// List pages materialize only a short preview of long text; `get()` serves complete bodies.
+const LIST_TEXT_PREVIEW_CHARS: usize = 2048;
+/// Overlap across the 64 KiB seam and between overflow chunks so queries up to 512 chars match.
+const CHUNK_OVERLAP_CHARS: usize = 512;
+/// New bytes advanced per overflow chunk past `SEARCH_TEXT_LIMIT`.
+const CHUNK_STEP_BYTES: usize = 32 * 1024;
+const BACKFILL_MAX_HEAVY_PER_BATCH: usize = 8;
+const BACKFILL_MAX_BYTES_PER_BATCH: usize = 2 * 1024 * 1024;
+const META_BACKFILL_CURSOR: &str = "backfill_cursor";
+const META_BACKFILL_TARGET: &str = "backfill_target";
+const META_BACKFILL_DONE: &str = "backfill_done";
+const META_LAST_KNOWN_SEQ: &str = "last_known_seq";
+const LONG_TEXT_INDEX_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS clipboard_text_chunks (
+    chunk_id INTEGER PRIMARY KEY,
+    item_seq INTEGER NOT NULL REFERENCES clipboard_items(seq) ON DELETE CASCADE,
+    chunk_index INTEGER NOT NULL,
+    chunk_text TEXT NOT NULL,
+    UNIQUE(item_seq, chunk_index)
+);
+CREATE INDEX IF NOT EXISTS idx_clipboard_text_chunks_item
+    ON clipboard_text_chunks(item_seq, chunk_index);
+CREATE VIRTUAL TABLE IF NOT EXISTS clipboard_text_chunks_fts USING fts5(
+    chunk_text,
+    content='clipboard_text_chunks',
+    content_rowid='chunk_id',
+    tokenize='trigram'
+);
+CREATE TRIGGER IF NOT EXISTS trg_clipboard_text_chunks_ai
+AFTER INSERT ON clipboard_text_chunks BEGIN
+    INSERT INTO clipboard_text_chunks_fts(rowid, chunk_text)
+    VALUES (new.chunk_id, new.chunk_text);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_clipboard_text_chunks_ad
+AFTER DELETE ON clipboard_text_chunks BEGIN
+    INSERT INTO clipboard_text_chunks_fts(clipboard_text_chunks_fts, rowid, chunk_text)
+    VALUES ('delete', old.chunk_id, old.chunk_text);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_clipboard_text_chunks_au
+AFTER UPDATE OF chunk_text ON clipboard_text_chunks BEGIN
+    INSERT INTO clipboard_text_chunks_fts(clipboard_text_chunks_fts, rowid, chunk_text)
+    VALUES ('delete', old.chunk_id, old.chunk_text);
+    INSERT INTO clipboard_text_chunks_fts(rowid, chunk_text)
+    VALUES (new.chunk_id, new.chunk_text);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_clipboard_items_chunks_bd
+BEFORE DELETE ON clipboard_items BEGIN
+    DELETE FROM clipboard_text_chunks WHERE item_seq = old.seq;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_clipboard_items_chunks_au
+AFTER UPDATE OF content ON clipboard_items BEGIN
+    DELETE FROM clipboard_text_chunks WHERE item_seq = new.seq;
+END;
+CREATE TABLE IF NOT EXISTS clipboard_text_index_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"#;
+
 type ChangeCallback = Arc<dyn Fn(&str) + Send + Sync>;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BackfillProgress {
+    pub scanned: usize,
+    pub indexed: usize,
+    pub done: bool,
+}
+
+#[derive(Default)]
+struct LongTextIndexState {
+    ready: AtomicBool,
+    backfill_done: AtomicBool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LongTextSearchState {
+    Unavailable,
+    IndexedOnly,
+    WithUnindexedRange { after_seq: i64, max_seq: i64 },
+}
 
 #[derive(Clone)]
 pub struct ClipboardStore {
@@ -32,12 +120,15 @@ pub struct ClipboardStore {
     data_dir: PathBuf,
     config: Arc<ClipboardConfig>,
     on_change: Arc<Mutex<Option<ChangeCallback>>>,
+    index_state: Arc<LongTextIndexState>,
 }
 
 impl ClipboardStore {
     pub fn open(data_dir: &Path, config: &ClipboardConfig) -> Result<Self> {
         config.validate()?;
-        let write_connection = db::open(data_dir)?;
+        let mut write_connection = db::open(data_dir)?;
+        let backfill_done = ensure_long_text_index(&mut write_connection)?;
+        image_tags::ensure_tables(&write_connection)?;
         let read_connection = Self::open_reader(data_dir)?;
         Ok(Self {
             write_connection: Arc::new(Mutex::new(write_connection)),
@@ -45,6 +136,10 @@ impl ClipboardStore {
             data_dir: data_dir.to_owned(),
             config: Arc::new(config.clone()),
             on_change: Arc::new(Mutex::new(None)),
+            index_state: Arc::new(LongTextIndexState {
+                ready: AtomicBool::new(true),
+                backfill_done: AtomicBool::new(backfill_done),
+            }),
         })
     }
 
@@ -157,15 +252,179 @@ impl ClipboardStore {
         self.query_page(query, false)
     }
 
+    fn ensure_index_ready(&self, connection: &mut Connection) -> Result<()> {
+        if !self.index_state.ready.load(Ordering::Acquire) {
+            let done = ensure_long_text_index(connection)?;
+            self.index_state.ready.store(true, Ordering::Release);
+            self.index_state
+                .backfill_done
+                .store(done, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    pub fn is_long_text_backfill_done(&self) -> bool {
+        self.index_state.ready.load(Ordering::Acquire)
+            && self.index_state.backfill_done.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn long_text_search_state(
+        &self,
+        connection: &Connection,
+    ) -> Result<LongTextSearchState> {
+        if self.is_long_text_backfill_done() {
+            return Ok(LongTextSearchState::IndexedOnly);
+        }
+        if !long_text_tables_exist(connection)? {
+            return Ok(LongTextSearchState::Unavailable);
+        }
+        let done = read_meta_i64(connection, META_BACKFILL_DONE)?.unwrap_or(0) != 0;
+        let cursor = read_meta_i64(connection, META_BACKFILL_CURSOR)?.unwrap_or(0);
+        let target = read_meta_i64(connection, META_BACKFILL_TARGET)?.unwrap_or(0);
+        if done || cursor >= target {
+            self.index_state.ready.store(true, Ordering::Release);
+            self.index_state
+                .backfill_done
+                .store(true, Ordering::Release);
+            Ok(LongTextSearchState::IndexedOnly)
+        } else {
+            Ok(LongTextSearchState::WithUnindexedRange {
+                after_seq: cursor,
+                max_seq: target,
+            })
+        }
+    }
+
+    /// Incrementally backfills overflow FTS5 chunks for pre-existing >64 KiB text rows.
+    /// Can be interrupted via `cancelled` and resumed across calls or restarts.
+    pub fn backfill_long_text_batch(
+        &self,
+        batch_limit: usize,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<BackfillProgress> {
+        if self.is_long_text_backfill_done() {
+            return Ok(BackfillProgress {
+                scanned: 0,
+                indexed: 0,
+                done: true,
+            });
+        }
+        if cancelled() {
+            return Ok(BackfillProgress::default());
+        }
+        let scan_limit = batch_limit.clamp(1, 512) as i64;
+        let mut connection = self.write_connection()?;
+        self.ensure_index_ready(&mut connection)?;
+        if self.index_state.backfill_done.load(Ordering::Acquire) {
+            return Ok(BackfillProgress {
+                scanned: 0,
+                indexed: 0,
+                done: true,
+            });
+        }
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let done = read_meta_i64(&tx, META_BACKFILL_DONE)?.unwrap_or(0) != 0;
+        let cursor = read_meta_i64(&tx, META_BACKFILL_CURSOR)?.unwrap_or(0);
+        let target = read_meta_i64(&tx, META_BACKFILL_TARGET)?.unwrap_or(0);
+        if done || cursor >= target {
+            write_meta_i64(&tx, META_BACKFILL_CURSOR, target)?;
+            write_meta_i64(&tx, META_BACKFILL_DONE, 1)?;
+            tx.commit()?;
+            self.index_state
+                .backfill_done
+                .store(true, Ordering::Release);
+            return Ok(BackfillProgress {
+                scanned: 0,
+                indexed: 0,
+                done: true,
+            });
+        }
+        let rows: Vec<(i64, Option<String>)> = {
+            let mut stmt = tx.prepare(
+                "SELECT seq,
+                        CASE WHEN kind='text' AND length(CAST(content AS BLOB))>?3
+                             THEN content ELSE NULL END
+                 FROM clipboard_items
+                 WHERE seq>?1 AND seq<=?2
+                 ORDER BY seq ASC
+                 LIMIT ?4",
+            )?;
+            let mapped = stmt.query_map(
+                params![cursor, target, SEARCH_TEXT_LIMIT as i64, scan_limit],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?)),
+            )?;
+            mapped.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let fetched = rows.len();
+        let mut last_seq = cursor;
+        let mut scanned = 0usize;
+        let mut indexed = 0usize;
+        let mut indexed_bytes = 0usize;
+        let mut interrupted = false;
+        for (seq, long_content) in rows {
+            if cancelled() {
+                interrupted = true;
+                break;
+            }
+            if let Some(text) = long_content {
+                if indexed > 0
+                    && (indexed >= BACKFILL_MAX_HEAVY_PER_BATCH
+                        || indexed_bytes.saturating_add(text.len()) > BACKFILL_MAX_BYTES_PER_BATCH)
+                {
+                    interrupted = true;
+                    break;
+                }
+                replace_item_chunks(&tx, seq, &text)?;
+                indexed += 1;
+                indexed_bytes = indexed_bytes.saturating_add(text.len());
+            }
+            last_seq = seq;
+            scanned += 1;
+        }
+        let finished = !interrupted && ((fetched as i64) < scan_limit || last_seq >= target);
+        if finished {
+            write_meta_i64(&tx, META_BACKFILL_CURSOR, target)?;
+            write_meta_i64(&tx, META_BACKFILL_DONE, 1)?;
+        } else if last_seq > cursor {
+            write_meta_i64(&tx, META_BACKFILL_CURSOR, last_seq)?;
+        }
+        tx.commit()?;
+        if finished {
+            self.index_state
+                .backfill_done
+                .store(true, Ordering::Release);
+        }
+        Ok(BackfillProgress {
+            scanned,
+            indexed,
+            done: finished,
+        })
+    }
+
     fn query_page(&self, query: &ClipboardQuery, recent: bool) -> Result<Vec<ClipboardItem>> {
-        let (filter, mut values) = query_filter(query);
+        let connection = self.read_connection()?;
+        let long_text = if query.text.is_empty() {
+            LongTextSearchState::IndexedOnly
+        } else {
+            self.long_text_search_state(&connection)?
+        };
+        let (filter, mut values) = query_filter(query, long_text);
         let sort = match self.config.content.sort.as_str() {
             "createdAtDesc" => "i.created_at DESC",
             "useCountDesc" => "i.use_count DESC",
             _ => "i.updated_at DESC",
         };
-        // List pages never materialize potentially multi-megabyte rich payloads; get() serves previews.
-        let columns = COLUMNS.replace("i.raw_payload", "NULL");
+        // List pages never materialize potentially multi-megabyte rich payloads or full long text;
+        // get() serves complete payloads for copy, paste and pin operations.
+        let list_columns = format!(
+            "i.seq,i.id,i.kind,i.sub_kind,i.group_id,i.source_app_id,\
+             CASE WHEN i.kind='text' AND length(i.content)>{LIST_TEXT_PREVIEW_CHARS} \
+                  THEN substr(i.content,1,{LIST_TEXT_PREVIEW_CHARS}) ELSE i.content END,\
+             NULL,NULL,i.summary,\
+             CASE WHEN i.kind='text' THEN length(CAST(i.content AS BLOB)) ELSE i.size END,\
+             i.width,i.height,i.use_count,i.is_favorite,i.is_pinned,i.is_sensitive,\
+             i.note,i.created_at,i.updated_at,a.name,t.tags_text"
+        );
         let source = if recent {
             "(SELECT seq,kind,is_pinned,updated_at FROM clipboard_items
               ORDER BY is_pinned DESC,updated_at DESC,seq DESC LIMIT 512) i"
@@ -173,14 +432,13 @@ impl ClipboardStore {
             "clipboard_items i"
         };
         let sql = format!(
-            "SELECT {columns} FROM {ITEMS}
+            "SELECT {list_columns} FROM {ITEMS}
              WHERE i.seq IN (SELECT i.seq FROM {source} WHERE {filter}
                ORDER BY i.is_pinned DESC,{sort},i.seq DESC LIMIT ? OFFSET ?)
              ORDER BY i.is_pinned DESC,{sort},i.seq DESC"
         );
         values.push(Value::Integer(query.limit.clamp(1, 1000) as i64));
         values.push(Value::Integer(query.offset as i64));
-        let connection = self.read_connection()?;
         let mut statement = connection.prepare(&sql)?;
         let mut items = statement
             .query_map(params_from_iter(values), item_from_row)?
@@ -191,8 +449,14 @@ impl ClipboardStore {
     }
 
     pub fn count(&self, query: &ClipboardQuery) -> Result<u64> {
-        let (filter, values) = query_filter(query);
-        Ok(self.read_connection()?.query_row(
+        let connection = self.read_connection()?;
+        let long_text = if query.text.is_empty() {
+            LongTextSearchState::IndexedOnly
+        } else {
+            self.long_text_search_state(&connection)?
+        };
+        let (filter, values) = query_filter(query, long_text);
+        Ok(connection.query_row(
             &format!("SELECT count(*) FROM clipboard_items i WHERE {filter}"),
             params_from_iter(values),
             |row| row.get(0),
@@ -252,6 +516,11 @@ impl ClipboardStore {
     pub fn write_content(&self, seq: i64, options: WriteOptions) -> Result<WriteContent> {
         let item = self.get(seq)?.context(tr("clipboard.error.item_missing"))?;
         Ok(match item.kind.as_str() {
+            "image" if options.image_as_file => {
+                let path = self.resolve_media(&item.content)?;
+                ensure!(path.is_file(), "{}", tr("clipboard.error.invalid_media"));
+                WriteContent::Files(vec![std::path::absolute(path)?])
+            }
             "image" if options.plain_text => {
                 WriteContent::Text(item.search_text.unwrap_or_default())
             }
@@ -292,6 +561,38 @@ impl ClipboardStore {
         })
     }
 
+    /// Transforms the item's plain text for one-off output without modifying stored history.
+    pub fn write_transformed_text(
+        &self,
+        seq: i64,
+        transform: TextTransform,
+    ) -> Result<WriteContent> {
+        let item = self.get(seq)?.context(tr("clipboard.error.item_missing"))?;
+        ensure!(
+            matches!(item.kind.as_str(), "text" | "html" | "rtf"),
+            "{}",
+            tr("clipboard.error.invalid_content")
+        );
+        let plain = if !item.content.is_empty() {
+            item.content
+        } else if item.sub_kind.as_deref() == Some("html") || item.kind == "html" {
+            item.raw_payload
+                .as_deref()
+                .map(html_plain)
+                .transpose()?
+                .unwrap_or_default()
+        } else if item.sub_kind.as_deref() == Some("rtf") || item.kind == "rtf" {
+            item.raw_payload
+                .as_deref()
+                .map(rtf_plain)
+                .transpose()?
+                .unwrap_or_default()
+        } else {
+            item.content
+        };
+        Ok(WriteContent::Text(transform_text(&plain, transform)))
+    }
+
     pub fn record_use(&self, seq: i64) -> Result<()> {
         let now = now();
         self.write_connection()?.execute("UPDATE clipboard_items SET use_count=use_count+1,updated_at=CASE WHEN ?2 THEN ?3 ELSE updated_at END,is_favorite=CASE WHEN ?4 THEN 1 ELSE is_favorite END WHERE seq=?1", params![seq,self.config.content.update_on_reuse,now,self.config.content.auto_favorite])?;
@@ -323,6 +624,7 @@ impl ClipboardStore {
         );
         let hash = content_hash("text", text);
         let mut connection = self.write_connection()?;
+        self.ensure_index_ready(&mut connection)?;
         let transaction = connection.transaction()?;
         let duplicate: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM clipboard_items WHERE content_hash=?1 AND seq<>?2)",
@@ -332,6 +634,7 @@ impl ClipboardStore {
         ensure!(!duplicate, "{}", tr("clipboard.error.duplicate_item"));
         let affected = transaction.execute("UPDATE clipboard_items SET content=?2,sub_kind=?3,raw_payload=NULL,content_hash=?4,search_text=?5,summary=?6,size=?7,is_sensitive=?8,updated_at=?9,is_favorite=CASE WHEN ?10 THEN 1 ELSE is_favorite END WHERE seq=?1 AND kind='text'",params![seq,text,crate::content::sub_kind(text),hash,truncate_search_text(text),text.chars().take(240).collect::<String>(),text.encode_utf16().count() as i64,sensitive,now(),self.config.content.auto_favorite])?;
         ensure!(affected != 0, "{}", tr("clipboard.error.item_missing"));
+        replace_item_chunks(&transaction, seq, text)?;
         transaction.commit()?;
         drop(connection);
         self.changed();
@@ -700,6 +1003,7 @@ impl ClipboardStore {
         if sensitive && !self.config.sensitive.collect_secrets {
             return Ok(None);
         }
+        self.ensure_index_ready(connection)?;
         let hash = content_hash(&captured.kind, &captured.content);
         let transaction = connection.transaction()?;
         let existing: Option<i64> = transaction
@@ -742,7 +1046,12 @@ impl ClipboardStore {
                 None
             };
             transaction.execute("INSERT INTO clipboard_items(id,kind,sub_kind,source_app_id,content,raw_payload,content_hash,search_text,summary,file_types,size,width,height,is_sensitive,is_favorite,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?16)", params![Uuid::new_v4().to_string(),captured.kind,captured.sub_kind,source_id,captured.content,captured.raw_payload,hash,truncate_search_text(search_text),search_text.chars().take(240).collect::<String>(),file_types,captured.size.min(i64::MAX as u64) as i64,captured.dimensions.map(|v|v.0),captured.dimensions.map(|v|v.1),sensitive,self.config.content.auto_favorite,timestamp])?;
-            transaction.last_insert_rowid()
+            let seq = transaction.last_insert_rowid();
+            if captured.kind == "text" && captured.content.len() > SEARCH_TEXT_LIMIT {
+                replace_item_chunks(&transaction, seq, &captured.content)?;
+            }
+            record_last_known_seq(&transaction, seq)?;
+            seq
         };
         transaction.commit()?;
         Ok(Some(seq))
@@ -766,13 +1075,14 @@ impl ClipboardStore {
         Ok(())
     }
 
-    pub(crate) fn save_png_capture(
+    pub(crate) fn save_image_capture(
         &self,
         bytes: &[u8],
+        format: StoredImageFormat,
         dimensions: (u32, u32),
         source: Option<SourceApp>,
     ) -> Result<Option<i64>> {
-        let relative = image_relative_path(bytes);
+        let relative = media_relative_path(bytes, format);
         let path = self.data_dir.join(&relative);
         // The writer mutex serializes file creation, row commit and media reclamation.
         let mut connection = self.write_connection()?;
@@ -780,11 +1090,12 @@ impl ClipboardStore {
         if !path.exists() {
             write_media_atomic(&path, bytes)?;
         }
+        let sub_kind = (format != StoredImageFormat::Png).then(|| format.sub_kind().to_owned());
         let seq = self.save_capture_locked(
             &mut connection,
             Captured {
                 kind: "image".into(),
-                sub_kind: None,
+                sub_kind,
                 content: relative,
                 raw_payload: None,
                 search_text: Some(String::new()),
@@ -798,6 +1109,16 @@ impl ClipboardStore {
             self.kind_changed("image");
         }
         Ok(seq)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn save_png_capture(
+        &self,
+        bytes: &[u8],
+        dimensions: (u32, u32),
+        source: Option<SourceApp>,
+    ) -> Result<Option<i64>> {
+        self.save_image_capture(bytes, StoredImageFormat::Png, dimensions, source)
     }
 
     pub(crate) fn source_icon(&self, executable: &str) -> Result<Option<String>> {
@@ -843,6 +1164,18 @@ impl ClipboardStore {
         std::fs::write(path, bytes)?;
         connection.execute("INSERT INTO clipboard_apps(id,name,bundle_or_exe,icon_file,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?5) ON CONFLICT(bundle_or_exe) DO UPDATE SET icon_file=excluded.icon_file,updated_at=excluded.updated_at",params![Uuid::new_v4().to_string(),source.name,source.executable,relative,now()])?;
         Ok(relative)
+    }
+}
+
+pub(crate) fn media_relative_path(bytes: &[u8], format: StoredImageFormat) -> String {
+    let png = image_relative_path(bytes);
+    match format {
+        StoredImageFormat::Png => png,
+        other => format!(
+            "{}.{}",
+            png.strip_suffix(".png").unwrap_or(&png),
+            other.extension()
+        ),
     }
 }
 
@@ -911,6 +1244,7 @@ fn item_from_row(row: &Row<'_>) -> rusqlite::Result<ClipboardItem> {
         is_pinned: row.get(15)?,
         is_sensitive: row.get(16)?,
         note: row.get(17)?,
+        image_tags: row.get(21)?,
         created_at: row.get(18)?,
         updated_at: row.get(19)?,
         source_app_name: row.get(20)?,
@@ -959,7 +1293,164 @@ fn attach_group_ids(connection: &Connection, items: &mut [ClipboardItem]) -> Res
     Ok(())
 }
 
-fn query_filter(query: &ClipboardQuery) -> (String, Vec<Value>) {
+fn floor_char_boundary(text: &str, index: usize) -> usize {
+    let mut end = index.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+fn retreat_chars(text: &str, byte_end: usize, max_chars: usize) -> usize {
+    if max_chars == 0 {
+        return byte_end;
+    }
+    text[..byte_end]
+        .char_indices()
+        .rev()
+        .nth(max_chars - 1)
+        .map_or(0, |(idx, _)| idx)
+}
+
+fn overflow_text_chunks(content: &str) -> Vec<&str> {
+    if content.len() <= SEARCH_TEXT_LIMIT {
+        return Vec::new();
+    }
+    let first_end = floor_char_boundary(content, SEARCH_TEXT_LIMIT);
+    if first_end >= content.len() {
+        return Vec::new();
+    }
+    let mut chunks = Vec::new();
+    let mut prev_end = first_end;
+    while prev_end < content.len() {
+        let start = retreat_chars(content, prev_end, CHUNK_OVERLAP_CHARS);
+        let target = prev_end.saturating_add(CHUNK_STEP_BYTES).min(content.len());
+        let mut end = floor_char_boundary(content, target);
+        if end <= prev_end {
+            end = content[prev_end..]
+                .chars()
+                .next()
+                .map_or(content.len(), |ch| prev_end + ch.len_utf8());
+        }
+        chunks.push(&content[start..end]);
+        prev_end = end;
+    }
+    chunks
+}
+
+fn long_text_tables_exist(connection: &Connection) -> Result<bool> {
+    let count: i64 = connection.query_row(
+        "SELECT count(*) FROM sqlite_master
+         WHERE name IN ('clipboard_text_chunks','clipboard_text_chunks_fts','clipboard_text_index_meta')",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(count == 3)
+}
+
+fn read_meta_i64(connection: &Connection, key: &str) -> Result<Option<i64>> {
+    let raw: Option<String> = connection
+        .query_row(
+            "SELECT value FROM clipboard_text_index_meta WHERE key=?1",
+            [key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(raw.and_then(|value| value.parse::<i64>().ok()))
+}
+
+fn write_meta_i64(connection: &Connection, key: &str, value: i64) -> Result<()> {
+    connection.execute(
+        "INSERT INTO clipboard_text_index_meta(key, value) VALUES(?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![key, value.to_string()],
+    )?;
+    Ok(())
+}
+
+fn record_last_known_seq(connection: &Connection, seq: i64) -> Result<()> {
+    connection.execute(
+        "INSERT INTO clipboard_text_index_meta(key, value) VALUES(?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = CASE
+             WHEN CAST(excluded.value AS INTEGER) > CAST(clipboard_text_index_meta.value AS INTEGER)
+             THEN excluded.value
+             ELSE clipboard_text_index_meta.value
+         END",
+        params![META_LAST_KNOWN_SEQ, seq.to_string()],
+    )?;
+    Ok(())
+}
+
+fn ensure_long_text_index(connection: &mut Connection) -> Result<bool> {
+    if long_text_tables_exist(connection)? {
+        let actual_max: i64 = connection.query_row(
+            "SELECT coalesce(max(seq), 0) FROM clipboard_items",
+            [],
+            |row| row.get(0),
+        )?;
+        let last_known = read_meta_i64(connection, META_LAST_KNOWN_SEQ)?;
+        let done = read_meta_i64(connection, META_BACKFILL_DONE)?;
+        if let (Some(last_known), Some(done)) = (last_known, done)
+            && actual_max <= last_known
+        {
+            return Ok(done != 0);
+        }
+    }
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(LONG_TEXT_INDEX_SCHEMA)?;
+    let actual_max: i64 = tx.query_row(
+        "SELECT coalesce(max(seq), 0) FROM clipboard_items",
+        [],
+        |row| row.get(0),
+    )?;
+    let last_known = read_meta_i64(&tx, META_LAST_KNOWN_SEQ)?;
+    let done = match last_known {
+        None => {
+            let empty = actual_max == 0;
+            write_meta_i64(&tx, META_BACKFILL_CURSOR, 0)?;
+            write_meta_i64(&tx, META_BACKFILL_TARGET, actual_max)?;
+            write_meta_i64(&tx, META_BACKFILL_DONE, i64::from(empty))?;
+            write_meta_i64(&tx, META_LAST_KNOWN_SEQ, actual_max)?;
+            empty
+        }
+        Some(prev_known) if actual_max > prev_known => {
+            let was_done = read_meta_i64(&tx, META_BACKFILL_DONE)?.unwrap_or(0) != 0;
+            let cursor = if was_done {
+                prev_known
+            } else {
+                read_meta_i64(&tx, META_BACKFILL_CURSOR)?.unwrap_or(0)
+            };
+            let target = read_meta_i64(&tx, META_BACKFILL_TARGET)?
+                .unwrap_or(0)
+                .max(actual_max);
+            write_meta_i64(&tx, META_BACKFILL_CURSOR, cursor)?;
+            write_meta_i64(&tx, META_BACKFILL_TARGET, target)?;
+            write_meta_i64(&tx, META_BACKFILL_DONE, 0)?;
+            write_meta_i64(&tx, META_LAST_KNOWN_SEQ, actual_max)?;
+            false
+        }
+        Some(_) => read_meta_i64(&tx, META_BACKFILL_DONE)?.unwrap_or(0) != 0,
+    };
+    tx.commit()?;
+    Ok(done)
+}
+
+fn replace_item_chunks(connection: &Connection, seq: i64, content: &str) -> Result<()> {
+    connection.execute("DELETE FROM clipboard_text_chunks WHERE item_seq=?1", [seq])?;
+    let chunks = overflow_text_chunks(content);
+    if chunks.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = connection.prepare_cached(
+        "INSERT INTO clipboard_text_chunks(item_seq, chunk_index, chunk_text) VALUES(?1, ?2, ?3)",
+    )?;
+    for (index, chunk) in chunks.into_iter().enumerate() {
+        stmt.execute(params![seq, (index + 1) as i64, chunk])?;
+    }
+    Ok(())
+}
+
+fn query_filter(query: &ClipboardQuery, long_text: LongTextSearchState) -> (String, Vec<Value>) {
     let mut filters = vec!["1=1".to_owned()];
     let mut values = Vec::new();
     if let Some(kind) = &query.kind {
@@ -979,20 +1470,104 @@ fn query_filter(query: &ClipboardQuery) -> (String, Vec<Value>) {
     }
     if !query.text.is_empty() {
         if query.text.chars().count() >= 3 {
-            filters.push(
-                "i.seq IN(SELECT rowid FROM clipboard_items_fts WHERE clipboard_items_fts MATCH ?)"
-                    .into(),
-            );
-            values.push(Value::Text(format!(
-                "\"{}\"",
-                query.text.replace('"', "\"\"")
-            )));
+            let fts_term = format!("\"{}\"", query.text.replace('"', "\"\""));
+            match long_text {
+                LongTextSearchState::Unavailable => {
+                    filters.push(
+                        "(i.seq IN(SELECT rowid FROM clipboard_items_fts WHERE clipboard_items_fts MATCH ?) \
+                         OR (i.kind='text' AND length(CAST(i.content AS BLOB))>? AND instr(lower(i.content),lower(?))>0))"
+                            .into(),
+                    );
+                    values.push(Value::Text(fts_term));
+                    values.push(Value::Integer(SEARCH_TEXT_LIMIT as i64));
+                    values.push(Value::Text(query.text.clone()));
+                }
+                LongTextSearchState::IndexedOnly => {
+                    filters.push(
+                        "(i.seq IN(SELECT rowid FROM clipboard_items_fts WHERE clipboard_items_fts MATCH ?) \
+                         OR i.seq IN(SELECT item_seq FROM clipboard_text_chunks WHERE chunk_id IN(\
+                             SELECT rowid FROM clipboard_text_chunks_fts WHERE clipboard_text_chunks_fts MATCH ?)))"
+                            .into(),
+                    );
+                    values.push(Value::Text(fts_term.clone()));
+                    values.push(Value::Text(fts_term));
+                }
+                LongTextSearchState::WithUnindexedRange { after_seq, max_seq } => {
+                    filters.push(
+                        "(i.seq IN(SELECT rowid FROM clipboard_items_fts WHERE clipboard_items_fts MATCH ?) \
+                         OR i.seq IN(SELECT item_seq FROM clipboard_text_chunks WHERE chunk_id IN(\
+                             SELECT rowid FROM clipboard_text_chunks_fts WHERE clipboard_text_chunks_fts MATCH ?)) \
+                         OR (i.seq>? AND i.seq<=? AND i.kind='text' AND length(CAST(i.content AS BLOB))>? AND instr(lower(i.content),lower(?))>0))"
+                            .into(),
+                    );
+                    values.push(Value::Text(fts_term.clone()));
+                    values.push(Value::Text(fts_term));
+                    values.push(Value::Integer(after_seq));
+                    values.push(Value::Integer(max_seq));
+                    values.push(Value::Integer(SEARCH_TEXT_LIMIT as i64));
+                    values.push(Value::Text(query.text.clone()));
+                }
+            }
+            if let Some(filter) = filters.last_mut() {
+                *filter = format!(
+                    "({filter} OR i.seq IN(SELECT item_seq FROM clipboard_image_tags WHERE instr(lower(tags_text),lower(?))>0))"
+                );
+                values.push(Value::Text(query.text.clone()));
+            }
         } else {
-            filters.push("(instr(lower(coalesce(i.search_text,'')),lower(?))>0 OR instr(lower(coalesce(i.note,'')),lower(?))>0)".into());
-            values.extend([
-                Value::Text(query.text.clone()),
-                Value::Text(query.text.clone()),
-            ]);
+            match long_text {
+                LongTextSearchState::Unavailable => {
+                    filters.push(
+                        "(instr(lower(coalesce(i.search_text,'')),lower(?))>0 \
+                         OR instr(lower(coalesce(i.note,'')),lower(?))>0 \
+                         OR (i.kind='text' AND length(CAST(i.content AS BLOB))>? AND instr(lower(i.content),lower(?))>0))"
+                            .into(),
+                    );
+                    values.extend([
+                        Value::Text(query.text.clone()),
+                        Value::Text(query.text.clone()),
+                        Value::Integer(SEARCH_TEXT_LIMIT as i64),
+                        Value::Text(query.text.clone()),
+                    ]);
+                }
+                LongTextSearchState::IndexedOnly => {
+                    filters.push(
+                        "(instr(lower(coalesce(i.search_text,'')),lower(?))>0 \
+                         OR instr(lower(coalesce(i.note,'')),lower(?))>0 \
+                         OR i.seq IN(SELECT item_seq FROM clipboard_text_chunks WHERE instr(lower(chunk_text),lower(?))>0))"
+                            .into(),
+                    );
+                    values.extend([
+                        Value::Text(query.text.clone()),
+                        Value::Text(query.text.clone()),
+                        Value::Text(query.text.clone()),
+                    ]);
+                }
+                LongTextSearchState::WithUnindexedRange { after_seq, max_seq } => {
+                    filters.push(
+                        "(instr(lower(coalesce(i.search_text,'')),lower(?))>0 \
+                         OR instr(lower(coalesce(i.note,'')),lower(?))>0 \
+                         OR i.seq IN(SELECT item_seq FROM clipboard_text_chunks WHERE instr(lower(chunk_text),lower(?))>0) \
+                         OR (i.seq>? AND i.seq<=? AND i.kind='text' AND length(CAST(i.content AS BLOB))>? AND instr(lower(i.content),lower(?))>0))"
+                            .into(),
+                    );
+                    values.extend([
+                        Value::Text(query.text.clone()),
+                        Value::Text(query.text.clone()),
+                        Value::Text(query.text.clone()),
+                        Value::Integer(after_seq),
+                        Value::Integer(max_seq),
+                        Value::Integer(SEARCH_TEXT_LIMIT as i64),
+                        Value::Text(query.text.clone()),
+                    ]);
+                }
+            }
+            if let Some(filter) = filters.last_mut() {
+                *filter = format!(
+                    "({filter} OR i.seq IN(SELECT item_seq FROM clipboard_image_tags WHERE instr(lower(tags_text),lower(?))>0))"
+                );
+                values.push(Value::Text(query.text.clone()));
+            }
         }
     }
     (filters.join(" AND "), values)
@@ -1174,6 +1749,7 @@ mod tests {
     fn media_store() -> ClipboardStore {
         let mut connection = Connection::open_in_memory().unwrap();
         db::initialize(&mut connection).unwrap();
+        image_tags::ensure_tables(&connection).unwrap();
         let connection = Arc::new(Mutex::new(connection));
         let mut config = ClipboardConfig::default();
         config.content.delete_confirm = false;
@@ -1184,6 +1760,7 @@ mod tests {
                 .join(format!("orbment-clipboard-media-{}", Uuid::new_v4())),
             config: Arc::new(config),
             on_change: Arc::new(Mutex::new(None)),
+            index_state: Arc::new(LongTextIndexState::default()),
         }
     }
 
@@ -1242,6 +1819,76 @@ mod tests {
             std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
             1
         );
+        std::fs::remove_dir_all(&store.data_dir).unwrap();
+    }
+
+    #[test]
+    fn original_image_formats_deduplicate_by_raw_bytes_copy_as_file_and_clean_up() {
+        let store = media_store();
+        let gif_bytes = b"GIF89a-synthetic-animated-payload";
+        let jpg_bytes = b"\xff\xd8\xff\xe0-synthetic-jpeg-payload";
+        let webp_bytes = b"RIFF\x10\x00\x00\x00WEBPVP8L-synthetic";
+
+        let gif_seq = store
+            .save_image_capture(gif_bytes, StoredImageFormat::Gif, (16, 12), None)
+            .unwrap()
+            .unwrap();
+        let jpg_seq = store
+            .save_image_capture(jpg_bytes, StoredImageFormat::Jpeg, (20, 10), None)
+            .unwrap()
+            .unwrap();
+        let webp_seq = store
+            .save_image_capture(webp_bytes, StoredImageFormat::WebP, (8, 8), None)
+            .unwrap()
+            .unwrap();
+
+        let gif_item = store.get(gif_seq).unwrap().unwrap();
+        let jpg_item = store.get(jpg_seq).unwrap().unwrap();
+        let webp_item = store.get(webp_seq).unwrap().unwrap();
+        assert!(gif_item.content.ends_with(".gif"));
+        assert_eq!(gif_item.sub_kind.as_deref(), Some("gif"));
+        assert!(jpg_item.content.ends_with(".jpg"));
+        assert_eq!(jpg_item.sub_kind.as_deref(), Some("jpeg"));
+        assert!(webp_item.content.ends_with(".webp"));
+        assert_eq!(webp_item.sub_kind.as_deref(), Some("webp"));
+
+        // Re-capturing identical GIF bytes deduplicates to the same row and single file.
+        assert_eq!(
+            store
+                .save_image_capture(gif_bytes, StoredImageFormat::Gif, (16, 12), None)
+                .unwrap(),
+            Some(gif_seq)
+        );
+        assert_eq!(store.get(gif_seq).unwrap().unwrap().use_count, 2);
+        let media_dir = store.data_dir.join("media").join("clipboard_images");
+        assert_eq!(std::fs::read_dir(&media_dir).unwrap().count(), 3);
+
+        // Copy as original file yields CF_HDROP payload pointing to the stored GIF file.
+        let WriteContent::Files(files) = store
+            .write_content(
+                gif_seq,
+                WriteOptions {
+                    image_as_file: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected file copy for image_as_file");
+        };
+        assert_eq!(files.len(), 1);
+        assert!(files[0].is_absolute());
+        assert_eq!(files[0].extension().and_then(|e| e.to_str()), Some("gif"));
+        assert_eq!(std::fs::read(&files[0]).unwrap(), gif_bytes);
+
+        // Deleting items reclaims all non-PNG original files.
+        assert_eq!(
+            store
+                .delete(&[gif_seq, jpg_seq, webp_seq], DeleteOptions::default())
+                .unwrap(),
+            3
+        );
+        assert_eq!(std::fs::read_dir(&media_dir).unwrap().count(), 0);
         std::fs::remove_dir_all(&store.data_dir).unwrap();
     }
 
@@ -1453,6 +2100,7 @@ mod tests {
     fn trigram_and_short_queries_search_content_and_notes() {
         let mut connection = Connection::open_in_memory().unwrap();
         db::initialize(&mut connection).unwrap();
+        image_tags::ensure_tables(&connection).unwrap();
         let connection = Arc::new(Mutex::new(connection));
         let store = ClipboardStore {
             write_connection: connection.clone(),
@@ -1460,6 +2108,7 @@ mod tests {
             data_dir: PathBuf::new(),
             config: Arc::new(ClipboardConfig::default()),
             on_change: Arc::new(Mutex::new(None)),
+            index_state: Arc::new(LongTextIndexState::default()),
         };
         let seq = store.insert_text("alpha 中文内容").unwrap().unwrap();
         store.insert_text("unrelated").unwrap();
@@ -1483,6 +2132,7 @@ mod tests {
     fn listed_items_carry_their_source_application_name() {
         let mut connection = Connection::open_in_memory().unwrap();
         db::initialize(&mut connection).unwrap();
+        image_tags::ensure_tables(&connection).unwrap();
         let connection = Arc::new(Mutex::new(connection));
         let store = ClipboardStore {
             write_connection: connection.clone(),
@@ -1490,6 +2140,7 @@ mod tests {
             data_dir: PathBuf::new(),
             config: Arc::new(ClipboardConfig::default()),
             on_change: Arc::new(Mutex::new(None)),
+            index_state: Arc::new(LongTextIndexState::default()),
         };
         let sourced = store.insert_text("#3B82F6").unwrap().unwrap();
         let unknown = store.insert_text("no source").unwrap().unwrap();
@@ -1531,6 +2182,7 @@ mod tests {
     fn delete_checks_the_whole_batch_before_removing_any_items() {
         let mut connection = Connection::open_in_memory().unwrap();
         db::initialize(&mut connection).unwrap();
+        image_tags::ensure_tables(&connection).unwrap();
         let connection = Arc::new(Mutex::new(connection));
         let mut config = ClipboardConfig::default();
         config.content.delete_confirm = false;
@@ -1542,6 +2194,7 @@ mod tests {
             data_dir: std::env::temp_dir().join(Uuid::new_v4().to_string()),
             config: Arc::new(config),
             on_change: Arc::new(Mutex::new(None)),
+            index_state: Arc::new(LongTextIndexState::default()),
         };
         let image = write_test_media(&store, "clipboard_images", "ordinary.png");
         let plain = insert_test_image(&store, "media/clipboard_images/ordinary.png");
@@ -1589,6 +2242,7 @@ mod tests {
     fn favorite_groups_multi_select_unstar_move_and_delete() {
         let mut connection = Connection::open_in_memory().unwrap();
         db::initialize(&mut connection).unwrap();
+        image_tags::ensure_tables(&connection).unwrap();
         let connection = Arc::new(Mutex::new(connection));
         let mut config = ClipboardConfig::default();
         config.content.delete_confirm = false;
@@ -1599,6 +2253,7 @@ mod tests {
             data_dir: PathBuf::new(),
             config: Arc::new(config),
             on_change: Arc::new(Mutex::new(None)),
+            index_state: Arc::new(LongTextIndexState::default()),
         };
         let g1 = store.create_group("Work", "").unwrap();
         let g2 = store.create_group("Docs", "").unwrap();
@@ -1719,5 +2374,257 @@ mod tests {
         assert!(store.add_favorite_group(i64::MAX, &g3.id).is_err());
         assert!(store.remove_favorite_group(i64::MAX, &g3.id).is_err());
         assert!(store.remove_favorite_group(seq_c, " ").is_err());
+    }
+
+    #[test]
+    fn write_transformed_text_uses_plain_text_and_preserves_history_original() {
+        let store = media_store();
+        let raw_html = b"<html><body><p>  First   para  </p><p>Second</p></body></html>".to_vec();
+        let plain = "  第一段   有空白 \r\n\r\n\r\n  第二段\t续行  ";
+        let html_seq = store
+            .save_capture(Captured {
+                kind: "text".into(),
+                sub_kind: Some("html".into()),
+                content: plain.into(),
+                raw_payload: Some(raw_html.clone()),
+                search_text: Some(plain.into()),
+                size: plain.encode_utf16().count() as u64,
+                dimensions: None,
+                source: None,
+            })
+            .unwrap()
+            .unwrap();
+
+        match store
+            .write_transformed_text(html_seq, TextTransform::CleanWhitespace)
+            .unwrap()
+        {
+            WriteContent::Text(value) => assert_eq!(value, "第一段 有空白\n\n第二段 续行"),
+            other => panic!("expected plain text output, got {other:?}"),
+        }
+        match store
+            .write_transformed_text(html_seq, TextTransform::SingleLine)
+            .unwrap()
+        {
+            WriteContent::Text(value) => assert_eq!(value, "第一段 有空白 第二段 续行"),
+            other => panic!("expected plain text output, got {other:?}"),
+        }
+        let stored = store.get(html_seq).unwrap().unwrap();
+        assert_eq!(stored.content, plain);
+        assert_eq!(stored.raw_payload, Some(raw_html));
+
+        let img_seq = insert_test_image(&store, "media/clipboard_images/no-transform.png");
+        assert!(
+            store
+                .write_transformed_text(img_seq, TextTransform::SingleLine)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn long_text_search_covers_tail_boundary_short_terms_edit_delete_and_list_preview() {
+        let store = media_store();
+        // Craft a >110 KiB body with explicit markers across the 64 KiB boundary, chunk seam and tail.
+        let mut body = "a".repeat(SEARCH_TEXT_LIMIT - 8);
+        body.push_str("SEAM_HEAD_TAIL_MARK");
+        body.push_str(&"b".repeat(CHUNK_STEP_BYTES));
+        body.push_str("CHUNK2_CROSS_TOKEN");
+        body.push_str(&"c".repeat(20_000));
+        body.push_str("FINAL_TAIL_MARKER 尾标");
+        let seq = store.insert_text(&body).unwrap().unwrap();
+        let img_seq = insert_test_image(&store, "media/clipboard_images/ocr-only.png");
+        store
+            .set_ocr_text(
+                img_seq,
+                "media/clipboard_images/ocr-only.png",
+                "图中文字OCR",
+            )
+            .unwrap();
+
+        // List query must not materialize the full >64 KiB body, while get() keeps it intact.
+        let listed = store.query(&ClipboardQuery::default()).unwrap();
+        let listed_text = listed.iter().find(|it| it.seq == seq).unwrap();
+        assert_eq!(listed_text.content.chars().count(), LIST_TEXT_PREVIEW_CHARS);
+        assert!(listed_text.search_text.is_none());
+        assert_eq!(listed_text.size, Some(body.len() as i64));
+        assert_eq!(store.get(seq).unwrap().unwrap().content, body);
+
+        // OCR stays in search_text, never copied into image content or text chunks.
+        let img = store.get(img_seq).unwrap().unwrap();
+        assert_eq!(img.content, "media/clipboard_images/ocr-only.png");
+        let img_chunks: i64 = store
+            .read_connection()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM clipboard_text_chunks WHERE item_seq=?1",
+                [img_seq],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(img_chunks, 0);
+
+        // Verify tail, 64 KiB boundary crossing, second chunk boundary, and 1-2 char short terms.
+        for term in [
+            "SEAM_HEAD_TAIL_MARK",
+            "CHUNK2_CROSS_TOKEN",
+            "FINAL_TAIL_MARKER",
+            "尾标",
+            "尾",
+        ] {
+            let query = ClipboardQuery {
+                text: term.into(),
+                ..Default::default()
+            };
+            let hits: Vec<i64> = store
+                .query(&query)
+                .unwrap()
+                .into_iter()
+                .map(|i| i.seq)
+                .collect();
+            assert_eq!(hits, vec![seq], "query={term}");
+            assert_eq!(store.count(&query).unwrap(), 1, "count query={term}");
+        }
+
+        // Editing updates overflow chunks and removes stale tail matches.
+        let mut updated = "x".repeat(SEARCH_TEXT_LIMIT + 1024);
+        updated.push_str("EDITED_NEW_TAIL");
+        store.update_text(seq, &updated).unwrap();
+        assert!(
+            store
+                .query(&ClipboardQuery {
+                    text: "FINAL_TAIL_MARKER".into(),
+                    ..Default::default()
+                })
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .query(&ClipboardQuery {
+                    text: "EDITED_NEW_TAIL".into(),
+                    ..Default::default()
+                })
+                .unwrap()
+                .into_iter()
+                .map(|i| i.seq)
+                .collect::<Vec<_>>(),
+            vec![seq]
+        );
+
+        // Deleting removes both chunk rows and FTS5 postings.
+        assert_eq!(store.delete(&[seq], DeleteOptions::default()).unwrap(), 1);
+        assert!(
+            store
+                .query(&ClipboardQuery {
+                    text: "EDITED_NEW_TAIL".into(),
+                    ..Default::default()
+                })
+                .unwrap()
+                .is_empty()
+        );
+        let remaining_chunks: i64 = store
+            .read_connection()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM clipboard_text_chunks WHERE item_seq=?1",
+                [seq],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_chunks, 0);
+    }
+
+    #[test]
+    fn legacy_long_text_backfills_in_interruptible_batches_without_bumping_schema_version() {
+        let dir = std::env::temp_dir().join(format!("orbment-legacy-backfill-{}", Uuid::new_v4()));
+        // Populate a pre-existing v2 database without chunk tables.
+        let mut legacy_a = "p".repeat(SEARCH_TEXT_LIMIT - 5);
+        legacy_a.push_str("CROSS_LEGACY_A");
+        legacy_a.push_str(&"q".repeat(12_000));
+        legacy_a.push_str("TAIL_LEGACY_A 癸");
+        let mut legacy_b = "m".repeat(SEARCH_TEXT_LIMIT + 2048);
+        legacy_b.push_str("TAIL_LEGACY_B");
+        {
+            let conn = db::open(&dir).unwrap();
+            for (id, body) in [
+                ("short-1", "short legacy 1"),
+                ("legacy-a", legacy_a.as_str()),
+                ("short-2", "short legacy 2"),
+                ("legacy-b", legacy_b.as_str()),
+            ] {
+                conn.execute(
+                    "INSERT INTO clipboard_items(id,kind,sub_kind,content,content_hash,search_text,summary,size,created_at,updated_at)
+                     VALUES(?1,'text','plain',?2,?1,?3,?4,?5,'2025-01-01T00:00:00.000Z','2025-01-01T00:00:00.000Z')",
+                    params![
+                        id,
+                        body,
+                        truncate_search_text(body),
+                        body.chars().take(240).collect::<String>(),
+                        body.encode_utf16().count() as i64
+                    ],
+                )
+                .unwrap();
+            }
+        }
+
+        let store = ClipboardStore::open(&dir, &ClipboardConfig::default()).unwrap();
+        let version: u32 = store
+            .read_connection()
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, db::SCHEMA_VERSION);
+        assert!(!store.is_long_text_backfill_done());
+
+        // Even before backfill completes, legacy tail and cross-boundary terms are searchable.
+        for term in ["CROSS_LEGACY_A", "TAIL_LEGACY_A", "TAIL_LEGACY_B", "癸"] {
+            assert_eq!(
+                store
+                    .count(&ClipboardQuery {
+                        text: term.into(),
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                1,
+                "pre-backfill {term}"
+            );
+        }
+
+        // First batch interrupts after scanning 2 items (short-1 + legacy-a), persisting progress.
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let first = store
+            .backfill_long_text_batch(4, || calls.fetch_add(1, Ordering::Relaxed) >= 3)
+            .unwrap();
+        assert!(!first.done);
+        assert_eq!(first.scanned, 2);
+        assert_eq!(first.indexed, 1);
+        assert!(!store.is_long_text_backfill_done());
+
+        // Reopening resumes from the persisted cursor instead of restarting from seq 0.
+        drop(store);
+        let store = ClipboardStore::open(&dir, &ClipboardConfig::default()).unwrap();
+        assert!(!store.is_long_text_backfill_done());
+        let second = store.backfill_long_text_batch(16, || false).unwrap();
+        assert!(second.done);
+        assert_eq!(second.scanned, 2);
+        assert_eq!(second.indexed, 1);
+        assert!(store.is_long_text_backfill_done());
+
+        // Post-backfill searches run purely through FTS5 + chunk table without fallback scans.
+        for term in ["CROSS_LEGACY_A", "TAIL_LEGACY_A", "TAIL_LEGACY_B", "癸"] {
+            assert_eq!(
+                store
+                    .query(&ClipboardQuery {
+                        text: term.into(),
+                        ..Default::default()
+                    })
+                    .unwrap()
+                    .len(),
+                1,
+                "post-backfill {term}"
+            );
+        }
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

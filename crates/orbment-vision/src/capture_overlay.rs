@@ -2006,6 +2006,7 @@ pub enum CaptureAction {
     Confirm,
     Copy,
     Pin,
+    Collage,
     Save,
     QuickSave,
     Longshot,
@@ -2032,6 +2033,7 @@ pub(crate) enum ToolbarIcon {
     Ocr,
     QuickAsk,
     Pin,
+    Collage,
     Save,
     Cancel,
     Copy,
@@ -2056,6 +2058,7 @@ impl ToolbarIcon {
         Some(match self {
             Self::Copy => CaptureAction::Copy,
             Self::Pin => CaptureAction::Pin,
+            Self::Collage => CaptureAction::Collage,
             Self::Save => CaptureAction::Save,
             Self::Longshot => CaptureAction::Longshot,
             Self::Record => CaptureAction::Record,
@@ -2082,6 +2085,7 @@ impl ToolbarIcon {
             Self::Ocr => "文字识别",
             Self::QuickAsk => "AI 提问",
             Self::Pin => "贴图到桌面 (F2)",
+            Self::Collage => "加入拼图",
             Self::Save => "保存图片 (Ctrl+S)",
             Self::Cancel => "关闭 (Esc)",
             Self::Copy => "复制并完成 (Enter)",
@@ -2105,6 +2109,7 @@ impl ToolbarIcon {
             "ocr" => Self::Ocr,
             "quick_ask" => Self::QuickAsk,
             "pin" => Self::Pin,
+            "collage" => Self::Collage,
             "save" => Self::Save,
             "copy" => Self::Copy,
             "cancel" => Self::Cancel,
@@ -2125,12 +2130,12 @@ impl ToolbarIcon {
             | Self::Eraser => 0,
             Self::Undo => 1,
             Self::Longshot | Self::Record | Self::Ocr | Self::QuickAsk => 2,
-            Self::Pin | Self::Save | Self::Copy | Self::Cancel | Self::Fill => 3,
+            Self::Pin | Self::Collage | Self::Save | Self::Copy | Self::Cancel | Self::Fill => 3,
         }
     }
 }
 #[cfg(test)]
-const CAPTURE_TOOLS: [ToolbarIcon; 18] = [
+const CAPTURE_TOOLS: [ToolbarIcon; 19] = [
     ToolbarIcon::Rectangle,
     ToolbarIcon::Circle,
     ToolbarIcon::Pen,
@@ -2146,6 +2151,7 @@ const CAPTURE_TOOLS: [ToolbarIcon; 18] = [
     ToolbarIcon::Ocr,
     ToolbarIcon::QuickAsk,
     ToolbarIcon::Pin,
+    ToolbarIcon::Collage,
     ToolbarIcon::Save,
     ToolbarIcon::Cancel,
     ToolbarIcon::Copy,
@@ -2302,6 +2308,7 @@ fn more_tool_label(tool: ToolbarIcon) -> &'static str {
         ToolbarIcon::Ocr => "文字识别",
         ToolbarIcon::QuickAsk => "AI 提问",
         ToolbarIcon::Pin => "贴图",
+        ToolbarIcon::Collage => "加入拼图",
         ToolbarIcon::Save => "保存",
         ToolbarIcon::Cancel => "取消",
         ToolbarIcon::Copy => "复制",
@@ -2442,7 +2449,9 @@ fn layout_more_items(
     let row_gap = 6. * scale;
     let divider_span = 11. * scale;
     let item_width = |tool: ToolbarIcon| match tool {
-        ToolbarIcon::Privacy | ToolbarIcon::Ocr | ToolbarIcon::QuickAsk => 92. * scale,
+        ToolbarIcon::Privacy | ToolbarIcon::Ocr | ToolbarIcon::QuickAsk | ToolbarIcon::Collage => {
+            92. * scale
+        }
         ToolbarIcon::Mosaic | ToolbarIcon::Eraser | ToolbarIcon::Longshot => 78. * scale,
         _ => 68. * scale,
     };
@@ -3104,6 +3113,11 @@ impl UiCanvas {
                     ],
                 );
                 line(self, &[(9., 15.), (3., 21.)]);
+            }
+            ToolbarIcon::Collage => {
+                self.rounded(ui_rect(x + 3.5, y + 3.5, 17., 17.), 2., color, Some(2.1));
+                line(self, &[(11.5, 4.), (11.5, 20.)]);
+                line(self, &[(11.5, 12.), (20., 12.)]);
             }
             ToolbarIcon::Save => {
                 line(self, &[(12., 3.), (12., 16.)]);
@@ -10130,6 +10144,7 @@ mod tests {
         for action in [
             CaptureAction::Confirm,
             CaptureAction::Pin,
+            CaptureAction::Collage,
             CaptureAction::Save,
             CaptureAction::QuickSave,
             CaptureAction::Ocr,
@@ -11610,7 +11625,7 @@ mod tests {
 
         let layout = state.toolbar_layout().unwrap();
         assert_eq!(layout.bar_dividers.len(), 3);
-        assert!(layout.bar.width / layout.scale < 700.);
+        assert!(layout.bar.width / layout.scale < 740.);
         assert!(layout.bar.intersection(state.selection.unwrap()).is_none());
 
         let bar_tools: Vec<ToolbarIcon> = layout
@@ -13296,6 +13311,92 @@ mod tests {
         paint_state.handle_privacy_ready();
         assert!(paint_state.editing.scene.marks().is_empty());
         assert_eq!(paint_state.privacy_notice(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn collage_toolbar_works_in_primary_and_more_and_keeps_privacy_masks_rendered() -> Result<()> {
+        let monitor = ui_rect(0., 0., 1280., 720.);
+        let mut state = test_state(monitor);
+        let source = Arc::get_mut(&mut state.monitors[0].1).unwrap();
+        for chunk in source.pixels.as_chunks_mut::<4>().0 {
+            chunk.copy_from_slice(&[20, 40, 220, 255]);
+        }
+        let selection = ui_rect(120., 80., 360., 240.);
+        state.selection = Some(selection);
+        state.enter_editing(monitor);
+
+        // Default primary toolbar exposes Collage right after Pin.
+        let layout = state.toolbar_layout().unwrap();
+        let collage_pt = center(layout.tool_rect(ToolbarIcon::Collage).unwrap());
+        assert!(state.press_control(collage_pt));
+        assert_eq!(
+            state.release_control(collage_pt),
+            (true, Some(ToolbarIcon::Collage))
+        );
+        assert_eq!(ToolbarIcon::Collage.action(), Some(CaptureAction::Collage));
+
+        // Moving Collage into More keeps it reachable and clickable.
+        state.toolbar =
+            CaptureToolbarConfig::from_config(&orbment_core::config::VisionCaptureToolbarConfig {
+                primary: vec!["pin".into(), "save".into(), "copy".into(), "cancel".into()],
+                more: vec!["collage".into(), "eraser".into()],
+            });
+        state.editing.more_open = true;
+        let more_layout = state.toolbar_layout().unwrap();
+        let more_pt = center(more_layout.tool_rect(ToolbarIcon::Collage).unwrap());
+        assert!(state.press_control(more_pt));
+        assert_eq!(
+            state.release_control(more_pt),
+            (true, Some(ToolbarIcon::Collage))
+        );
+
+        // Icon draws visible pixels.
+        let mut icon_canvas = UiCanvas::new(32, 32)?;
+        icon_canvas.icon(ToolbarIcon::Collage, 4., 4., CAPTURE_TEXT_PRIMARY);
+        assert!(
+            icon_canvas
+                .image()
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[3] > 200)
+        );
+
+        // Finishing with CaptureAction::Collage exports rendered marks and keeps privacy
+        // masks applied even when preview_unmasked is temporarily toggled on.
+        state.editing.scene.add_privacy(
+            MarkKind::Mosaic {
+                bounds: ui_rect(10., 10., 40., 40.),
+                mode: MosaicMode::Solid,
+                strength: 12.,
+            },
+            MarkStyle {
+                argb: 0xff112233,
+                ..Default::default()
+            },
+        );
+        assert!(state.editing.scene.toggle_privacy_preview());
+        assert!(state.editing.scene.preview_unmasked());
+
+        let (expected, _) = state.selection_image(false)?;
+        state.finish(CaptureAction::Collage)?;
+        assert!(state.finished);
+        assert_eq!(state.events.len(), 1);
+        let CaptureEvent::Selected {
+            image,
+            rect,
+            action,
+        } = &state.events[0]
+        else {
+            panic!("expected CaptureEvent::Selected");
+        };
+        assert_eq!(*action, CaptureAction::Collage);
+        assert_eq!(*rect, selection);
+        assert_eq!(image.pixels, expected.pixels);
+        let masked_px = &image.pixels[(20 * image.width as usize + 20) * 4..][..4];
+        assert_eq!(masked_px, &[0x33, 0x22, 0x11, 255]);
         Ok(())
     }
 }

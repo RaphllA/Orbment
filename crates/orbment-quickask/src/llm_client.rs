@@ -284,6 +284,7 @@ fn http_client(config: &QuickAskConfig) -> Result<reqwest::Client> {
         tr("config.invalid_value")
     );
     Ok(reqwest::Client::builder()
+        .user_agent(concat!("Orbment/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(config.request_timeout_seconds as u64))
         .redirect(reqwest::redirect::Policy::none())

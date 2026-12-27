@@ -23,6 +23,7 @@ use desktop_toolbar::{DesktopToolbar, ToolbarAction};
 use orbment_core::{config::VisionConfig, ocr::OcrResult};
 use orbment_ui::D2dContext;
 pub use pin_window::PinInfo;
+pub const PIN_ACTION_ADD_TO_COLLAGE: &str = "vision.add_to_collage";
 use pin_window::{PinEvent, PinManager};
 use std::{
     path::{Path, PathBuf},
@@ -577,7 +578,7 @@ impl PrivacyNotice {
             Self::Detecting => "正在识别隐私…",
             Self::TouchUp => "点按补遮 · 拖动框选 · Esc 退出",
             Self::Miss => "此处没识别到，请直接拖框",
-            Self::Empty => "未找到隐私信息，点按或拖框补遮",
+            Self::Empty => "未自动识别到，仍可能有遗漏 · 点按或拖框补遮",
             Self::Failed => "本地识别失败，请手动遮挡",
         }
     }

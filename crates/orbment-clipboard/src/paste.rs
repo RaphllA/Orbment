@@ -4,11 +4,12 @@ use crate::{
         CF_DIB, CF_HDROP, CF_UNICODETEXT, Clipboard, GetForegroundWindow, GlobalLock, GlobalUnlock,
         Hwnd, INTERNAL, decode_image, format, limit, os_error,
     },
+    types::StoredImageFormat,
 };
 use anyhow::{Result, ensure};
 use image::ImageFormat;
 use orbment_core::{config::ClipboardConfig, i18n::tr};
-use std::{io::Cursor, mem::size_of};
+use std::{io::Cursor, mem::size_of, path::Path};
 
 #[link(name = "user32")]
 unsafe extern "system" {
@@ -95,6 +96,78 @@ fn unicode_bytes(text: &str) -> Result<Vec<u8>> {
         .collect())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClipboardFormatSpec {
+    Named(&'static str),
+    Standard(u32),
+}
+
+fn normalize_drop_path(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('/', "\\");
+    if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned()
+    }
+}
+
+fn build_image_clipboard_payloads(
+    raw: &[u8],
+    max: usize,
+) -> Result<Vec<(ClipboardFormatSpec, Vec<u8>)>> {
+    ensure!(!raw.is_empty(), "{}", tr("clipboard.error.invalid_image"));
+    ensure!(raw.len() <= max, "{}", tr("clipboard.error.too_large"));
+    let original_format = image::guess_format(raw)
+        .ok()
+        .and_then(StoredImageFormat::from_image_format);
+    let image = decode_image(raw, max)?;
+    let width = image.width();
+    let height = image.height();
+    ensure!(
+        width <= i32::MAX as u32 && height <= i32::MAX as u32,
+        "{}",
+        tr("clipboard.error.invalid_image")
+    );
+    let static_png = if original_format == Some(StoredImageFormat::Png) {
+        raw.to_vec()
+    } else {
+        let mut png = Cursor::new(Vec::new());
+        image.write_to(&mut png, ImageFormat::Png)?;
+        png.into_inner()
+    };
+    let rgba = image.into_rgba8();
+    let mut dib = vec![0u8; 40];
+    dib[..4].copy_from_slice(&40u32.to_le_bytes());
+    dib[4..8].copy_from_slice(&width.to_le_bytes());
+    dib[8..12].copy_from_slice(&height.to_le_bytes());
+    dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+    dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+    for y in (0..height).rev() {
+        for x in 0..width {
+            let [r, g, b, a] = rgba.get_pixel(x, y).0;
+            dib.extend_from_slice(&[b, g, r, a]);
+        }
+    }
+    let mut payloads = Vec::with_capacity(4);
+    match original_format {
+        Some(StoredImageFormat::Gif) => {
+            payloads.push((ClipboardFormatSpec::Named("GIF"), raw.to_vec()));
+            payloads.push((ClipboardFormatSpec::Named("image/gif"), raw.to_vec()));
+        }
+        Some(StoredImageFormat::Jpeg) => {
+            payloads.push((ClipboardFormatSpec::Named("JFIF"), raw.to_vec()));
+            payloads.push((ClipboardFormatSpec::Named("image/jpeg"), raw.to_vec()));
+        }
+        Some(StoredImageFormat::WebP) => {
+            payloads.push((ClipboardFormatSpec::Named("image/webp"), raw.to_vec()));
+        }
+        Some(StoredImageFormat::Png) | None => {}
+    }
+    payloads.push((ClipboardFormatSpec::Named("PNG"), static_png));
+    payloads.push((ClipboardFormatSpec::Standard(CF_DIB), dib));
+    Ok(payloads)
+}
+
 pub(crate) fn write(hwnd: Hwnd, content: &WriteContent, config: &ClipboardConfig) -> Result<()> {
     // Encode and validate before EmptyClipboard so failed input never destroys the user's clipboard.
     let formats: Vec<(u32, Vec<u8>)> = match content {
@@ -122,42 +195,30 @@ pub(crate) fn write(hwnd: Hwnd, content: &WriteContent, config: &ClipboardConfig
                     "{}",
                     tr("clipboard.error.invalid_content")
                 );
-                drop.extend(unicode_bytes(&path.to_string_lossy())?);
+                drop.extend(unicode_bytes(&normalize_drop_path(path))?);
             }
             drop.extend_from_slice(&[0, 0]);
             vec![(CF_HDROP, drop)]
         }
         WriteContent::Image(path) => {
+            let max = limit(config.capture.max_image_mb);
             let metadata = std::fs::metadata(path)?;
             ensure!(
-                metadata.len() <= limit(config.capture.max_image_mb) as u64,
+                metadata.len() <= max as u64,
                 "{}",
                 tr("clipboard.error.too_large")
             );
-            let image = decode_image(&std::fs::read(path)?, limit(config.capture.max_image_mb))?;
-            let mut png = Cursor::new(Vec::new());
-            image.write_to(&mut png, ImageFormat::Png)?;
-            let width = image.width();
-            let height = image.height();
-            ensure!(
-                width <= i32::MAX as u32 && height <= i32::MAX as u32,
-                "{}",
-                tr("clipboard.error.invalid_image")
-            );
-            let rgba = image.into_rgba8();
-            let mut dib = vec![0u8; 40];
-            dib[..4].copy_from_slice(&40u32.to_le_bytes());
-            dib[4..8].copy_from_slice(&width.to_le_bytes());
-            dib[8..12].copy_from_slice(&height.to_le_bytes());
-            dib[12..14].copy_from_slice(&1u16.to_le_bytes());
-            dib[14..16].copy_from_slice(&32u16.to_le_bytes());
-            for y in (0..height).rev() {
-                for x in 0..width {
-                    let [r, g, b, a] = rgba.get_pixel(x, y).0;
-                    dib.extend_from_slice(&[b, g, r, a]);
-                }
+            let raw = std::fs::read(path)?;
+            let payloads = build_image_clipboard_payloads(&raw, max)?;
+            let mut resolved = Vec::with_capacity(payloads.len());
+            for (spec, data) in payloads {
+                let id = match spec {
+                    ClipboardFormatSpec::Named(name) => format(name)?,
+                    ClipboardFormatSpec::Standard(id) => id,
+                };
+                resolved.push((id, data));
             }
-            vec![(format("PNG")?, png.into_inner()), (CF_DIB, dib)]
+            resolved
         }
     };
     if !matches!(content, WriteContent::Image(_)) {
@@ -292,7 +353,35 @@ pub fn paste_key_sequence(held_ctrl: bool, held_modifiers: &[u16]) -> Vec<(u16, 
 }
 #[cfg(test)]
 mod tests {
-    use super::paste_key_sequence;
+    use super::*;
+    use image::{Delay, DynamicImage, Frame, Rgba, RgbaImage, codecs::gif::GifEncoder};
+
+    fn synthetic_animated_gif() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = GifEncoder::new(&mut bytes);
+            let f1 = RgbaImage::from_pixel(4, 3, Rgba([220, 40, 40, 255]));
+            let f2 = RgbaImage::from_pixel(4, 3, Rgba([40, 180, 90, 255]));
+            encoder
+                .encode_frame(Frame::from_parts(
+                    f1,
+                    0,
+                    0,
+                    Delay::from_numer_denom_ms(60, 1),
+                ))
+                .unwrap();
+            encoder
+                .encode_frame(Frame::from_parts(
+                    f2,
+                    0,
+                    0,
+                    Delay::from_numer_denom_ms(80, 1),
+                ))
+                .unwrap();
+        }
+        bytes
+    }
+
     #[test]
     fn paste_masks_menu_modifiers_and_preserves_held_control() {
         assert_eq!(
@@ -311,5 +400,86 @@ mod tests {
             paste_key_sequence(true, &[]),
             vec![(0x11, false), (0x56, false), (0x56, true)]
         );
+    }
+
+    #[test]
+    fn image_clipboard_payloads_publish_original_formats_and_static_fallbacks() {
+        let gif = synthetic_animated_gif();
+        let gif_payloads = build_image_clipboard_payloads(&gif, limit(4)).unwrap();
+        let specs: Vec<_> = gif_payloads.iter().map(|(spec, _)| *spec).collect();
+        assert_eq!(
+            specs,
+            vec![
+                ClipboardFormatSpec::Named("GIF"),
+                ClipboardFormatSpec::Named("image/gif"),
+                ClipboardFormatSpec::Named("PNG"),
+                ClipboardFormatSpec::Standard(CF_DIB),
+            ]
+        );
+        assert_eq!(gif_payloads[0].1, gif);
+        assert_eq!(gif_payloads[1].1, gif);
+        assert_eq!(
+            image::guess_format(&gif_payloads[2].1).unwrap(),
+            ImageFormat::Png
+        );
+        assert_eq!(gif_payloads[3].1.len(), 40 + 4 * 3 * 4);
+
+        let mut jpg = Cursor::new(Vec::new());
+        DynamicImage::new_rgb8(6, 4)
+            .write_to(&mut jpg, ImageFormat::Jpeg)
+            .unwrap();
+        let jpg = jpg.into_inner();
+        let jpg_payloads = build_image_clipboard_payloads(&jpg, limit(4)).unwrap();
+        assert_eq!(
+            jpg_payloads
+                .iter()
+                .map(|(spec, _)| *spec)
+                .collect::<Vec<_>>(),
+            vec![
+                ClipboardFormatSpec::Named("JFIF"),
+                ClipboardFormatSpec::Named("image/jpeg"),
+                ClipboardFormatSpec::Named("PNG"),
+                ClipboardFormatSpec::Standard(CF_DIB),
+            ]
+        );
+        assert_eq!(jpg_payloads[0].1, jpg);
+
+        let mut webp = Cursor::new(Vec::new());
+        DynamicImage::new_rgba8(5, 5)
+            .write_to(&mut webp, ImageFormat::WebP)
+            .unwrap();
+        let webp = webp.into_inner();
+        let webp_payloads = build_image_clipboard_payloads(&webp, limit(4)).unwrap();
+        assert_eq!(
+            webp_payloads
+                .iter()
+                .map(|(spec, _)| *spec)
+                .collect::<Vec<_>>(),
+            vec![
+                ClipboardFormatSpec::Named("image/webp"),
+                ClipboardFormatSpec::Named("PNG"),
+                ClipboardFormatSpec::Standard(CF_DIB),
+            ]
+        );
+        assert_eq!(webp_payloads[0].1, webp);
+
+        // Existing PNG keeps exact original bytes without re-encoding.
+        let mut png = Cursor::new(Vec::new());
+        DynamicImage::new_rgba8(3, 2)
+            .write_to(&mut png, ImageFormat::Png)
+            .unwrap();
+        let png = png.into_inner();
+        let png_payloads = build_image_clipboard_payloads(&png, limit(4)).unwrap();
+        assert_eq!(
+            png_payloads
+                .iter()
+                .map(|(spec, _)| *spec)
+                .collect::<Vec<_>>(),
+            vec![
+                ClipboardFormatSpec::Named("PNG"),
+                ClipboardFormatSpec::Standard(CF_DIB),
+            ]
+        );
+        assert_eq!(png_payloads[0].1, png);
     }
 }
