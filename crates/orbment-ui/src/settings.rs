@@ -299,6 +299,7 @@ fn form_tabs(module: &str) -> &'static [FormTab] {
                         "贴图与历史",
                         &[
                             "pin.confirmation_flags",
+                            "pin.note_hotkey",
                             "pin.text_selectable_default",
                             "pin.double_click_text_select",
                             "pin.show_text_popup_menu",
@@ -6018,7 +6019,7 @@ fn options(key: &str) -> Option<&'static [&'static str]> {
         "backend" => &["BuiltinMft", "EverythingBridge"],
         "residency_mode" => &["Resident", "SnapshotIncrement", "OnDemandOnly"],
         "display_unit" => &["Dynamic", "Bytes", "KB", "MB", "GB", "TB"],
-        "ocr_engine_tier" => &["Ask", "WindowsNative", "OfflineOnnx"],
+        "ocr_engine_tier" => &["WindowsNative", "SmartOcr", "OfflineOnnx"],
         "cycle_mode" => &["Available", "All"],
         "switch_icon_mode" => &["Playback", "Recording", "Both", "Never"],
         "tooltip_info" => &["Playback", "Recording", "Both", "None"],

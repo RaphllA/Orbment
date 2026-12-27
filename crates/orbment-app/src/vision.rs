@@ -109,6 +109,12 @@ struct PinParams {
     y: Option<f64>,
     group: Option<String>,
 }
+// A high-detail retry may supersede a native request for the same revision.
+struct PinRead {
+    revision: u64,
+    path: PathBuf,
+    precise: bool,
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct IdParams {
@@ -226,20 +232,24 @@ impl Drop for OcrInputFile {
 
 impl OcrJob {
     fn recognize(self) -> Result<OcrResult> {
-        let _input = if self.image.is_some() {
+        if let Some(image) = self.image {
+            let result = self
+                .engine
+                .recognize_bgra(image.width, image.height, &image.pixels);
+            if let Some(result) = result {
+                return result;
+            }
             // Only a file exclusively created by this job may be removed.
             std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&self.path)?;
-            Some(OcrInputFile(self.path.clone()))
-        } else {
-            None
-        };
-        if let Some(image) = self.image {
+            let _input = OcrInputFile(self.path.clone());
             image.save_png(&self.path)?;
+            self.engine.recognize(&self.path)
+        } else {
+            self.engine.recognize(&self.path)
         }
-        self.engine.recognize(&self.path)
     }
 
     pub fn run(self) -> Result<Value> {
@@ -261,7 +271,7 @@ impl CaptureJob {
 
 enum Completion {
     LongShot(Rect, Result<LongShotOutcome>),
-    PinOcr(String, u64, PathBuf, Result<OcrResult>),
+    PinOcr(String, u64, PathBuf, Option<u64>, Result<OcrResult>),
     Ocr(Option<PathBuf>, Result<OcrResult>),
     Export(Result<PathBuf>),
     Capture(PathBuf, Result<Value>),
@@ -304,7 +314,7 @@ pub struct VisionModule {
     exported: Vec<PathBuf>,
     quick_contexts: Vec<QuickContext>,
     export_cancel: Option<Arc<AtomicBool>>,
-    ocr_pins: std::collections::HashMap<String, u64>,
+    ocr_pins: std::collections::HashMap<String, PinRead>,
     editor: Option<crate::recording_editor::RecordingEditor>,
     feedback: Option<orbment_ui::OverlayFloatingWindow>,
 }
@@ -501,6 +511,14 @@ impl VisionModule {
             self.offline = Some(engine);
             self.offline_config = offline_config;
         }
+        let tier = orbment_core::ocr::OcrRouter::detailed_tier(&ctx.config.app.ocr_engine_tier);
+        let privacy = self
+            .offline
+            .as_ref()
+            .filter(|e| tier == "OfflineOnnx" && e.is_ready())
+            .cloned();
+        self.service()?
+            .set_privacy_ocr(privacy, ctx.config.app.ocr_engine_tier == "SmartOcr");
         self.service()?.configure(&ctx.config.vision)?;
         if !self.shell_menu_cleaned {
             self.service()?.cleanup_shell_menu()?;
@@ -645,7 +663,9 @@ impl VisionModule {
             .engine
             .as_deref()
             .unwrap_or(&ctx.config.app.ocr_engine_tier);
-        let engine = ctx.ocr.resolve(tier)?;
+        let engine = ctx
+            .ocr
+            .resolve(orbment_core::ocr::OcrRouter::detailed_tier(tier))?;
         let (path, image) = if let Some(path) = request.image_path {
             (path, None)
         } else {
@@ -1243,21 +1263,49 @@ impl VisionModule {
         } else {
             crate::parameters::<IdParams>(params)?.id
         };
+        self.read_pin(id, false, ctx)
+    }
+
+    pub fn read_pin(&mut self, id: String, precise: bool, ctx: &CoreContext) -> Result<()> {
         let revision = self.service()?.pin_image_revision(&id)?;
-        if self.ocr_pins.get(&id) == Some(&revision) {
+        let tier = if precise {
+            ensure!(ctx.ocr.offline_ready(), "未安装高精度 OCR 模型");
+            "OfflineOnnx"
+        } else {
+            &ctx.config.app.ocr_engine_tier
+        };
+        let (decision, engine) = ctx.ocr.select(tier)?;
+        let detailed = decision == orbment_core::ocr::OcrDecision::OfflineOnnx;
+        if self
+            .ocr_pins
+            .get(&id)
+            .is_some_and(|active| active.revision == revision && (!detailed || active.precise))
+        {
             return Ok(());
         }
+        let scene = if decision == orbment_core::ocr::OcrDecision::WindowsNative {
+            self.service()?.pin_visible_scene_revision(&id)?
+        } else {
+            None
+        };
         let image = Arc::new(self.service()?.pin_ocr_image_data(&id)?);
         let path = Self::ocr_input_path();
         let job = OcrJob {
-            engine: ctx.ocr.resolve(&ctx.config.app.ocr_engine_tier)?,
+            engine: engine.context("请先选择 OCR 引擎")?,
             path,
             image: Some(image),
         };
-        self.ocr_pins.insert(id.clone(), revision);
+        self.ocr_pins.insert(
+            id.clone(),
+            PinRead {
+                revision,
+                path: job.path.clone(),
+                precise: detailed,
+            },
+        );
         let path = job.path.clone();
         self.pending_png_paths.insert(path.clone());
-        self.spawn(move || Completion::PinOcr(id, revision, path, job.recognize()));
+        self.spawn(move || Completion::PinOcr(id, revision, path, scene, job.recognize()));
         Ok(())
     }
     fn annotate(&mut self, params: Value) -> Result<()> {
@@ -1484,9 +1532,11 @@ impl VisionModule {
                                 }
                             }
                         }
-                        Completion::PinOcr(id, revision, path, result) => {
+                        Completion::PinOcr(id, revision, path, scene, result) => {
                             self.pending_png_paths.remove(&path);
-                            if self.ocr_pins.get(&id) != Some(&revision) {
+                            if self.ocr_pins.get(&id).is_none_or(|active| {
+                                active.revision != revision || active.path != path
+                            }) {
                                 return Ok(());
                             }
                             self.ocr_pins.remove(&id);
@@ -1494,7 +1544,7 @@ impl VisionModule {
                             if service.list_pins().iter().any(|pin| pin.id == id)
                                 && service.pin_image_revision(&id)? == revision
                             {
-                                service.set_pin_ocr(&id, result?)?;
+                                service.set_pin_ocr_for_scene(&id, result?, scene)?;
                             }
                         }
                         Completion::Ocr(path, result) => {
@@ -1951,12 +2001,12 @@ pub fn copy_recording_file(hwnd: HWND, path: &Path) -> Result<()> {
     Ok(())
 }
 
-enum ClipboardPin {
+pub(super) enum ClipboardPin {
     Image(CapturedImage),
     Text(String),
 }
 
-fn read_clipboard_pin(hwnd: HWND) -> Result<Option<ClipboardPin>> {
+pub(super) fn read_clipboard_pin(hwnd: HWND) -> Result<Option<ClipboardPin>> {
     use windows::Win32::{
         Foundation::HGLOBAL,
         Graphics::Gdi::{
@@ -2121,7 +2171,14 @@ mod tests {
     #[test]
     fn stale_pin_ocr_completion_preserves_the_replacement_request() {
         let mut module = module();
-        module.ocr_pins.insert("pin".into(), 2);
+        module.ocr_pins.insert(
+            "pin".into(),
+            PinRead {
+                revision: 1,
+                path: "new-source.png".into(),
+                precise: true,
+            },
+        );
         let old_path = PathBuf::from("old-source.png");
         module.pending_png_paths.insert(old_path.clone());
         module
@@ -2132,6 +2189,7 @@ mod tests {
                     "pin".into(),
                     1,
                     old_path.clone(),
+                    None,
                     Err(anyhow::anyhow!("obsolete")),
                 ),
             ))
@@ -2139,7 +2197,7 @@ mod tests {
         let (actions, errors) = module.poll();
         assert!(actions.is_empty());
         assert!(errors.is_empty());
-        assert_eq!(module.ocr_pins.get("pin"), Some(&2));
+        assert!(module.ocr_pins.get("pin").unwrap().precise);
         assert!(!module.pending_png_paths.contains(&old_path));
     }
 
@@ -2476,6 +2534,15 @@ mod tests {
             .prepare_ocr(json!({"engine":"OfflineOnnx"}), &ctx)
             .unwrap();
         assert!(Arc::ptr_eq(&chosen.engine, &offline));
+        ctx.config.app.ocr_engine_tier = "SmartOcr".into();
+        let full = module.prepare_ocr(Value::Null, &ctx).unwrap();
+        assert!(Arc::ptr_eq(&full.engine, &offline));
+        let fast = ctx.ocr.decision(&ctx.config.app.ocr_engine_tier).unwrap();
+        assert_eq!(fast, orbment_core::ocr::OcrDecision::WindowsNative);
+        let explicit = module
+            .prepare_ocr(json!({"engine":"WindowsNative"}), &ctx)
+            .unwrap();
+        assert!(!Arc::ptr_eq(&explicit.engine, &offline));
     }
 
     #[test]
@@ -2547,6 +2614,97 @@ mod tests {
         assert!(external.run().is_ok());
         assert_eq!(std::fs::read(&path).unwrap(), original);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn ocr_job_prefers_in_memory_bgra_without_temp_png_and_keeps_external_files_on_path() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct InMemoryOcr {
+            bgra_calls: AtomicUsize,
+            path_calls: AtomicUsize,
+            fail_bgra: AtomicBool,
+        }
+        impl OcrEngine for InMemoryOcr {
+            fn recognize(&self, path: &Path) -> Result<OcrResult> {
+                assert!(path.is_file());
+                self.path_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(OcrResult {
+                    text: "from-path".into(),
+                    ..Default::default()
+                })
+            }
+
+            fn recognize_bgra(
+                &self,
+                width: u32,
+                height: u32,
+                bgra: &[u8],
+            ) -> Option<Result<OcrResult>> {
+                self.bgra_calls.fetch_add(1, Ordering::Relaxed);
+                assert_eq!((width, height), (1, 1));
+                assert_eq!(bgra, image().pixels.as_slice());
+                Some(if self.fail_bgra.load(Ordering::Relaxed) {
+                    Err(anyhow::anyhow!("in-memory failed"))
+                } else {
+                    Ok(OcrResult {
+                        text: "in-memory".into(),
+                        ..Default::default()
+                    })
+                })
+            }
+        }
+
+        let engine = Arc::new(InMemoryOcr {
+            bgra_calls: AtomicUsize::new(0),
+            path_calls: AtomicUsize::new(0),
+            fail_bgra: AtomicBool::new(false),
+        });
+        let temp_path = VisionModule::ocr_input_path();
+        let in_memory = OcrJob {
+            engine: engine.clone(),
+            path: temp_path.clone(),
+            image: Some(shared_image()),
+        };
+        assert_eq!(in_memory.run().unwrap()["text"], "in-memory");
+        assert!(!temp_path.exists());
+        assert_eq!(engine.bgra_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(engine.path_calls.load(Ordering::Relaxed), 0);
+
+        // Even an unwritable path succeeds because in-memory OCR never writes a PNG.
+        let unwritable = OcrJob {
+            engine: engine.clone(),
+            path: std::env::temp_dir(),
+            image: Some(shared_image()),
+        };
+        assert_eq!(unwritable.run().unwrap()["text"], "in-memory");
+        assert_eq!(engine.bgra_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(engine.path_calls.load(Ordering::Relaxed), 0);
+
+        // In-memory failures propagate directly instead of falling back to temp PNG encoding.
+        engine.fail_bgra.store(true, Ordering::Relaxed);
+        let failed = OcrJob {
+            engine: engine.clone(),
+            path: temp_path.clone(),
+            image: Some(shared_image()),
+        };
+        assert!(failed.run().is_err());
+        assert!(!temp_path.exists());
+        assert_eq!(engine.bgra_calls.load(Ordering::Relaxed), 3);
+        assert_eq!(engine.path_calls.load(Ordering::Relaxed), 0);
+
+        // External file requests still take the path-based entry point and preserve the file.
+        image().save_png(&temp_path).unwrap();
+        let external = OcrJob {
+            engine: engine.clone(),
+            path: temp_path.clone(),
+            image: None,
+        };
+        assert_eq!(external.run().unwrap()["text"], "from-path");
+        assert!(temp_path.is_file());
+        assert_eq!(engine.bgra_calls.load(Ordering::Relaxed), 3);
+        assert_eq!(engine.path_calls.load(Ordering::Relaxed), 1);
+        std::fs::remove_file(temp_path).unwrap();
     }
 
     #[test]

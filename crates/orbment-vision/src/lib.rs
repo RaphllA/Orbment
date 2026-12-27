@@ -98,6 +98,13 @@ impl VisionService {
             excluded: false,
         })
     }
+    pub fn set_privacy_ocr(&mut self, engine: Option<Arc<ocr_onnx::OnnxOcr>>, smart: bool) {
+        let reader = PrivacyReader { engine, smart };
+        if let Some(capture) = &mut self.capture {
+            capture.set_privacy_ocr(reader.clone());
+        }
+        self.pins.set_privacy_ocr(reader);
+    }
     pub fn configure(&mut self, config: &VisionConfig) -> Result<()> {
         self.config = config.clone();
         self.pins.configure(config)?;
@@ -138,6 +145,7 @@ impl VisionService {
         } else if matches!(config.select_mode.as_str(), "Polygon" | "Freehand") {
             capture.set_shape(SelectionShape::Polygon(Vec::new()));
         }
+        capture.set_privacy_ocr(self.pins.privacy_ocr.clone());
         capture.configure(config);
         capture.configure_mark(&self.config.mark);
         self.capture = Some(capture);
@@ -319,6 +327,17 @@ impl VisionService {
     ) -> Result<()> {
         self.pins
             .set_controls(id, topmost, locked, penetrate, thumbnail, opacity)
+    }
+    pub fn pin_visible_scene_revision(&self, id: &str) -> Result<Option<u64>> {
+        self.pins.visible_scene_revision(id)
+    }
+    pub fn set_pin_ocr_for_scene(
+        &mut self,
+        id: &str,
+        result: OcrResult,
+        scene: Option<u64>,
+    ) -> Result<()> {
+        self.pins.set_ocr_for_scene(id, result, scene)
     }
     pub fn set_pin_ocr(&mut self, id: &str, result: OcrResult) -> Result<()> {
         self.pins.set_ocr(id, result)
@@ -543,7 +562,10 @@ pub(crate) const PRIVACY_NOTICE_DURATION_MS: u32 = 2500;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PrivacyNotice {
+    Preview,
     Detecting,
+    TouchUp,
+    Miss,
     Empty,
     Failed,
 }
@@ -551,8 +573,11 @@ pub(crate) enum PrivacyNotice {
 impl PrivacyNotice {
     pub(crate) fn label(self) -> &'static str {
         match self {
+            Self::Preview => "仅预览原图 · 导出仍遮挡 · Esc 恢复",
             Self::Detecting => "正在识别隐私…",
-            Self::Empty => "没有找到候选位置，请检查后手动补遮",
+            Self::TouchUp => "点按补遮 · 拖动框选 · Esc 退出",
+            Self::Miss => "此处没识别到，请直接拖框",
+            Self::Empty => "未找到隐私信息，点按或拖框补遮",
             Self::Failed => "本地识别失败，请手动遮挡",
         }
     }
@@ -560,7 +585,7 @@ impl PrivacyNotice {
 
 pub(crate) struct PrivacyResult {
     id: u64,
-    outcome: Result<Vec<PrivacyMaskRegion>>,
+    outcome: Result<PrivacyScan>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -580,12 +605,326 @@ struct PrivacyInFlight<S> {
     cancelled: Arc<std::sync::atomic::AtomicBool>,
 }
 
+type PrivacyTask = Box<dyn FnOnce() -> Result<PrivacyScan> + Send>;
+type PrivacyWake = Box<dyn FnOnce() + Send>;
+
+struct PrivacyJob {
+    id: u64,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+    tx: std::sync::mpsc::Sender<PrivacyResult>,
+    run: PrivacyTask,
+    wake: Option<PrivacyWake>,
+}
+
+struct PrivacyWorkerState {
+    running: bool,
+    pending: Option<PrivacyJob>,
+}
+
+struct PrivacyWorker {
+    state: Arc<std::sync::Mutex<PrivacyWorkerState>>,
+}
+
+impl PrivacyWorker {
+    fn new() -> Self {
+        Self {
+            state: Arc::new(std::sync::Mutex::new(PrivacyWorkerState {
+                running: false,
+                pending: None,
+            })),
+        }
+    }
+
+    fn lock_state(
+        state: &std::sync::Mutex<PrivacyWorkerState>,
+    ) -> std::sync::MutexGuard<'_, PrivacyWorkerState> {
+        state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn clear_pending(&self) {
+        let dropped = {
+            let mut state = Self::lock_state(&self.state);
+            state.pending.take()
+        };
+        if let Some(job) = dropped {
+            job.cancelled
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn submit(&self, job: PrivacyJob) -> std::io::Result<()> {
+        let (need_spawn, replaced) = {
+            let mut state = Self::lock_state(&self.state);
+            let replaced = state.pending.replace(job);
+            if state.running {
+                (false, replaced)
+            } else {
+                state.running = true;
+                (true, replaced)
+            }
+        };
+        if let Some(old) = replaced {
+            old.cancelled
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        if !need_spawn {
+            return Ok(());
+        }
+
+        let shared = Arc::clone(&self.state);
+        let spawn_result = std::thread::Builder::new()
+            .name("orbment-privacy".into())
+            .spawn(move || Self::run_loop(shared));
+        if let Err(error) = spawn_result {
+            let dropped = {
+                let mut state = Self::lock_state(&self.state);
+                state.running = false;
+                state.pending.take()
+            };
+            drop(dropped);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn run_loop(shared: Arc<std::sync::Mutex<PrivacyWorkerState>>) {
+        use std::sync::atomic::Ordering;
+
+        struct RunningGuard<'a> {
+            state: &'a std::sync::Mutex<PrivacyWorkerState>,
+            active: bool,
+        }
+
+        impl Drop for RunningGuard<'_> {
+            fn drop(&mut self) {
+                if !self.active {
+                    return;
+                }
+                let dropped = {
+                    let mut state = PrivacyWorker::lock_state(self.state);
+                    state.running = false;
+                    state.pending.take()
+                };
+                drop(dropped);
+            }
+        }
+
+        let mut guard = RunningGuard {
+            state: &shared,
+            active: true,
+        };
+        loop {
+            let job = {
+                let mut state = Self::lock_state(&shared);
+                let Some(job) = state.pending.take() else {
+                    state.running = false;
+                    guard.active = false;
+                    break;
+                };
+                job
+            };
+            let PrivacyJob {
+                id,
+                cancelled,
+                tx,
+                run,
+                wake,
+            } = job;
+            if cancelled.load(Ordering::Acquire) {
+                continue;
+            }
+            let outcome = run();
+            if cancelled.load(Ordering::Acquire) {
+                continue;
+            }
+            if tx.send(PrivacyResult { id, outcome }).is_err() || cancelled.load(Ordering::Acquire)
+            {
+                continue;
+            }
+            if let Some(wake) = wake {
+                wake();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn is_running(&self) -> bool {
+        Self::lock_state(&self.state).running
+    }
+}
+
+fn wake_privacy_window(wake_hwnd: isize, message: u32) {
+    use windows::Win32::{
+        Foundation::{HWND, LPARAM, WPARAM},
+        UI::WindowsAndMessaging::PostMessageW,
+    };
+
+    unsafe {
+        let _ = PostMessageW(
+            Some(HWND(wake_hwnd as *mut _)),
+            message,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    }
+}
+
+fn window_wake(wake_hwnd: isize, message: u32) -> Option<PrivacyWake> {
+    if wake_hwnd == 0 {
+        return None;
+    }
+    Some(Box::new(move || wake_privacy_window(wake_hwnd, message)))
+}
+
+#[derive(Default, Debug)]
+pub(crate) struct PrivacyScan {
+    automatic: Vec<PrivacyMaskRegion>,
+    targets: Vec<PrivacyMaskRegion>,
+}
+
+#[derive(Default)]
+struct TouchUp {
+    targets: Vec<PrivacyMaskRegion>,
+    size: (u32, u32),
+    offset: Point,
+}
+
+impl TouchUp {
+    // A second, vertically distinct portrait confirms this is an avatar column,
+    // not two overlapping guesses for the same icon.
+    fn in_avatar_column(&self, point: Point) -> bool {
+        let mut first: Option<Rect> = None;
+        for target in self.targets.iter().filter(|r| r.avatar) {
+            let b = target.bounds;
+            // Inline reply icons sit in the text column. They must not prevent
+            // tapping a nickname at the same x coordinate on another line.
+            let edge = b.x.min(f64::from(self.size.0) - b.x - b.width);
+            if edge > b.width || point.x < b.x || point.x > b.x + b.width {
+                continue;
+            }
+            if let Some(a) = first {
+                if (a.y - b.y).abs() >= a.height.max(b.height) * 0.8
+                    && (a.x - b.x).abs() <= a.width * 0.30
+                    && (0.7..=1.4).contains(&(b.width / a.width))
+                {
+                    return true;
+                }
+            } else {
+                first = Some(b);
+            }
+        }
+        false
+    }
+
+    fn pick(&self, point: Point) -> Option<PrivacyMaskRegion> {
+        // A true portrait hit wins even when an OCR line was queued first.
+        if let Some(hit) = self
+            .targets
+            .iter()
+            .find(|m| m.avatar && m.bounds.contains(point))
+        {
+            return Some(*hit);
+        }
+        let portrait_only = self.in_avatar_column(point);
+        let mut best = None;
+        let mut distance = f64::INFINITY;
+        for candidate in &self.targets {
+            if portrait_only && !candidate.avatar {
+                continue;
+            }
+            let b = candidate.bounds;
+            let dx = (b.x - point.x).max(point.x - b.x - b.width).max(0.);
+            let dy = (b.y - point.y).max(point.y - b.y - b.height).max(0.);
+            let d = dx * dx + dy * dy;
+            if d < distance && d <= (b.height * 0.30).clamp(3., 10.).powi(2) {
+                best = Some(*candidate);
+                distance = d;
+                if d == 0. {
+                    break;
+                }
+            }
+        }
+        best
+    }
+}
+
+impl<S> PrivacySession<S> {
+    fn with_engine(reader: PrivacyReader) -> Self {
+        let mut session = Self::default();
+        session.reader = reader;
+        session
+    }
+    fn touchup_mark(
+        &self,
+        first: Point,
+        last: Point,
+    ) -> Option<(canvas_mark::MarkKind, canvas_mark::MarkStyle)> {
+        let touch = &self.touch;
+        let local = |p: Point| Point {
+            x: p.x - touch.offset.x,
+            y: p.y - touch.offset.y,
+        };
+        let a = local(first);
+        let b = local(last);
+        let bounds = Rect::from_points(a, b);
+        let region = if bounds.width.max(bounds.height) <= 4. {
+            touch.pick(a)?
+        } else {
+            PrivacyMaskRegion {
+                bounds,
+                avatar: false,
+            }
+        };
+        privacy_mark(region, &self.styles, touch.size, touch.offset)
+    }
+    fn tap_pixels(
+        &self,
+        first: Point,
+        last: Point,
+        source: &CapturedImage,
+        source_origin: Point,
+    ) -> Option<(canvas_mark::MarkKind, canvas_mark::MarkStyle)> {
+        if (first.x - last.x).abs().max((first.y - last.y).abs()) > 4. {
+            return None;
+        }
+        let local = Point {
+            x: first.x - source_origin.x,
+            y: first.y - source_origin.y,
+        };
+        let mut found = privacy::at_point(source, local)?;
+        let tap = Point {
+            x: first.x - self.touch.offset.x,
+            y: first.y - self.touch.offset.y,
+        };
+        if !found.avatar && self.touch.in_avatar_column(tap) {
+            return None;
+        }
+        found.bounds.x += source_origin.x - self.touch.offset.x;
+        found.bounds.y += source_origin.y - self.touch.offset.y;
+        privacy_mark(found, &self.styles, self.touch.size, self.touch.offset)
+    }
+    fn end_touchup(&mut self) {
+        self.touch = TouchUp::default();
+        self.clear_transient_notice();
+    }
+}
+#[derive(Clone, Default)]
+pub(crate) struct PrivacyReader {
+    engine: Option<Arc<ocr_onnx::OnnxOcr>>,
+    smart: bool,
+}
+
 pub(crate) struct PrivacySession<S> {
+    reader: PrivacyReader,
+    touch: TouchUp,
     styles: VisionPrivacyMaskConfig,
     next_id: u64,
     in_flight: Option<PrivacyInFlight<S>>,
     tx: std::sync::mpsc::Sender<PrivacyResult>,
     rx: std::sync::mpsc::Receiver<PrivacyResult>,
+    worker: PrivacyWorker,
     notice: Option<PrivacyNotice>,
 }
 
@@ -593,11 +932,14 @@ impl<S> Default for PrivacySession<S> {
     fn default() -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
         Self {
+            reader: PrivacyReader::default(),
+            touch: TouchUp::default(),
             styles: VisionPrivacyMaskConfig::default(),
             next_id: 0,
             in_flight: None,
             tx,
             rx,
+            worker: PrivacyWorker::new(),
             notice: None,
         }
     }
@@ -621,7 +963,12 @@ impl<S> PrivacySession<S> {
     pub(crate) fn clear_transient_notice(&mut self) -> bool {
         if matches!(
             self.notice,
-            Some(PrivacyNotice::Empty | PrivacyNotice::Failed)
+            Some(
+                PrivacyNotice::Empty
+                    | PrivacyNotice::Failed
+                    | PrivacyNotice::TouchUp
+                    | PrivacyNotice::Miss
+            )
         ) {
             self.notice = None;
             true
@@ -635,6 +982,7 @@ impl<S> PrivacySession<S> {
             job.cancelled
                 .store(true, std::sync::atomic::Ordering::Release);
         }
+        self.worker.clear_pending();
         if self.notice == Some(PrivacyNotice::Detecting) {
             self.notice = None;
         }
@@ -651,7 +999,18 @@ impl<S> PrivacySession<S> {
 
     #[cfg(test)]
     pub(crate) fn push_synthetic_result(&self, id: u64, outcome: Result<Vec<PrivacyMaskRegion>>) {
-        let _ = self.tx.send(PrivacyResult { id, outcome });
+        let _ = self.tx.send(PrivacyResult {
+            id,
+            outcome: outcome.map(|automatic| PrivacyScan {
+                automatic,
+                ..Default::default()
+            }),
+        });
+    }
+
+    #[cfg(test)]
+    fn worker_running(&self) -> bool {
+        self.worker.is_running()
     }
 }
 
@@ -697,6 +1056,35 @@ impl<S: PartialEq> PrivacySession<S> {
         Some((id, cancelled))
     }
 
+    fn begin_job<F>(
+        &mut self,
+        snapshot: S,
+        image_size: (u32, u32),
+        offset: Point,
+        run: F,
+        wake: Option<PrivacyWake>,
+    ) -> Result<bool>
+    where
+        F: FnOnce() -> Result<PrivacyScan> + Send + 'static,
+    {
+        let Some((id, cancelled)) = self.start_job(snapshot, image_size, offset) else {
+            return Ok(false);
+        };
+        let job = PrivacyJob {
+            id,
+            cancelled,
+            tx: self.tx.clone(),
+            run: Box::new(run),
+            wake,
+        };
+        if let Err(error) = self.worker.submit(job) {
+            self.in_flight = None;
+            self.notice = Some(PrivacyNotice::Failed);
+            return Err(error.into());
+        }
+        Ok(true)
+    }
+
     pub(crate) fn begin(
         &mut self,
         snapshot: S,
@@ -705,47 +1093,71 @@ impl<S: PartialEq> PrivacySession<S> {
         wake_hwnd: isize,
         message: u32,
     ) -> Result<bool> {
-        use std::sync::atomic::Ordering;
-        use windows::Win32::{
-            Foundation::{HWND, LPARAM, WPARAM},
-            UI::WindowsAndMessaging::PostMessageW,
-        };
+        self.begin_with_words(snapshot, image, None, offset, wake_hwnd, message)
+    }
 
-        let Some((id, cancelled)) = self.start_job(snapshot, (image.width, image.height), offset)
-        else {
-            return Ok(false);
-        };
-        let tx = self.tx.clone();
-        let worker = std::thread::Builder::new()
-            .name("orbment-privacy".into())
-            .spawn(move || {
-                if cancelled.load(Ordering::Acquire) {
-                    return;
+    pub(crate) fn begin_with_words(
+        &mut self,
+        snapshot: S,
+        image: CapturedImage,
+        cached: Option<Arc<OcrResult>>,
+        offset: Point,
+        wake_hwnd: isize,
+        message: u32,
+    ) -> Result<bool> {
+        let image_size = (image.width, image.height);
+        let PrivacyReader { engine, smart } = self.reader.clone();
+        self.begin_job(
+            snapshot,
+            image_size,
+            offset,
+            move || {
+                // Stay on the worker. A confirmed Discord layout needs no model
+                // load in smart mode. Other layouts keep the selected OCR path.
+                if smart && let Some(result) = privacy::chat_masks(&image) {
+                    return Ok(result);
                 }
-                let outcome = detect_privacy_local(&image);
-                if cancelled.load(Ordering::Acquire) {
-                    return;
+                // Only Windows words are cached by pin text selection. A detailed
+                // privacy request must not silently reuse those lower-detail words.
+                if let Some(engine) = engine {
+                    let words =
+                        engine.recognize_pixels(image.width, image.height, &image.pixels)?;
+                    Ok(privacy::scan(&image, &words))
+                } else if let Some(words) = cached {
+                    Ok(privacy::scan(&image, &words))
+                } else {
+                    detect_privacy_local(&image)
                 }
-                if tx.send(PrivacyResult { id, outcome }).is_ok()
-                    && !cancelled.load(Ordering::Acquire)
-                    && wake_hwnd != 0
-                {
-                    unsafe {
-                        let _ = PostMessageW(
-                            Some(HWND(wake_hwnd as *mut _)),
-                            message,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
-                    }
-                }
-            });
-        if let Err(error) = worker {
-            self.in_flight = None;
-            self.notice = Some(PrivacyNotice::Failed);
-            return Err(error.into());
-        }
-        Ok(true)
+            },
+            window_wake(wake_hwnd, message),
+        )
+    }
+
+    #[cfg(test)]
+    fn begin_with<F, W>(
+        &mut self,
+        snapshot: S,
+        image_size: (u32, u32),
+        offset: Point,
+        run: F,
+        wake: W,
+    ) -> Result<bool>
+    where
+        F: FnOnce() -> Result<Vec<PrivacyMaskRegion>> + Send + 'static,
+        W: FnOnce() + Send + 'static,
+    {
+        self.begin_job(
+            snapshot,
+            image_size,
+            offset,
+            move || {
+                run().map(|automatic| PrivacyScan {
+                    automatic,
+                    ..Default::default()
+                })
+            },
+            Some(Box::new(wake)),
+        )
     }
 
     #[cfg(test)]
@@ -781,8 +1193,17 @@ impl<S: PartialEq> PrivacySession<S> {
             }
             return PrivacyApply::Stale;
         }
+        self.touch = TouchUp {
+            size: job.image_size,
+            offset: job.offset,
+            ..Default::default()
+        };
         match result.outcome {
-            Ok(regions) => {
+            Ok(PrivacyScan {
+                automatic: regions,
+                targets,
+            }) => {
+                self.touch.targets = targets;
                 let inserted = apply_privacy_regions(
                     scene,
                     &regions,
@@ -806,105 +1227,13 @@ impl<S: PartialEq> PrivacySession<S> {
     }
 }
 
-fn bgra_to_software_bitmap(
-    image: &CapturedImage,
-) -> Result<windows::Graphics::Imaging::SoftwareBitmap> {
-    use anyhow::Context;
-    use windows::{
-        Foundation::IClosable,
-        Graphics::Imaging::{
-            BitmapAlphaMode, BitmapBufferAccessMode, BitmapPixelFormat, SoftwareBitmap,
-        },
-        Win32::System::WinRT::IMemoryBufferByteAccess,
-        core::Interface,
-    };
-
-    image.validate()?;
-    let width = i32::try_from(image.width).context("Image width exceeds WinRT range")?;
-    let height = i32::try_from(image.height).context("Image height exceeds WinRT range")?;
-    let bitmap = SoftwareBitmap::CreateWithAlpha(
-        BitmapPixelFormat::Bgra8,
-        width,
-        height,
-        BitmapAlphaMode::Ignore,
+fn detect_privacy_local(image: &CapturedImage) -> Result<PrivacyScan> {
+    let ocr = orbment_core::ocr::WindowsNativeOcr::default().recognize_bgra_in_memory(
+        image.width,
+        image.height,
+        &image.pixels,
     )?;
-    let write_result = (|| -> Result<()> {
-        let buffer = bitmap.LockBuffer(BitmapBufferAccessMode::Write)?;
-        let plane = buffer.GetPlaneDescription(0)?;
-        let reference = buffer.CreateReference()?;
-        let access: IMemoryBufferByteAccess = reference.cast()?;
-        let mut data = std::ptr::null_mut();
-        let mut capacity = 0u32;
-        unsafe {
-            access.GetBuffer(&mut data, &mut capacity)?;
-        }
-        let copy_result = (|| -> Result<()> {
-            let row_bytes = (image.width as usize)
-                .checked_mul(4)
-                .context("Image row size overflow")?;
-            let start =
-                usize::try_from(plane.StartIndex).context("Invalid SoftwareBitmap plane start")?;
-            let stride =
-                usize::try_from(plane.Stride).context("Invalid SoftwareBitmap plane stride")?;
-            let rows = image.height as usize;
-            ensure!(
-                !data.is_null() && stride >= row_bytes,
-                "Invalid SoftwareBitmap buffer layout"
-            );
-            let required = start
-                .checked_add(
-                    rows.saturating_sub(1)
-                        .checked_mul(stride)
-                        .and_then(|v| v.checked_add(row_bytes))
-                        .context("SoftwareBitmap buffer size overflow")?,
-                )
-                .context("SoftwareBitmap buffer offset overflow")?;
-            ensure!(
-                required <= capacity as usize,
-                "SoftwareBitmap buffer smaller than image"
-            );
-            let dst = unsafe { std::slice::from_raw_parts_mut(data, capacity as usize) };
-            for (y, src_row) in image.pixels.chunks_exact(row_bytes).enumerate() {
-                let offset = start + y * stride;
-                dst[offset..offset + row_bytes].copy_from_slice(src_row);
-            }
-            Ok(())
-        })();
-        drop(access);
-        if let Ok(closable) = reference.cast::<IClosable>() {
-            let _ = closable.Close();
-        }
-        drop(reference);
-        let _ = buffer.Close();
-        copy_result
-    })();
-    if let Err(error) = write_result {
-        let _ = bitmap.Close();
-        return Err(error);
-    }
-    Ok(bitmap)
-}
-
-fn detect_privacy_local(image: &CapturedImage) -> Result<Vec<PrivacyMaskRegion>> {
-    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
-
-    struct MtaGuard;
-    impl Drop for MtaGuard {
-        fn drop(&mut self) {
-            unsafe {
-                RoUninitialize();
-            }
-        }
-    }
-    unsafe {
-        RoInitialize(RO_INIT_MULTITHREADED)?;
-    }
-    let _mta = MtaGuard;
-    let bitmap = bgra_to_software_bitmap(image)?;
-    let ocr = orbment_core::ocr::WindowsNativeOcr::default().recognize_bitmap(&bitmap);
-    let _ = bitmap.Close();
-    let ocr = ocr?;
-    Ok(crate::privacy::detect(image, &ocr))
+    Ok(crate::privacy::scan(image, &ocr))
 }
 
 fn privacy_mark(
@@ -974,7 +1303,7 @@ fn apply_privacy_regions(
     let mut inserted = 0;
     for &region in regions {
         if let Some((kind, style)) = privacy_mark(region, styles, image_size, offset) {
-            scene.add(kind, style);
+            scene.add_privacy(kind, style);
             inserted += 1;
         }
     }
@@ -1169,5 +1498,533 @@ mod privacy_integration_tests {
             Some(PrivacyNotice::Failed)
         );
         assert!(session.clear_transient_notice());
+    }
+
+    struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn sample_region(x: f64) -> PrivacyMaskRegion {
+        PrivacyMaskRegion {
+            bounds: Rect {
+                x,
+                y: 10.0,
+                width: 30.0,
+                height: 20.0,
+            },
+            avatar: false,
+        }
+    }
+
+    fn wait_until(predicate: impl Fn() -> bool, context: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !predicate() {
+            assert!(std::time::Instant::now() < deadline, "{context}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    fn wait_idle<S>(session: &PrivacySession<S>) {
+        wait_until(
+            || !session.worker_running(),
+            "privacy worker should exit when idle",
+        );
+    }
+
+    #[test]
+    fn privacy_worker_coalesces_pending_drops_stale_image_and_exits_idle() {
+        use std::{
+            sync::{
+                Mutex,
+                atomic::{AtomicBool, AtomicUsize, Ordering},
+                mpsc,
+            },
+            time::Duration,
+        };
+
+        let mut scene = Scene::default();
+        let mut session = PrivacySession::default();
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let executed = Arc::new(Mutex::new(Vec::new()));
+        let (wake_tx, wake_rx) = mpsc::channel();
+
+        let (started1_tx, started1_rx) = mpsc::channel();
+        let (release1_tx, release1_rx) = mpsc::channel();
+        let img1_dropped = Arc::new(AtomicBool::new(false));
+        let img2_dropped = Arc::new(AtomicBool::new(false));
+        let img3_dropped = Arc::new(AtomicBool::new(false));
+        let dup_dropped = Arc::new(AtomicBool::new(false));
+
+        let active1 = Arc::clone(&active);
+        let max1 = Arc::clone(&max_concurrent);
+        let executed1 = Arc::clone(&executed);
+        let wake1 = wake_tx.clone();
+        let flag1 = DropFlag(Arc::clone(&img1_dropped));
+        assert!(
+            session
+                .begin_with(
+                    1u64,
+                    (120, 80),
+                    Point::default(),
+                    move || {
+                        let _img = flag1;
+                        let now = active1.fetch_add(1, Ordering::AcqRel) + 1;
+                        max1.fetch_max(now, Ordering::AcqRel);
+                        executed1.lock().unwrap().push(1u64);
+                        let _ = started1_tx.send(());
+                        let _ = release1_rx.recv();
+                        active1.fetch_sub(1, Ordering::AcqRel);
+                        Ok(vec![sample_region(10.0)])
+                    },
+                    move || {
+                        let _ = wake1.send(1u64);
+                    },
+                )
+                .unwrap()
+        );
+        started1_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("job 1 should start");
+
+        // Job 2 queues behind job 1 without starting a second concurrent run.
+        let executed2 = Arc::clone(&executed);
+        let wake2 = wake_tx.clone();
+        let flag2 = DropFlag(Arc::clone(&img2_dropped));
+        assert!(
+            session
+                .begin_with(
+                    2u64,
+                    (120, 80),
+                    Point::default(),
+                    move || {
+                        let _img = flag2;
+                        executed2.lock().unwrap().push(2u64);
+                        Ok(vec![sample_region(20.0)])
+                    },
+                    move || {
+                        let _ = wake2.send(2u64);
+                    },
+                )
+                .unwrap()
+        );
+        assert!(!img2_dropped.load(Ordering::Acquire));
+
+        // Job 3 replaces pending job 2 and drops job 2's image immediately.
+        let active3 = Arc::clone(&active);
+        let max3 = Arc::clone(&max_concurrent);
+        let executed3 = Arc::clone(&executed);
+        let wake3 = wake_tx.clone();
+        let flag3 = DropFlag(Arc::clone(&img3_dropped));
+        assert!(
+            session
+                .begin_with(
+                    3u64,
+                    (120, 80),
+                    Point::default(),
+                    move || {
+                        let _img = flag3;
+                        let now = active3.fetch_add(1, Ordering::AcqRel) + 1;
+                        max3.fetch_max(now, Ordering::AcqRel);
+                        executed3.lock().unwrap().push(3u64);
+                        active3.fetch_sub(1, Ordering::AcqRel);
+                        Ok(vec![sample_region(30.0)])
+                    },
+                    move || {
+                        let _ = wake3.send(3u64);
+                    },
+                )
+                .unwrap()
+        );
+        assert!(img2_dropped.load(Ordering::Acquire));
+        assert!(!img1_dropped.load(Ordering::Acquire));
+        assert!(!img3_dropped.load(Ordering::Acquire));
+
+        // Duplicate trigger for the latest pending snapshot is ignored and drops immediately.
+        let dup_flag = DropFlag(Arc::clone(&dup_dropped));
+        assert!(
+            !session
+                .begin_with(
+                    3u64,
+                    (120, 80),
+                    Point::default(),
+                    move || {
+                        let _img = dup_flag;
+                        Ok(Vec::new())
+                    },
+                    || {},
+                )
+                .unwrap()
+        );
+        assert!(dup_dropped.load(Ordering::Acquire));
+        assert_eq!(
+            session.notice_for(Some(&3u64)),
+            Some(PrivacyNotice::Detecting)
+        );
+
+        let _ = release1_tx.send(());
+        assert_eq!(
+            wake_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("job 3 should wake"),
+            3u64
+        );
+        assert!(wake_rx.try_recv().is_err());
+        assert!(img1_dropped.load(Ordering::Acquire));
+        assert!(img3_dropped.load(Ordering::Acquire));
+        assert_eq!(max_concurrent.load(Ordering::Acquire), 1);
+        assert_eq!(*executed.lock().unwrap(), vec![1u64, 3u64]);
+
+        let results = session.drain();
+        assert_eq!(results.len(), 1);
+        assert_eq!(
+            session.accept(results.into_iter().next().unwrap(), Some(&3u64), &mut scene),
+            PrivacyApply::Applied(1)
+        );
+        assert_eq!(session.notice_for(Some(&3u64)), None);
+        wait_idle(&session);
+
+        // Next request starts a fresh on-demand worker and exits again once done.
+        let wake4 = wake_tx;
+        assert!(
+            session
+                .begin_with(
+                    4u64,
+                    (120, 80),
+                    Point::default(),
+                    || Ok(vec![sample_region(40.0)]),
+                    move || {
+                        let _ = wake4.send(4u64);
+                    },
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            wake_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("job 4 should wake"),
+            4u64
+        );
+        wait_idle(&session);
+    }
+
+    #[test]
+    fn privacy_cancel_and_drop_release_pending_and_suppress_writeback() {
+        use std::{
+            sync::{
+                atomic::{AtomicBool, Ordering},
+                mpsc,
+            },
+            time::Duration,
+        };
+
+        // Cancel clears pending image immediately and suppresses running job writeback.
+        let mut session = PrivacySession::default();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let pending_dropped = Arc::new(AtomicBool::new(false));
+        let pending_ran = Arc::new(AtomicBool::new(false));
+        let woke = Arc::new(AtomicBool::new(false));
+
+        let woke1 = Arc::clone(&woke);
+        assert!(
+            session
+                .begin_with(
+                    1u64,
+                    (100, 100),
+                    Point::default(),
+                    move || {
+                        let _ = started_tx.send(());
+                        let _ = release_rx.recv();
+                        Ok(vec![sample_region(10.0)])
+                    },
+                    move || {
+                        woke1.store(true, Ordering::Release);
+                    },
+                )
+                .unwrap()
+        );
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("running job should start");
+
+        let flag = DropFlag(Arc::clone(&pending_dropped));
+        let ran = Arc::clone(&pending_ran);
+        let woke2 = Arc::clone(&woke);
+        assert!(
+            session
+                .begin_with(
+                    2u64,
+                    (100, 100),
+                    Point::default(),
+                    move || {
+                        let _img = flag;
+                        ran.store(true, Ordering::Release);
+                        Ok(vec![sample_region(20.0)])
+                    },
+                    move || {
+                        woke2.store(true, Ordering::Release);
+                    },
+                )
+                .unwrap()
+        );
+
+        session.cancel();
+        assert!(pending_dropped.load(Ordering::Acquire));
+        assert!(!session.is_in_flight());
+        assert_eq!(session.notice_for(Some(&2u64)), None);
+
+        let _ = release_tx.send(());
+        wait_idle(&session);
+        assert!(!pending_ran.load(Ordering::Acquire));
+        assert!(!woke.load(Ordering::Acquire));
+        assert!(session.drain().is_empty());
+
+        // Drop does not block UI, drops pending immediately, and suppresses wake/writeback.
+        let mut session = PrivacySession::default();
+        let worker_state = Arc::clone(&session.worker.state);
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let drop_pending_freed = Arc::new(AtomicBool::new(false));
+        let drop_pending_ran = Arc::new(AtomicBool::new(false));
+        let drop_woke = Arc::new(AtomicBool::new(false));
+
+        let woke1 = Arc::clone(&drop_woke);
+        assert!(
+            session
+                .begin_with(
+                    10u64,
+                    (100, 100),
+                    Point::default(),
+                    move || {
+                        let _ = started_tx.send(());
+                        let _ = release_rx.recv();
+                        Ok(vec![sample_region(10.0)])
+                    },
+                    move || {
+                        woke1.store(true, Ordering::Release);
+                    },
+                )
+                .unwrap()
+        );
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("job before drop should start");
+
+        let flag = DropFlag(Arc::clone(&drop_pending_freed));
+        let ran = Arc::clone(&drop_pending_ran);
+        let woke2 = Arc::clone(&drop_woke);
+        assert!(
+            session
+                .begin_with(
+                    11u64,
+                    (100, 100),
+                    Point::default(),
+                    move || {
+                        let _img = flag;
+                        ran.store(true, Ordering::Release);
+                        Ok(vec![sample_region(20.0)])
+                    },
+                    move || {
+                        woke2.store(true, Ordering::Release);
+                    },
+                )
+                .unwrap()
+        );
+
+        drop(session);
+        assert!(drop_pending_freed.load(Ordering::Acquire));
+        let _ = release_tx.send(());
+        wait_until(
+            || !PrivacyWorker::lock_state(&worker_state).running,
+            "dropped session worker should exit",
+        );
+        assert!(!drop_pending_ran.load(Ordering::Acquire));
+        assert!(!drop_woke.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn privacy_different_windows_do_not_drop_requests() {
+        use std::{sync::mpsc, time::Duration};
+
+        let mut scene_a = Scene::default();
+        let mut scene_b = Scene::default();
+        let mut session_a = PrivacySession::default();
+        let mut session_b = PrivacySession::default();
+
+        let (started_a_tx, started_a_rx) = mpsc::channel();
+        let (release_a_tx, release_a_rx) = mpsc::channel();
+        let (wake_tx, wake_rx) = mpsc::channel();
+
+        let wake_a = wake_tx.clone();
+        assert!(
+            session_a
+                .begin_with(
+                    1u64,
+                    (100, 100),
+                    Point::default(),
+                    move || {
+                        let _ = started_a_tx.send(());
+                        let _ = release_a_rx.recv();
+                        Ok(vec![sample_region(12.0)])
+                    },
+                    move || {
+                        let _ = wake_a.send(101isize);
+                    },
+                )
+                .unwrap()
+        );
+        started_a_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("window A job should start");
+
+        // Window B finishes independently without overwriting or waiting on window A.
+        let wake_b = wake_tx;
+        assert!(
+            session_b
+                .begin_with(
+                    1u64,
+                    (100, 100),
+                    Point::default(),
+                    || Ok(vec![sample_region(24.0)]),
+                    move || {
+                        let _ = wake_b.send(202isize);
+                    },
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            wake_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("window B should wake"),
+            202isize
+        );
+        let res_b = session_b.drain().into_iter().next().unwrap();
+        assert_eq!(
+            session_b.accept(res_b, Some(&1u64), &mut scene_b),
+            PrivacyApply::Applied(1)
+        );
+
+        let _ = release_a_tx.send(());
+        assert_eq!(
+            wake_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("window A should wake"),
+            101isize
+        );
+        let res_a = session_a.drain().into_iter().next().unwrap();
+        assert_eq!(
+            session_a.accept(res_a, Some(&1u64), &mut scene_a),
+            PrivacyApply::Applied(1)
+        );
+        assert_eq!(scene_a.marks().len(), 1);
+        assert_eq!(scene_b.marks().len(), 1);
+        wait_until(
+            || !session_a.worker_running() && !session_b.worker_running(),
+            "both window workers should exit when idle",
+        );
+    }
+
+    #[test]
+    fn privacy_rapid_churn_has_no_lost_wakeup_or_overwrite() {
+        use std::{
+            sync::{
+                atomic::{AtomicUsize, Ordering},
+                mpsc,
+            },
+            time::Duration,
+        };
+
+        let mut scene = Scene::default();
+        let mut session = PrivacySession::default();
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+
+        for snap in 1u64..=120 {
+            if snap % 17 == 1 {
+                session.cancel();
+                continue;
+            }
+            let active = Arc::clone(&active);
+            let max_concurrent = Arc::clone(&max_concurrent);
+            let started = session
+                .begin_with(
+                    snap,
+                    (120, 80),
+                    Point::default(),
+                    move || {
+                        let now = active.fetch_add(1, Ordering::AcqRel) + 1;
+                        max_concurrent.fetch_max(now, Ordering::AcqRel);
+                        if snap % 3 == 1 {
+                            std::thread::yield_now();
+                        }
+                        active.fetch_sub(1, Ordering::AcqRel);
+                        Ok(vec![sample_region(10.0)])
+                    },
+                    || {},
+                )
+                .unwrap();
+            assert!(started);
+            if snap % 11 == 1 {
+                std::thread::yield_now();
+            }
+        }
+
+        let (final_wake_tx, final_wake_rx) = mpsc::channel();
+        let final_snap = 999u64;
+        let active_final = Arc::clone(&active);
+        let max_final = Arc::clone(&max_concurrent);
+        assert!(
+            session
+                .begin_with(
+                    final_snap,
+                    (120, 80),
+                    Point::default(),
+                    move || {
+                        let now = active_final.fetch_add(1, Ordering::AcqRel) + 1;
+                        max_final.fetch_max(now, Ordering::AcqRel);
+                        active_final.fetch_sub(1, Ordering::AcqRel);
+                        Ok(vec![sample_region(42.0)])
+                    },
+                    move || {
+                        let _ = final_wake_tx.send(());
+                    },
+                )
+                .unwrap()
+        );
+
+        final_wake_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("final job must not suffer a lost wakeup");
+
+        let mut applied = 0;
+        for result in session.drain() {
+            match session.accept(result, Some(&final_snap), &mut scene) {
+                PrivacyApply::Applied(count) => applied += count,
+                PrivacyApply::Ignored => {}
+                other => panic!("unexpected apply outcome: {other:?}"),
+            }
+        }
+        assert_eq!(applied, 1);
+        assert_eq!(scene.marks().len(), 1);
+        assert_eq!(
+            scene.marks()[0].kind,
+            MarkKind::Mosaic {
+                bounds: Rect {
+                    x: 42.0,
+                    y: 10.0,
+                    width: 30.0,
+                    height: 20.0,
+                },
+                mode: MosaicMode::Stripe,
+                strength: PRIVACY_MOSAIC_STRENGTH,
+            }
+        );
+        assert_eq!(max_concurrent.load(Ordering::Acquire), 1);
+        wait_idle(&session);
     }
 }

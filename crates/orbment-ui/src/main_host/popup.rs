@@ -159,6 +159,19 @@ impl TransientPopupWindow {
     pub fn set_groups(&self, groups: Vec<ClipboardGroup>) {
         self.with_view(|view| view.set_groups(groups));
     }
+    pub fn kind_mask(category: &str) -> u8 {
+        match category {
+            "text" => 1,
+            "image" => 2,
+            "files" => 4,
+            _ => u8::MAX,
+        }
+    }
+    pub fn history_changed(&self, kinds: u8) -> bool {
+        let mut active = false;
+        self.with_view(|view| active = view.history_changed(kinds));
+        active
+    }
     pub fn refresh(&self) {
         self.with_view(ClipboardView::refresh);
     }

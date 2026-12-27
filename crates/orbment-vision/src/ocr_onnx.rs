@@ -72,6 +72,15 @@ pub struct ModelFiles {
 impl ModelFiles {
     pub fn in_data_dir(data_dir: &Path) -> Self {
         let models = data_dir.join("models");
+        let rec = models.join("PP-OCRv6_rec_small.onnx");
+        if rec.is_file() {
+            return Self {
+                runtime: models.join("onnxruntime.dll"),
+                detector: models.join("PP-OCRv6_det_small.onnx"),
+                recognizer: rec,
+                dictionary: models.join("ppocr_v6_keys.txt"),
+            };
+        }
         Self {
             runtime: models.join("onnxruntime.dll"),
             detector: models.join("ch_PP-OCRv4_det_infer.onnx"),
@@ -91,8 +100,13 @@ struct Worker {
     sender: Sender<Request>,
     thread: JoinHandle<()>,
 }
+enum Input {
+    File(PathBuf),
+    Pixels(RgbImage),
+}
+
 enum Request {
-    Recognize(PathBuf, Sender<Result<OcrResult>>),
+    Recognize(Input, Sender<Result<OcrResult>>),
     Stop,
 }
 
@@ -131,6 +145,42 @@ impl OcrEngine for OnnxOcr {
     }
 
     fn recognize(&self, image_path: &Path) -> Result<OcrResult> {
+        self.submit(Input::File(image_path.to_owned()))
+    }
+
+    fn recognize_bgra(&self, width: u32, height: u32, bytes: &[u8]) -> Option<Result<OcrResult>> {
+        Some(self.recognize_pixels(width, height, bytes))
+    }
+}
+
+// No temporary capture file. Convert on the calling OCR worker, never on the UI thread.
+fn rgb_from_bgra(width: u32, height: u32, bytes: &[u8]) -> Result<RgbImage> {
+    let pixels = u64::from(width) * u64::from(height);
+    ensure!(
+        (1..=32768).contains(&width)
+            && (1..=32768).contains(&height)
+            && pixels <= 512 * 1024 * 1024 / 4
+            && pixels * 4 == bytes.len() as u64,
+        "Invalid BGRA input for offline OCR"
+    );
+    let mut rgb = Vec::with_capacity(pixels as usize * 3);
+    for pixel in bytes.as_chunks::<4>().0 {
+        rgb.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
+    }
+    RgbImage::from_raw(width, height, rgb).context("Invalid offline OCR dimensions")
+}
+
+impl OnnxOcr {
+    pub(crate) fn recognize_pixels(
+        &self,
+        width: u32,
+        height: u32,
+        bytes: &[u8],
+    ) -> Result<OcrResult> {
+        self.submit(Input::Pixels(rgb_from_bgra(width, height, bytes)?))
+    }
+
+    fn submit(&self, input: Input) -> Result<OcrResult> {
         let (reply, receive) = mpsc::channel();
         {
             let mut worker = self
@@ -151,7 +201,7 @@ impl OcrEngine for OnnxOcr {
                 .as_ref()
                 .expect("worker created")
                 .sender
-                .send(Request::Recognize(image_path.to_owned(), reply))
+                .send(Request::Recognize(input, reply))
                 .context("OCR worker exited")?;
         }
         receive
@@ -197,20 +247,25 @@ fn worker_loop(
         };
         match request {
             Request::Stop => break,
-            Request::Recognize(path, reply) => {
+            Request::Recognize(input, reply) => {
                 let result = (|| {
                     if runtime.is_none() {
                         runtime = Some(Runtime::load(&files)?);
                     }
-                    let mut reader = image::ImageReader::open(&path)
-                        .with_context(|| format!("Open OCR image: {}", path.display()))?
-                        .with_guessed_format()?;
-                    let mut limits = image::Limits::default();
-                    limits.max_alloc = Some(512 * 1024 * 1024);
-                    limits.max_image_width = Some(32768);
-                    limits.max_image_height = Some(32768);
-                    reader.limits(limits);
-                    let image = reader.decode().context("Decode OCR image")?.to_rgb8();
+                    let image = match input {
+                        Input::Pixels(rgb) => rgb,
+                        Input::File(path) => {
+                            let mut reader = image::ImageReader::open(&path)
+                                .with_context(|| format!("Open OCR image: {}", path.display()))?
+                                .with_guessed_format()?;
+                            let mut limits = image::Limits::default();
+                            limits.max_alloc = Some(512 * 1024 * 1024);
+                            limits.max_image_width = Some(32768);
+                            limits.max_image_height = Some(32768);
+                            reader.limits(limits);
+                            reader.decode().context("Decode OCR image")?.to_rgb8()
+                        }
+                    };
                     runtime
                         .as_ref()
                         .expect("runtime loaded")
@@ -895,4 +950,16 @@ fn normalize_tokens(tokens: &mut Vec<Token>, options: &PostprocessOptions) {
 }
 fn is_cjk(ch: char) -> bool {
     matches!(ch as u32, 0x3000..=0x30ff | 0x3400..=0x9fff | 0xac00..=0xd7af | 0xf900..=0xfaff | 0x20000..=0x3134f)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn offline_pixels_convert_bgra_without_temp_file_and_reject_truncation() {
+        let rgb = rgb_from_bgra(2, 1, &[12, 23, 34, 255, 56, 67, 78, 255]).unwrap();
+        assert_eq!(rgb.as_raw(), &[34, 23, 12, 78, 67, 56]);
+        assert!(rgb_from_bgra(2, 1, &[0; 7]).is_err());
+        assert!(rgb_from_bgra(0, 1, &[]).is_err());
+    }
 }

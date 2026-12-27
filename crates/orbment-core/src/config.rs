@@ -45,8 +45,8 @@ impl Default for AppConfig {
             language: "zh-CN".into(),
             idle_destroy_seconds: 60,
             tray_middle_click_action: "audio.switch_playback".into(),
-            ocr_engine_tier: "Ask".into(),
-            ocr_idle_unload_seconds: 300,
+            ocr_engine_tier: "SmartOcr".into(),
+            ocr_idle_unload_seconds: 15,
             log_level: "warn".into(),
             log_retention_days: 14,
         }
@@ -1198,9 +1198,10 @@ config_section!(VisionHighLightConfig {
 });
 config_section!(VisionPinConfig {
     confirmation_flags: u32 = 14,
+    note_hotkey: String = "Ctrl+3".into(),
     text_selectable_default: bool = true,
     double_click_text_select: bool = true,
-    show_text_popup_menu: bool = true,
+    show_text_popup_menu: bool = false,
     default_opacity_pct: u32 = 100,
     stays_on_top: bool = true,
     show_taskbar_icon_when_unpinned: bool = false,
@@ -2323,7 +2324,8 @@ impl AppConfig {
             tr("config.invalid_value")
         );
         ensure!(
-            ["Ask", "WindowsNative", "OfflineOnnx"].contains(&self.ocr_engine_tier.as_str()),
+            ["Ask", "WindowsNative", "SmartOcr", "OfflineOnnx"]
+                .contains(&self.ocr_engine_tier.as_str()),
             "{}: app.ocr_engine_tier",
             tr("config.invalid_value")
         );

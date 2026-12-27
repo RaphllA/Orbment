@@ -4,6 +4,9 @@ use super::*;
 pub trait PopupPanel {
     fn title(&self) -> String;
     fn ui(&mut self, context: &egui::Context);
+    fn intercept_paste(&mut self) -> bool {
+        false
+    }
 }
 
 pub struct TransientPanelWindow {
@@ -42,7 +45,7 @@ impl TransientPanelWindow {
         }
     }
 
-    pub fn show(&self) -> Result<()> {
+    pub fn prepare_panel(&self) -> Result<()> {
         let foreground = unsafe { GetForegroundWindow() };
         if !foreground.is_invalid() && foreground != self.hwnd() {
             self.lifecycle.last_active.set(foreground);
@@ -62,9 +65,14 @@ impl TransientPanelWindow {
             )?;
             *self.native.borrow_mut() = Some(native);
         }
+        self.lifecycle.hidden.set(None);
+        Ok(())
+    }
+
+    pub fn show(&self) -> Result<()> {
+        self.prepare_panel()?;
         if let Some(native) = self.native.borrow().as_ref() {
             native.0.position_popup()?;
-            self.lifecycle.hidden.set(None);
             native.show();
         }
         Ok(())

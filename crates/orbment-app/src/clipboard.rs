@@ -19,7 +19,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU8, AtomicU64, Ordering},
         mpsc::{self, Receiver, TryRecvError},
     },
     time::Instant,
@@ -40,7 +40,7 @@ pub struct ClipboardModule {
     popup: TransientPopupWindow,
     state: ServiceState,
     hwnd: usize,
-    changed: Arc<AtomicBool>,
+    changed: Arc<AtomicU8>,
     applied_config: Option<Value>,
     query: ClipboardQuery,
     search: Option<PopupSearch>,
@@ -51,6 +51,7 @@ pub struct ClipboardModule {
     ocr_prompt_pending: bool,
     operations: Vec<PendingOperation>,
     pin_requests: Vec<Value>,
+    note_requests: Vec<(crate::vision::ClipboardPin, bool)>,
     device_lost: bool,
 }
 
@@ -295,7 +296,7 @@ impl ClipboardModule {
             popup: TransientPopupWindow::new(graphics, hwnd, started),
             state: ServiceState::Disabled,
             hwnd: hwnd.0 as usize,
-            changed: Arc::new(AtomicBool::new(false)),
+            changed: Arc::new(AtomicU8::new(0)),
             applied_config: None,
             query: ClipboardQuery::default(),
             search: None,
@@ -306,6 +307,7 @@ impl ClipboardModule {
             ocr_prompt_pending: false,
             operations: Vec::new(),
             pin_requests: Vec::new(),
+            note_requests: Vec::new(),
             device_lost: false,
         }
     }
@@ -375,8 +377,8 @@ impl ClipboardModule {
             ClipboardService::start_with_ocr(&ctx.data_dir, ctx.config.clipboard.clone(), engine)?;
         let changed = self.changed.clone();
         let hwnd = self.hwnd;
-        service.set_on_change(Arc::new(move || {
-            changed.store(true, Ordering::Release);
+        service.store().set_on_kind_change(Arc::new(move |kind| {
+            changed.fetch_or(TransientPopupWindow::kind_mask(kind), Ordering::Release);
             orbment_ui::wake(HWND(hwnd as *mut _));
         }));
         let (sender, receiver) = mpsc::channel();
@@ -678,6 +680,10 @@ impl ClipboardModule {
         }
     }
 
+    pub fn take_note_requests(&mut self) -> Vec<(crate::vision::ClipboardPin, bool)> {
+        std::mem::take(&mut self.note_requests)
+    }
+
     pub fn take_pin_requests(&mut self) -> Vec<Value> {
         std::mem::take(&mut self.pin_requests)
     }
@@ -696,12 +702,11 @@ impl ClipboardModule {
         if let Err(error) = self.resume_ocr_requests() {
             failure.get_or_insert(error);
         }
-        let changed = self.changed.swap(false, Ordering::AcqRel);
-        if self.popup.ui_state() != UiSurfaceState::Visible {
+        let changed = self.changed.swap(0, Ordering::AcqRel);
+        if self.popup.ui_state() != UiSurfaceState::Visible
+            || (changed != 0 && self.popup.history_changed(changed))
+        {
             self.search = None;
-        } else if changed {
-            self.search = None;
-            self.popup.refresh();
         } else if let Some(search) = &self.search {
             for (generation, offset, result) in search.results.try_iter() {
                 if generation != search.latest.load(Ordering::Acquire) {
@@ -733,6 +738,13 @@ impl ClipboardModule {
 
     fn handle_event(&mut self, event: ClipboardPopupEvent, ctx: &CoreContext) -> Result<()> {
         match event {
+            ClipboardPopupEvent::Restored { generation, query } => {
+                // Quick paste and favorite-only deletion policy use this query even on a cache hit.
+                self.query = store_query(query)?;
+                if let Some(search) = &self.search {
+                    search.latest.store(generation, Ordering::Release);
+                }
+            }
             ClipboardPopupEvent::Query { generation, query } => {
                 self.query = store_query(query)?;
                 if self.search.is_none() {
@@ -745,6 +757,22 @@ impl ClipboardModule {
                         .send((generation, self.query.clone()))
                         .map_err(|_| anyhow::anyhow!(tr("clipboard.error.stopped")))?;
                 }
+            }
+            ClipboardPopupEvent::Action { id, action, .. }
+                if matches!(action.as_str(), "desktopNote" | "appendNote") =>
+            {
+                let params = desktop_pin_params(&self.service()?.store(), &id)?;
+                let content = if let Some(text) = params["text"].as_str() {
+                    crate::vision::ClipboardPin::Text(text.to_owned())
+                } else {
+                    let path = params["image_path"]
+                        .as_str()
+                        .context(tr("clipboard.image_unavailable"))?;
+                    crate::vision::ClipboardPin::Image(orbment_vision::CapturedImage::load(
+                        std::path::Path::new(path),
+                    )?)
+                };
+                self.note_requests.push((content, action == "appendNote"));
             }
             ClipboardPopupEvent::Action { id, action, .. } if action == "desktopPin" => {
                 let params = desktop_pin_params(&self.service()?.store(), &id)?;
@@ -917,7 +945,7 @@ impl ClipboardModule {
         }
         match action {
             "copy" | "copyPlain" if !ctx.config.clipboard.content.update_on_reuse => {}
-            _ => self.changed.store(true, Ordering::Release),
+            _ => self.changed.store(u8::MAX, Ordering::Release),
         }
         Ok(())
     }
@@ -964,6 +992,7 @@ impl OrbmentModule for ClipboardModule {
 
     fn stop_service(&mut self, _: &CoreContext) -> Result<()> {
         self.pin_requests.clear();
+        self.note_requests.clear();
         self.popup.unload();
         self.popup.take_events();
         self.device_lost = false;
@@ -975,7 +1004,7 @@ impl OrbmentModule for ClipboardModule {
         self.ocr_decision = None;
         self.ocr_prompt_pending = false;
         self.applied_config = None;
-        self.changed.store(false, Ordering::Release);
+        self.changed.store(0, Ordering::Release);
         self.state = ServiceState::Disabled;
         self.complete_operations()
     }
@@ -1170,7 +1199,10 @@ pub fn copy_image(hwnd: HWND, image: &orbment_vision::CapturedImage) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{sync::atomic::AtomicUsize, time::Duration};
+    use std::{
+        sync::atomic::{AtomicBool, AtomicUsize},
+        time::Duration,
+    };
 
     fn pending_request(
         action: &str,

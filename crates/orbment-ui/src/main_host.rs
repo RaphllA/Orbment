@@ -909,7 +909,7 @@ impl Host {
         let output = view.context.run(input, |context| {
             match &mut view.body {
                 ViewBody::Settings(settings) => settings.draw(context, &mut events),
-                ViewBody::Clipboard(clipboard) => commands = clipboard.draw(context),
+                ViewBody::Clipboard(clipboard) => commands.extend(clipboard.draw(context)),
                 ViewBody::Search(search) => close_search = search.draw(context, &mut events),
                 ViewBody::Panel(panel) => {
                     panel.borrow_mut().ui(context);
@@ -921,6 +921,7 @@ impl Host {
             }
         });
         self.notify_settings_state(view.body.settings());
+        let hold = matches!(&view.body,ViewBody::Clipboard(c) if c.defer_present(&view.context));
         let mut analyzer_canvas = if view.context.memory(|memory| memory.any_popup_open()) {
             None
         } else {
@@ -978,7 +979,7 @@ impl Host {
             }
             if let Some(capture) = capture {
                 *capture = Some(read_back(&view.graphics, &targets.swapchain, size)?);
-            } else {
+            } else if !hold {
                 unsafe {
                     targets.swapchain.Present(1, DXGI_PRESENT(0)).ok()?;
                 }
@@ -1150,6 +1151,9 @@ impl Host {
                         0x58 => {
                             self.input.borrow_mut().events.push(Event::Cut);
                         }
+                        0x56 if self.view.try_borrow().ok().is_some_and(|view| {
+                            matches!(view.as_ref().map(|v|&v.body), Some(ViewBody::Panel(p)) if p.try_borrow_mut().is_ok_and(|mut panel|panel.intercept_paste()))
+                        }) => return true,
                         0x56 => match clipboard_read(hwnd) {
                             Ok(text) => self.input.borrow_mut().events.push(Event::Paste(text)),
                             Err(error) => self.emit(SettingsEvent::Error(error.to_string())),

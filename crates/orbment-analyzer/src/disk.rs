@@ -1,6 +1,6 @@
 use crate::{
     file_search::{DiskQuery, normalized_path},
-    mft_engine::MftTree,
+    mft_engine::{MftTree, MftVolume},
     treemap::Node,
 };
 use orbment_core::{config::DiskAnalyzerConfig, i18n::tr};
@@ -137,61 +137,173 @@ fn join_child_path(parent_path: &str, child_name: &str) -> Option<String> {
     join_child_path_into(parent_path, child_name, &mut path).then_some(path)
 }
 
-// Parents precede descendants in DFS preorder. A physical file belongs to its first encountered
-// path within this target, so totals add up without counting hard-link aliases twice.
-fn walk_subtree(tree: &MftTree, target: &Path) -> Result<SubtreeIndex, String> {
-    let target_text = target.to_string_lossy();
-    let normalized = normalized_path(&target_text);
-    if normalized.is_empty() {
-        return Err("A disk analysis target is required".into());
+/// Single-volume parent-to-child adjacency reusable across active-report filter
+/// and scope queries. Bound to the exact `MftVolume` range it was built from.
+pub struct VolumeIndex {
+    volume_serial: u64,
+    first_node_index: u32,
+    node_count: u32,
+    root_offsets: Vec<u32>,
+    first_child: Vec<u32>,
+    next_sibling: Vec<u32>,
+}
+
+fn name_matches_normalized(name: &str, normalized_component: &str) -> bool {
+    if name.is_ascii() {
+        name.eq_ignore_ascii_case(normalized_component)
+    } else {
+        name.to_lowercase() == normalized_component
     }
-    let basename = normalized.rsplit('\\').next().unwrap_or(&normalized);
-    let (root, root_path) = tree
-        .nodes
+}
+
+impl VolumeIndex {
+    fn build(tree: &MftTree, volume: &MftVolume) -> Result<Self, String> {
+        let start = volume.first_node_index as usize;
+        let end = start
+            .checked_add(volume.node_count as usize)
+            .ok_or("MFT volume node range is invalid")?;
+        let nodes = tree
+            .nodes
+            .get(start..end)
+            .ok_or("MFT volume node range is invalid")?;
+        // Local u32 links match MFT indices. Insert in forward order so the LIFO
+        // traversal visits siblings in snapshot order without a per-directory buffer.
+        let mut first_child = vec![u32::MAX; nodes.len()];
+        let mut next_sibling = vec![u32::MAX; nodes.len()];
+        let mut root_offsets = Vec::with_capacity(1);
+        for (offset, node) in nodes.iter().enumerate() {
+            if node.parent_index == u32::MAX {
+                root_offsets.push(offset as u32);
+            } else if let Some(parent) = node.parent_index.checked_sub(volume.first_node_index)
+                && let Some(head) = first_child.get_mut(parent as usize)
+            {
+                next_sibling[offset] = std::mem::replace(head, offset as u32);
+            }
+        }
+        Ok(Self {
+            volume_serial: volume.volume_serial,
+            first_node_index: volume.first_node_index,
+            node_count: volume.node_count,
+            root_offsets,
+            first_child,
+            next_sibling,
+        })
+    }
+
+    pub fn volume_serial(&self) -> u64 {
+        self.volume_serial
+    }
+
+    pub fn matches_tree(&self, tree: &MftTree) -> bool {
+        tree.volumes.iter().any(|volume| {
+            volume.volume_serial == self.volume_serial
+                && volume.first_node_index == self.first_node_index
+                && volume.node_count == self.node_count
+        }) && (self.first_node_index as usize)
+            .checked_add(self.node_count as usize)
+            .is_some_and(|end| end <= tree.nodes.len())
+            && self.first_child.len() == self.node_count as usize
+            && self.next_sibling.len() == self.node_count as usize
+    }
+
+    fn resolve_target(&self, tree: &MftTree, normalized: &str) -> Option<(usize, String)> {
+        let start = self.first_node_index as usize;
+        let mut best: Option<(usize, String)> = None;
+        for &root_offset in &self.root_offsets {
+            let root_index = start + root_offset as usize;
+            let root_norm = normalized_path(tree.name(root_index));
+            if root_norm.is_empty() {
+                continue;
+            }
+            if normalized == root_norm {
+                let path = tree.path(root_index).to_string_lossy().into_owned();
+                if normalized_path(&path) == normalized
+                    && best.as_ref().is_none_or(|(idx, _)| root_index < *idx)
+                {
+                    best = Some((root_index, path));
+                }
+                continue;
+            }
+            let Some(rest) = normalized
+                .strip_prefix(root_norm.as_str())
+                .and_then(|suffix| suffix.strip_prefix('\\'))
+            else {
+                continue;
+            };
+            if rest.is_empty() {
+                continue;
+            }
+            let components: Vec<&str> = rest.split('\\').collect();
+            let mut stack: Vec<(u32, usize)> = Vec::with_capacity(components.len());
+            stack.push((root_offset, 0));
+            while let Some((dir_offset, depth)) = stack.pop() {
+                let wanted = components[depth];
+                let mut child = self.first_child[dir_offset as usize];
+                while child != u32::MAX {
+                    let child_index = start + child as usize;
+                    if name_matches_normalized(tree.name(child_index), wanted) {
+                        if depth + 1 == components.len() {
+                            let path = tree.path(child_index).to_string_lossy().into_owned();
+                            if normalized_path(&path) == normalized
+                                && best.as_ref().is_none_or(|(idx, _)| child_index < *idx)
+                            {
+                                best = Some((child_index, path));
+                            }
+                        } else if self.first_child[child as usize] != u32::MAX {
+                            stack.push((child, depth + 1));
+                        }
+                    }
+                    child = self.next_sibling[child as usize];
+                }
+            }
+        }
+        best
+    }
+}
+
+fn find_target_linear(
+    tree: &MftTree,
+    target_text: &str,
+    normalized: &str,
+) -> Result<(usize, String), String> {
+    let basename = normalized.rsplit('\\').next().unwrap_or(normalized);
+    tree.nodes
         .iter()
         .enumerate()
         .find_map(|(index, node)| {
-            if node.parent_index != u32::MAX
-                && !tree.name(index).eq_ignore_ascii_case(basename)
-                && (tree.name(index).is_ascii() || tree.name(index).to_lowercase() != basename)
+            if node.parent_index != u32::MAX && !name_matches_normalized(tree.name(index), basename)
             {
                 return None;
             }
             let path = tree.path(index).to_string_lossy().into_owned();
             (normalized_path(&path) == normalized).then_some((index, path))
         })
-        .ok_or_else(|| format!("Target is not present in the MFT tree: {target_text}"))?;
-    let volume = tree
-        .volumes
-        .iter()
-        .find(|volume| {
-            root.checked_sub(volume.first_node_index as usize)
-                .is_some_and(|offset| offset < volume.node_count as usize)
-        })
-        .ok_or("Target is outside MFT volume ranges")?;
-    let start = volume.first_node_index as usize;
+        .ok_or_else(|| format!("Target is not present in the MFT tree: {target_text}"))
+}
+
+// Parents precede descendants in DFS preorder. A physical file belongs to its first encountered
+// path within this target, so totals add up without counting hard-link aliases twice.
+fn walk_subtree_in_volume(
+    tree: &MftTree,
+    volume_index: &VolumeIndex,
+    root: usize,
+    root_path: String,
+) -> Result<SubtreeIndex, String> {
+    let start = volume_index.first_node_index as usize;
     let end = start
-        .checked_add(volume.node_count as usize)
+        .checked_add(volume_index.node_count as usize)
         .ok_or("MFT volume node range is invalid")?;
-    let nodes = tree
-        .nodes
-        .get(start..end)
-        .ok_or("MFT volume node range is invalid")?;
-    // Local u32 links match MFT indices. Insert in forward order so the LIFO
-    // traversal visits siblings in snapshot order without a per-directory buffer.
-    let mut first_child = vec![u32::MAX; nodes.len()];
-    let mut next_sibling = vec![u32::MAX; nodes.len()];
-    for (offset, node) in nodes.iter().enumerate() {
-        if let Some(parent) = node.parent_index.checked_sub(volume.first_node_index)
-            && let Some(head) = first_child.get_mut(parent as usize)
-        {
-            next_sibling[offset] = std::mem::replace(head, offset as u32);
-        }
+    if !(start..end).contains(&root) || end > tree.nodes.len() {
+        return Err("Target is outside MFT volume ranges".into());
     }
     let whole_volume = tree.nodes[root].parent_index == u32::MAX
         && tree.nodes[root].flags & REPARSE_POINT == 0
-        && first_child[root - start] != u32::MAX;
-    let reserve = if whole_volume { nodes.len() } else { 0 };
+        && volume_index.first_child[root - start] != u32::MAX;
+    let reserve = if whole_volume {
+        volume_index.node_count as usize
+    } else {
+        0
+    };
     let mut subtree_nodes = Vec::with_capacity(reserve);
     let mut seen = HashSet::with_capacity(reserve);
     let mut pending = Vec::with_capacity(64);
@@ -211,10 +323,10 @@ fn walk_subtree(tree: &MftTree, target: &Path) -> Result<SubtreeIndex, String> {
             is_directory,
         });
         if is_directory && node.flags & REPARSE_POINT == 0 {
-            let mut child = first_child[index - start];
+            let mut child = volume_index.first_child[index - start];
             while child != u32::MAX {
                 pending.push((start + child as usize, Some(position)));
-                child = next_sibling[child as usize];
+                child = volume_index.next_sibling[child as usize];
             }
         }
     }
@@ -233,10 +345,53 @@ fn walk_subtree(tree: &MftTree, target: &Path) -> Result<SubtreeIndex, String> {
         }
     }
     Ok(SubtreeIndex {
-        volume_serial: volume.volume_serial,
+        volume_serial: volume_index.volume_serial,
         root_path,
         nodes: subtree_nodes,
     })
+}
+
+fn walk_subtree_with_index(
+    tree: &MftTree,
+    target: &Path,
+    reusable: Option<&VolumeIndex>,
+) -> Result<(SubtreeIndex, Option<VolumeIndex>), String> {
+    let target_text = target.to_string_lossy();
+    let normalized = normalized_path(&target_text);
+    if normalized.is_empty() {
+        return Err("A disk analysis target is required".into());
+    }
+    if let Some(index) = reusable
+        && index.matches_tree(tree)
+        && let Some((root, root_path)) = index.resolve_target(tree, &normalized)
+    {
+        let subtree = walk_subtree_in_volume(tree, index, root, root_path)?;
+        return Ok((subtree, None));
+    }
+    let (root, root_path) = find_target_linear(tree, &target_text, &normalized)?;
+    let volume = tree
+        .volumes
+        .iter()
+        .find(|volume| {
+            root.checked_sub(volume.first_node_index as usize)
+                .is_some_and(|offset| offset < volume.node_count as usize)
+        })
+        .ok_or("Target is outside MFT volume ranges")?;
+    // A synthetic MFT can have names with path separators. Keep the linear
+    // lookup for these exceptional misses without scanning names during index creation.
+    if let Some(index) = reusable.filter(|index| {
+        index.matches_tree(tree) && index.first_node_index == volume.first_node_index
+    }) {
+        return Ok((walk_subtree_in_volume(tree, index, root, root_path)?, None));
+    }
+    let built = VolumeIndex::build(tree, volume)?;
+    let subtree = walk_subtree_in_volume(tree, &built, root, root_path)?;
+    Ok((subtree, Some(built)))
+}
+
+fn walk_subtree(tree: &MftTree, target: &Path) -> Result<SubtreeIndex, String> {
+    let (subtree, _) = walk_subtree_with_index(tree, target, None)?;
+    Ok(subtree)
 }
 
 fn collect(tree: &MftTree, target: &Path) -> Result<Vec<DiskEntry>, String> {
@@ -473,8 +628,29 @@ pub fn analyze(
     config: &DiskAnalyzerConfig,
     filter: &str,
 ) -> Result<DiskReport, String> {
+    let (report, _) = analyze_with_index(tree, target, config, filter, None)?;
+    Ok(report)
+}
+
+pub fn analyze_with_index(
+    tree: &MftTree,
+    target: &Path,
+    config: &DiskAnalyzerConfig,
+    filter: &str,
+    volume_index: Option<&VolumeIndex>,
+) -> Result<(DiskReport, Option<VolumeIndex>), String> {
     let mut query = DiskQuery::parse(filter)?;
-    let subtree = walk_subtree(tree, target)?;
+    let (subtree, built_index) = walk_subtree_with_index(tree, target, volume_index)?;
+    let report = analyze_subtree(tree, subtree, config, &mut query)?;
+    Ok((report, built_index))
+}
+
+fn analyze_subtree(
+    tree: &MftTree,
+    subtree: SubtreeIndex,
+    config: &DiskAnalyzerConfig,
+    query: &mut DiskQuery,
+) -> Result<DiskReport, String> {
     let mut extensions = HashMap::<String, ExtensionStat>::new();
     let mut ext_buf = String::new();
     let mut top_files = TopFiles::new(config.max_top_files as usize);
@@ -718,8 +894,34 @@ pub fn analyze_scope(
     config: &DiskAnalyzerConfig,
     filter: &str,
 ) -> Result<DiskScopeSummary, String> {
+    let (summary, _) =
+        analyze_scope_with_index(tree, root_target, scope_target, config, filter, None)?;
+    Ok(summary)
+}
+
+pub fn analyze_scope_with_index(
+    tree: &MftTree,
+    root_target: &Path,
+    scope_target: &Path,
+    config: &DiskAnalyzerConfig,
+    filter: &str,
+    volume_index: Option<&VolumeIndex>,
+) -> Result<(DiskScopeSummary, Option<VolumeIndex>), String> {
     let mut query = DiskQuery::parse(filter)?;
-    let subtree = walk_subtree(tree, scope_target)?;
+    let (subtree, built_index) = walk_subtree_with_index(tree, scope_target, volume_index)?;
+    let summary =
+        analyze_scope_subtree(tree, root_target, scope_target, subtree, config, &mut query)?;
+    Ok((summary, built_index))
+}
+
+fn analyze_scope_subtree(
+    tree: &MftTree,
+    root_target: &Path,
+    scope_target: &Path,
+    subtree: SubtreeIndex,
+    config: &DiskAnalyzerConfig,
+    query: &mut DiskQuery,
+) -> Result<DiskScopeSummary, String> {
     let root_norm = normalized_path(&root_target.to_string_lossy());
     if root_norm.is_empty() {
         return Err("A disk analysis target is required".into());
@@ -1219,7 +1421,7 @@ fn same_contents(left: &DiskEntry, right: &DiskEntry) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mft_engine::{MftNode, MftVolume};
+    use crate::mft_engine::MftNode;
 
     fn fixture() -> MftTree {
         let mut tree = MftTree {
@@ -1653,5 +1855,274 @@ mod tests {
         assert!(drives[1].label.is_empty());
         assert_eq!(drives[1].free_bytes, 2000);
         assert_eq!(drives[1].used_bytes(), 0);
+    }
+
+    fn assert_entries_eq(left: &[DiskEntry], right: &[DiskEntry]) {
+        assert_eq!(left.len(), right.len());
+        for (a, b) in left.iter().zip(right) {
+            assert_eq!(a.path, b.path);
+            assert_eq!(a.name, b.name);
+            assert_eq!(a.logical_size, b.logical_size);
+            assert_eq!(a.allocated_size, b.allocated_size);
+            assert_eq!(a.is_directory, b.is_directory);
+            assert_eq!(a.file_ref_number, b.file_ref_number);
+            assert_eq!(a.volume_serial, b.volume_serial);
+        }
+    }
+
+    fn assert_extensions_eq(left: &[ExtensionStat], right: &[ExtensionStat]) {
+        assert_eq!(left.len(), right.len());
+        for (a, b) in left.iter().zip(right) {
+            assert_eq!(a.extension, b.extension);
+            assert_eq!(a.file_count, b.file_count);
+            assert_eq!(a.logical_size, b.logical_size);
+            assert_eq!(a.allocated_size, b.allocated_size);
+        }
+    }
+
+    fn assert_treemap_eq(left: &Node, right: &Node) {
+        assert_eq!(left.id, right.id);
+        assert_eq!(left.label, right.label);
+        assert_eq!(left.bytes, right.bytes);
+        assert_eq!(left.children.len(), right.children.len());
+        for (a, b) in left.children.iter().zip(&right.children) {
+            assert_treemap_eq(a, b);
+        }
+    }
+
+    fn assert_scope_eq(left: &DiskScopeSummary, right: &DiskScopeSummary) {
+        assert_eq!(left.root_target, right.root_target);
+        assert_eq!(left.scope_target, right.scope_target);
+        assert_entries_eq(&left.top_files, &right.top_files);
+        assert_extensions_eq(&left.extensions, &right.extensions);
+        assert_eq!(left.logical_size, right.logical_size);
+        assert_eq!(left.allocated_size, right.allocated_size);
+        assert_eq!(left.matched_logical_size, right.matched_logical_size);
+        assert_eq!(left.matched_allocated_size, right.matched_allocated_size);
+        assert_eq!(left.file_count, right.file_count);
+        assert_eq!(left.directory_count, right.directory_count);
+        assert_eq!(left.matched_file_count, right.matched_file_count);
+    }
+
+    #[test]
+    fn volume_index_matches_full_analysis_and_scope_across_filters_hardlinks_and_junctions() {
+        let mut tree = build_tree(
+            21,
+            b'C' as u16,
+            &[
+                (r"C:\", u32::MAX, 5, DIRECTORY, 0, 0),
+                ("Projects", 0, 6, DIRECTORY, 0, 0),
+                ("文档", 1, 7, DIRECTORY, 0, 0),
+                ("b.MP4", 2, 0x0001_0000_0000_0050, 8, 500, 4096),
+                ("alias.mp4", 2, 0x0002_0000_0000_0050, 8, 500, 4096),
+                ("a.mp4", 2, 51, 0, 500, 4096),
+                ("clip.mp4", 2, 52, 0, 300, 8192),
+                ("notes.txt", 2, 53, 0, 900, 4096),
+                ("link_dir", 1, 54, DIRECTORY | REPARSE_POINT, 0, 0),
+                ("hidden.bin", 8, 55, 0, 9999, 16384),
+                ("other.iso", 0, 56, 0, 10_000, 16384),
+            ],
+        );
+        let second = build_tree(
+            22,
+            b'D' as u16,
+            &[
+                (r"D:\", u32::MAX, 5, DIRECTORY, 0, 0),
+                ("Projects", 0, 6, DIRECTORY, 0, 0),
+                ("data.mp4", 1, 7, 0, 777, 4096),
+            ],
+        );
+        tree.replace_volume(second).unwrap();
+
+        let base_config = DiskAnalyzerConfig {
+            show_free_space: false,
+            max_top_files: 2,
+            ..Default::default()
+        };
+        let (root_report, built) =
+            analyze_with_index(&tree, Path::new(r"C:\"), &base_config, "", None).unwrap();
+        let volume_index = built.expect("initial analysis builds single-volume index");
+        assert_eq!(volume_index.volume_serial(), 21);
+        assert!(volume_index.matches_tree(&tree));
+
+        let expected_root = analyze(&tree, Path::new(r"C:\"), &base_config, "").unwrap();
+        assert_treemap_eq(&root_report.treemap, &expected_root.treemap);
+        assert_entries_eq(&root_report.top_files, &expected_root.top_files);
+        assert_extensions_eq(&root_report.extensions, &expected_root.extensions);
+        assert_eq!(root_report.file_count, expected_root.file_count);
+        assert_eq!(root_report.directory_count, expected_root.directory_count);
+
+        for show_allocated in [false, true] {
+            let config = DiskAnalyzerConfig {
+                show_free_space: false,
+                show_allocated_size: show_allocated,
+                max_top_files: 2,
+                ..Default::default()
+            };
+            for filter in [
+                "",
+                "*.mp4",
+                "ext:txt",
+                "projects",
+                r"c:\projects\文档 ext:mp4",
+                "*.none",
+            ] {
+                let (indexed_report, rebuilt) = analyze_with_index(
+                    &tree,
+                    Path::new(r"C:\"),
+                    &config,
+                    filter,
+                    Some(&volume_index),
+                )
+                .unwrap();
+                assert!(rebuilt.is_none(), "same volume must reuse adjacency");
+                let baseline_report = analyze(&tree, Path::new(r"C:\"), &config, filter).unwrap();
+                assert_treemap_eq(&indexed_report.treemap, &baseline_report.treemap);
+                assert_entries_eq(&indexed_report.top_files, &baseline_report.top_files);
+                assert_extensions_eq(&indexed_report.extensions, &baseline_report.extensions);
+
+                for scope in [
+                    r"C:\",
+                    r"c:/projects/文档/",
+                    r"\\?\C:\Projects\文档\notes.txt",
+                    r"C:\Projects\link_dir",
+                ] {
+                    let (indexed_scope, rebuilt) = analyze_scope_with_index(
+                        &tree,
+                        Path::new(r"C:\"),
+                        Path::new(scope),
+                        &config,
+                        filter,
+                        Some(&volume_index),
+                    )
+                    .unwrap();
+                    assert!(rebuilt.is_none(), "scoped drill-down must reuse adjacency");
+                    let baseline_scope =
+                        analyze_scope(&tree, Path::new(r"C:\"), Path::new(scope), &config, filter)
+                            .unwrap();
+                    assert_scope_eq(&indexed_scope, &baseline_scope);
+                }
+            }
+        }
+
+        // Cross-volume scope is rejected identically to baseline without corrupting results.
+        assert!(
+            analyze_scope_with_index(
+                &tree,
+                Path::new(r"C:\"),
+                Path::new(r"D:\Projects"),
+                &base_config,
+                "",
+                Some(&volume_index),
+            )
+            .is_err()
+        );
+
+        // Replacing the volume invalidates the old VolumeIndex via range/count check.
+        let mut updated = tree.clone();
+        let replacement = build_tree(
+            21,
+            b'C' as u16,
+            &[
+                (r"C:\", u32::MAX, 5, DIRECTORY, 0, 0),
+                ("fresh.bin", 0, 99, 0, 123, 4096),
+            ],
+        );
+        updated.replace_volume(replacement).unwrap();
+        assert!(!volume_index.matches_tree(&updated));
+        let (fresh_scope, rebuilt) = analyze_scope_with_index(
+            &updated,
+            Path::new(r"C:\"),
+            Path::new(r"C:\fresh.bin"),
+            &base_config,
+            "",
+            Some(&volume_index),
+        )
+        .unwrap();
+        assert!(rebuilt.is_some());
+        let expected_fresh = analyze_scope(
+            &updated,
+            Path::new(r"C:\"),
+            Path::new(r"C:\fresh.bin"),
+            &base_config,
+            "",
+        )
+        .unwrap();
+        assert_scope_eq(&fresh_scope, &expected_fresh);
+    }
+
+    #[test]
+    fn volume_index_handles_traversal_roots_unc_and_abnormal_names() {
+        let config = DiskAnalyzerConfig {
+            show_free_space: false,
+            ..Default::default()
+        };
+
+        // Parentless traversal root whose name contains multiple path components.
+        let traversal = build_tree(
+            31,
+            b'C' as u16,
+            &[
+                (r"C:\Users\work", u32::MAX, 5, DIRECTORY, 0, 0),
+                ("sub", 0, 6, DIRECTORY, 0, 0),
+                ("a.rs", 1, 7, 0, 100, 4096),
+            ],
+        );
+        let (_, built) =
+            analyze_with_index(&traversal, Path::new(r"C:\Users\work"), &config, "", None).unwrap();
+        let index = built.unwrap();
+        let (indexed, reused) = analyze_scope_with_index(
+            &traversal,
+            Path::new(r"C:\Users\work"),
+            Path::new(r"C:\Users\work\sub"),
+            &config,
+            "ext:rs",
+            Some(&index),
+        )
+        .unwrap();
+        assert!(reused.is_none());
+        let baseline = analyze_scope(
+            &traversal,
+            Path::new(r"C:\Users\work"),
+            Path::new(r"C:\Users\work\sub"),
+            &config,
+            "ext:rs",
+        )
+        .unwrap();
+        assert_scope_eq(&indexed, &baseline);
+
+        // Abnormal child names fall back safely within the single volume.
+        let abnormal = build_tree(
+            32,
+            b'C' as u16,
+            &[
+                (r"C:\", u32::MAX, 5, DIRECTORY, 0, 0),
+                ("dir", 0, 6, DIRECTORY, 0, 0),
+                (r"\escaped", 1, 7, DIRECTORY, 0, 0),
+                ("leaf.rs", 2, 8, 0, 100, 4096),
+            ],
+        );
+        let (_, built) =
+            analyze_with_index(&abnormal, Path::new(r"C:\"), &config, "", None).unwrap();
+        let index = built.unwrap();
+        let (indexed, reused) = analyze_scope_with_index(
+            &abnormal,
+            Path::new(r"C:\"),
+            Path::new(r"C:\escaped\leaf.rs"),
+            &config,
+            "ext:rs",
+            Some(&index),
+        )
+        .unwrap();
+        assert!(reused.is_none());
+        let baseline = analyze_scope(
+            &abnormal,
+            Path::new(r"C:\"),
+            Path::new(r"C:\escaped\leaf.rs"),
+            &config,
+            "ext:rs",
+        )
+        .unwrap();
+        assert_scope_eq(&indexed, &baseline);
     }
 }

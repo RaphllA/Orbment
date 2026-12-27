@@ -253,12 +253,23 @@ pub enum MarkKind {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Mark {
+    /// Only a privacy-tool mask can be temporarily omitted from the editor.
+    /// Legacy marks and ordinary mosaic strokes are always visible.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) privacy: bool,
     pub id: u64,
     pub kind: MarkKind,
     pub style: MarkStyle,
 }
 
 impl Mark {
+    pub(crate) fn mosaic_box(&self) -> Option<Rect> {
+        match self.kind {
+            MarkKind::Mosaic { bounds, .. } => Some(bounds),
+            _ => None,
+        }
+    }
+
     pub(crate) fn supports_incremental_preview(&self) -> bool {
         matches!(
             self.kind,
@@ -555,6 +566,9 @@ impl Mark {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Scene {
     marks: Vec<Mark>,
+    /// Display only. Undo snapshots and persisted documents always contain all masks.
+    #[serde(skip)]
+    preview_unmasked: bool,
     #[serde(skip)]
     revision: u64,
     #[serde(skip)]
@@ -577,6 +591,54 @@ impl Scene {
     pub fn mark(&self, id: u64) -> Option<&Mark> {
         self.marks.iter().find(|mark| mark.id == id)
     }
+    pub(crate) fn has_privacy_masks(&self) -> bool {
+        self.marks.iter().any(|mark| mark.privacy)
+    }
+    pub(crate) fn preview_unmasked(&self) -> bool {
+        self.preview_unmasked
+    }
+    pub(crate) fn privacy_label(&self) -> &'static str {
+        if self.preview_unmasked {
+            "恢复隐私遮挡"
+        } else if self.has_privacy_masks() {
+            "临时隐藏遮挡（导出仍遮挡）"
+        } else {
+            "隐私遮挡"
+        }
+    }
+    pub(crate) fn toggle_privacy_preview(&mut self) -> bool {
+        if !self.has_privacy_masks() {
+            return false;
+        }
+        self.clear_selection();
+        self.preview_unmasked = !self.preview_unmasked;
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+    pub(crate) fn restore_privacy_preview(&mut self) -> bool {
+        if !self.preview_unmasked {
+            return false;
+        }
+        self.preview_unmasked = false;
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+    pub(crate) fn display_marks(&self) -> std::borrow::Cow<'_, [Mark]> {
+        if self.preview_unmasked {
+            std::borrow::Cow::Owned(self.marks.iter().filter(|m| !m.privacy).cloned().collect())
+        } else {
+            std::borrow::Cow::Borrowed(&self.marks)
+        }
+    }
+    pub(crate) fn render_editor(
+        &self,
+        image: &CapturedImage,
+        editor: Option<&ArrowCommentEditor>,
+        pending: Option<&Mark>,
+        selected: Option<u64>,
+    ) -> Result<CapturedImage> {
+        Self::render_marks(&self.display_marks(), image, editor, pending, selected)
+    }
     pub fn selected(&self) -> Option<u64> {
         self.selected
     }
@@ -590,6 +652,7 @@ impl Scene {
         self.marks
             .iter()
             .rev()
+            .filter(|mark| !self.preview_unmasked || !mark.privacy)
             .find(|mark| {
                 mark.hit_test(point, tolerance)
                     || (self.selected == Some(mark.id) && mark.bounds().contains(point))
@@ -616,10 +679,23 @@ impl Scene {
                 &crate::save_template::SaveTemplateContext::now("", id),
             );
         }
-        Mark { id, kind, style }
+        Mark {
+            id,
+            kind,
+            style,
+            privacy: false,
+        }
+    }
+    pub(crate) fn add_privacy(&mut self, kind: MarkKind, style: MarkStyle) -> u64 {
+        debug_assert!(matches!(kind, MarkKind::Mosaic { .. }));
+        let mut mark = self.pending_mark(kind, style);
+        mark.privacy = true;
+        self.insert_mark(mark)
     }
     pub fn add(&mut self, kind: MarkKind, style: MarkStyle) -> u64 {
-        let mark = self.pending_mark(kind, style);
+        self.insert_mark(self.pending_mark(kind, style))
+    }
+    fn insert_mark(&mut self, mark: Mark) -> u64 {
         let id = mark.id;
         self.checkpoint();
         self.marks.push(mark);
@@ -751,13 +827,17 @@ impl Scene {
         }
     }
     pub fn erase(&mut self, point: Point, radius: f64) {
-        if self.marks.iter().any(|m| m.hit_test(point, radius)) {
+        let hit = |m: &Mark| (!self.preview_unmasked || !m.privacy) && m.hit_test(point, radius);
+        if self.marks.iter().any(hit) {
             self.checkpoint();
-            self.marks.retain(|m| !m.hit_test(point, radius));
+            let hidden = self.preview_unmasked;
+            self.marks
+                .retain(|m| (hidden && m.privacy) || !m.hit_test(point, radius));
             self.selected = None;
         }
     }
     pub fn undo(&mut self) -> bool {
+        self.restore_privacy_preview();
         self.cancel_edit();
         if let Some(before) = self.undo.pop() {
             self.revision = self.revision.wrapping_add(1);
@@ -769,6 +849,7 @@ impl Scene {
         }
     }
     pub fn redo(&mut self) -> bool {
+        self.restore_privacy_preview();
         self.cancel_edit();
         if let Some(after) = self.redo.pop() {
             self.revision = self.revision.wrapping_add(1);
@@ -1349,6 +1430,103 @@ fn rounded_path(bounds: Rect, radius: f64) -> Option<tiny_skia::Path> {
     );
     path.close();
     path.finish()
+}
+
+/// Display-space control. It never becomes part of the mark or the exported pixels.
+#[derive(Clone, Copy)]
+pub(crate) struct MaskClose(pub Point);
+
+impl MaskClose {
+    pub(crate) fn place(b: Rect, width: f64, height: f64) -> Option<Self> {
+        let right = b.x + b.width;
+        let top = b.y;
+        if width < 24.
+            || height < 24.
+            || right <= 0.
+            || top >= height
+            || b.x >= width
+            || top + b.height <= 0.
+        {
+            return None;
+        }
+        // Keep the upper-right resize grip reachable. At an image edge try a
+        // different side first, then a free spot just inside the mask.
+        let xs = [b.x, b.x + b.width * 0.5, right];
+        let ys = [top, top + b.height * 0.5, top + b.height];
+        for (x, y) in [
+            (right + 16., top - 16.),
+            (right + 22., top),
+            (right, top - 22.),
+            (right - 18., top + 18.),
+            (right, top + b.height + 22.),
+            (b.x - 22., top),
+            (b.x + b.width * 0.75, top + 22.),
+            (b.x + b.width * 0.25, top + 22.),
+        ] {
+            let p = Point {
+                x: x.round().clamp(12., width - 12.),
+                y: y.round().clamp(12., height - 12.),
+            };
+            if xs.iter().enumerate().all(|(i, &x)| {
+                ys.iter().enumerate().all(|(j, &y)| {
+                    (i == 1 && j == 1) || (p.x - x).powi(2) + (p.y - y).powi(2) >= 20. * 20.
+                })
+            }) {
+                return Some(Self(p));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn contains(self, p: Point) -> bool {
+        distance(self.0, p) <= 11.
+    }
+
+    pub(crate) fn paint(self, bgra: &mut [u8], width: u32, height: u32) {
+        let Some(mut canvas) = PixmapMut::from_bytes(bgra, width, height) else {
+            return;
+        };
+        let x = self.0.x as f32;
+        let y = self.0.y as f32;
+        let white = paint_for(0xffffffff, true);
+        if let Some(circle) = PathBuilder::from_circle(x, y, 10.) {
+            canvas.fill_path(
+                &circle,
+                &paint_for(0xffb03d44, true),
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+            canvas.stroke_path(
+                &circle,
+                &white,
+                &Stroke {
+                    width: 1.5,
+                    ..Default::default()
+                },
+                Transform::identity(),
+                None,
+            );
+        }
+        let mut cross = PathBuilder::new();
+        for sign in [-1., 1.] {
+            cross.move_to(x - 3.4, y - sign * 3.4);
+            cross.line_to(x + 3.4, y + sign * 3.4);
+        }
+        if let Some(cross) = cross.finish() {
+            canvas.stroke_path(
+                &cross,
+                &white,
+                &Stroke {
+                    width: 2.,
+                    line_cap: LineCap::Round,
+                    ..Default::default()
+                },
+                Transform::identity(),
+                None,
+            );
+        }
+    }
 }
 
 fn draw_selection_on(canvas: &mut PixmapMut<'_>, mark: &Mark, swap_rb: bool) {
@@ -2330,6 +2508,21 @@ fn box_radii_for_sigma(sigma: f64) -> [usize; 3] {
     radii
 }
 
+#[inline]
+fn box_blur_recip_q24(window: u32) -> u32 {
+    (1u64 << 24).div_ceil(u64::from(window)) as u32
+}
+
+#[inline]
+fn box_blur_finish_pixel(sum: [u32; 4], half: u32, recip: u32) -> [u8; 4] {
+    [
+        (((sum[0] + half) * recip) >> 24) as u8,
+        (((sum[1] + half) * recip) >> 24) as u8,
+        (((sum[2] + half) * recip) >> 24) as u8,
+        (((sum[3] + half) * recip) >> 24) as u8,
+    ]
+}
+
 fn box_blur_horizontal(
     src: &[[u8; 4]],
     dst: &mut [[u8; 4]],
@@ -2345,6 +2538,59 @@ fn box_blur_horizontal(
     let half = window / 2;
     let last = width - 1;
     let init_left = (radius + 1) as u32;
+    if window <= 256 && width > radius * 2 + 1 {
+        let recip = box_blur_recip_q24(window);
+        let mid_end = width - 1 - radius;
+        for (row, out) in src.chunks_exact(width).zip(dst.chunks_exact_mut(width)) {
+            let first = row[0];
+            let mut sum = [
+                u32::from(first[0]) * init_left,
+                u32::from(first[1]) * init_left,
+                u32::from(first[2]) * init_left,
+                u32::from(first[3]) * init_left,
+            ];
+            for &p in &row[1..=radius] {
+                sum[0] += u32::from(p[0]);
+                sum[1] += u32::from(p[1]);
+                sum[2] += u32::from(p[2]);
+                sum[3] += u32::from(p[3]);
+            }
+            for (out_px, &add) in out[..radius]
+                .iter_mut()
+                .zip(&row[radius + 1..radius * 2 + 1])
+            {
+                *out_px = box_blur_finish_pixel(sum, half, recip);
+                sum[0] = sum[0] + u32::from(add[0]) - u32::from(first[0]);
+                sum[1] = sum[1] + u32::from(add[1]) - u32::from(first[1]);
+                sum[2] = sum[2] + u32::from(add[2]) - u32::from(first[2]);
+                sum[3] = sum[3] + u32::from(add[3]) - u32::from(first[3]);
+            }
+            for ((out_px, &remove), &add) in out[radius..mid_end]
+                .iter_mut()
+                .zip(&row[..mid_end - radius])
+                .zip(&row[radius * 2 + 1..width])
+            {
+                *out_px = box_blur_finish_pixel(sum, half, recip);
+                sum[0] = sum[0] + u32::from(add[0]) - u32::from(remove[0]);
+                sum[1] = sum[1] + u32::from(add[1]) - u32::from(remove[1]);
+                sum[2] = sum[2] + u32::from(add[2]) - u32::from(remove[2]);
+                sum[3] = sum[3] + u32::from(add[3]) - u32::from(remove[3]);
+            }
+            let tail = row[last];
+            for (out_px, &remove) in out[mid_end..last]
+                .iter_mut()
+                .zip(&row[mid_end - radius..last - radius])
+            {
+                *out_px = box_blur_finish_pixel(sum, half, recip);
+                sum[0] = sum[0] + u32::from(tail[0]) - u32::from(remove[0]);
+                sum[1] = sum[1] + u32::from(tail[1]) - u32::from(remove[1]);
+                sum[2] = sum[2] + u32::from(tail[2]) - u32::from(remove[2]);
+                sum[3] = sum[3] + u32::from(tail[3]) - u32::from(remove[3]);
+            }
+            out[last] = box_blur_finish_pixel(sum, half, recip);
+        }
+        return;
+    }
     for y in 0..height {
         let row = &src[y * width..(y + 1) * width];
         let out = &mut dst[y * width..(y + 1) * width];
@@ -2381,6 +2627,44 @@ fn box_blur_horizontal(
     }
 }
 
+fn blur_vertical_step(out: &mut [u8], sum: &mut [u32], remove: &[u8], add: &[u8], window: u32) {
+    let n = out.len();
+    let sum = &mut sum[..n];
+    let remove = &remove[..n];
+    let add = &add[..n];
+    let half = window / 2;
+    if window <= 256 {
+        let recip = box_blur_recip_q24(window);
+        for (((dst, acc), &rem), &inc) in out.iter_mut().zip(sum).zip(remove).zip(add) {
+            let cur = *acc;
+            *dst = (((cur + half) * recip) >> 24) as u8;
+            *acc = cur + u32::from(inc) - u32::from(rem);
+        }
+    } else {
+        for (((dst, acc), &rem), &inc) in out.iter_mut().zip(sum).zip(remove).zip(add) {
+            let cur = *acc;
+            *dst = ((cur + half) / window) as u8;
+            *acc = cur + u32::from(inc) - u32::from(rem);
+        }
+    }
+}
+
+fn blur_vertical_finish(out: &mut [u8], sum: &[u32], window: u32) {
+    let n = out.len();
+    let sum = &sum[..n];
+    let half = window / 2;
+    if window <= 256 {
+        let recip = box_blur_recip_q24(window);
+        for (dst, &acc) in out.iter_mut().zip(sum) {
+            *dst = (((acc + half) * recip) >> 24) as u8;
+        }
+    } else {
+        for (dst, &acc) in out.iter_mut().zip(sum) {
+            *dst = ((acc + half) / window) as u8;
+        }
+    }
+}
+
 fn box_blur_vertical(
     src: &[[u8; 4]],
     dst: &mut [[u8; 4]],
@@ -2394,50 +2678,30 @@ fn box_blur_vertical(
     }
     let (width, height) = size;
     let window = (radius * 2 + 1) as u32;
-    let half = window / 2;
     let last_y = height - 1;
     let init_top = (radius + 1) as u32;
-    let first_row = &src[..width];
-    for (acc, &p) in sum_row.iter_mut().zip(first_row) {
-        *acc = [
-            u32::from(p[0]) * init_top,
-            u32::from(p[1]) * init_top,
-            u32::from(p[2]) * init_top,
-            u32::from(p[3]) * init_top,
-        ];
+    let sum_flat = sum_row.as_flattened_mut();
+    let first_flat = src[..width].as_flattened();
+    for (acc, &p) in sum_flat.iter_mut().zip(first_flat) {
+        *acc = u32::from(p) * init_top;
     }
     for k in 1..=radius {
-        let row = &src[k.min(last_y) * width..(k.min(last_y) + 1) * width];
-        for (acc, &p) in sum_row.iter_mut().zip(row) {
-            acc[0] += u32::from(p[0]);
-            acc[1] += u32::from(p[1]);
-            acc[2] += u32::from(p[2]);
-            acc[3] += u32::from(p[3]);
+        let row_y = k.min(last_y);
+        let row_flat = src[row_y * width..(row_y + 1) * width].as_flattened();
+        for (acc, &p) in sum_flat.iter_mut().zip(row_flat) {
+            *acc += u32::from(p);
         }
     }
-    for y in 0..height {
-        let out_row = &mut dst[y * width..(y + 1) * width];
-        for (out, acc) in out_row.iter_mut().zip(sum_row.iter()) {
-            *out = [
-                ((acc[0] + half) / window) as u8,
-                ((acc[1] + half) / window) as u8,
-                ((acc[2] + half) / window) as u8,
-                ((acc[3] + half) / window) as u8,
-            ];
-        }
-        if y + 1 < height {
-            let remove_y = y.saturating_sub(radius);
-            let remove_row = &src[remove_y * width..(remove_y + 1) * width];
-            let add_y = (y + 1 + radius).min(last_y);
-            let add_row = &src[add_y * width..(add_y + 1) * width];
-            for ((acc, &remove), &add) in sum_row.iter_mut().zip(remove_row).zip(add_row) {
-                acc[0] = acc[0] + u32::from(add[0]) - u32::from(remove[0]);
-                acc[1] = acc[1] + u32::from(add[1]) - u32::from(remove[1]);
-                acc[2] = acc[2] + u32::from(add[2]) - u32::from(remove[2]);
-                acc[3] = acc[3] + u32::from(add[3]) - u32::from(remove[3]);
-            }
-        }
+    for y in 0..last_y {
+        let out_flat = dst[y * width..(y + 1) * width].as_flattened_mut();
+        let remove_y = y.saturating_sub(radius);
+        let add_y = (y + 1 + radius).min(last_y);
+        let remove_flat = src[remove_y * width..(remove_y + 1) * width].as_flattened();
+        let add_flat = src[add_y * width..(add_y + 1) * width].as_flattened();
+        blur_vertical_step(out_flat, sum_flat, remove_flat, add_flat, window);
     }
+    let out_flat = dst[last_y * width..height * width].as_flattened_mut();
+    blur_vertical_finish(out_flat, sum_flat, window);
 }
 
 fn box_blur_3pass(buf: &mut [[u8; 4]], width: usize, height: usize, sigma: f64) {
@@ -2459,35 +2723,278 @@ fn downsample_box(
     rect: PixelRect,
     scale: usize,
 ) -> (Vec<[u8; 4]>, usize, usize) {
-    let dw = rect.width().div_ceil(scale);
-    let dh = rect.height().div_ceil(scale);
+    let width = rect.width();
+    let height = rect.height();
+    let dw = width.div_ceil(scale);
+    let dh = height.div_ceil(scale);
     let mut small = vec![[0u8; 4]; dw * dh];
+    let mut sum_row = vec![[0u32; 4]; dw];
+    let full_dx = width / scale;
+    let rem_x = width - full_dx * scale;
     for dy in 0..dh {
         let sy0 = rect.y0 + dy * scale;
         let sy1 = (sy0 + scale).min(rect.y1);
-        for dx in 0..dw {
-            let sx0 = rect.x0 + dx * scale;
-            let sx1 = (sx0 + scale).min(rect.x1);
-            let mut sum = [0u32; 4];
-            for sy in sy0..sy1 {
-                for &p in &pixels[sy * stride + sx0..sy * stride + sx1] {
-                    sum[0] += u32::from(p[0]);
-                    sum[1] += u32::from(p[1]);
-                    sum[2] += u32::from(p[2]);
-                    sum[3] += u32::from(p[3]);
+        let rows = sy1 - sy0;
+        sum_row.fill([0; 4]);
+        for sy in sy0..sy1 {
+            let row = &pixels[sy * stride + rect.x0..sy * stride + rect.x1];
+            match scale {
+                4 => {
+                    for (acc, chunk) in sum_row[..full_dx].iter_mut().zip(row.as_chunks::<4>().0) {
+                        acc[0] += u32::from(chunk[0][0])
+                            + u32::from(chunk[1][0])
+                            + u32::from(chunk[2][0])
+                            + u32::from(chunk[3][0]);
+                        acc[1] += u32::from(chunk[0][1])
+                            + u32::from(chunk[1][1])
+                            + u32::from(chunk[2][1])
+                            + u32::from(chunk[3][1]);
+                        acc[2] += u32::from(chunk[0][2])
+                            + u32::from(chunk[1][2])
+                            + u32::from(chunk[2][2])
+                            + u32::from(chunk[3][2]);
+                        acc[3] += u32::from(chunk[0][3])
+                            + u32::from(chunk[1][3])
+                            + u32::from(chunk[2][3])
+                            + u32::from(chunk[3][3]);
+                    }
+                }
+                2 => {
+                    for (acc, chunk) in sum_row[..full_dx].iter_mut().zip(row.as_chunks::<2>().0) {
+                        acc[0] += u32::from(chunk[0][0]) + u32::from(chunk[1][0]);
+                        acc[1] += u32::from(chunk[0][1]) + u32::from(chunk[1][1]);
+                        acc[2] += u32::from(chunk[0][2]) + u32::from(chunk[1][2]);
+                        acc[3] += u32::from(chunk[0][3]) + u32::from(chunk[1][3]);
+                    }
+                }
+                _ => {
+                    for (acc, chunk) in sum_row[..full_dx].iter_mut().zip(row.chunks_exact(scale)) {
+                        for &p in chunk {
+                            acc[0] += u32::from(p[0]);
+                            acc[1] += u32::from(p[1]);
+                            acc[2] += u32::from(p[2]);
+                            acc[3] += u32::from(p[3]);
+                        }
+                    }
                 }
             }
-            let count = ((sx1 - sx0) * (sy1 - sy0)) as u32;
+            if rem_x > 0 {
+                let acc = &mut sum_row[full_dx];
+                for &p in &row[full_dx * scale..] {
+                    acc[0] += u32::from(p[0]);
+                    acc[1] += u32::from(p[1]);
+                    acc[2] += u32::from(p[2]);
+                    acc[3] += u32::from(p[3]);
+                }
+            }
+        }
+        let out_row = &mut small[dy * dw..(dy + 1) * dw];
+        if rows == scale && scale == 4 {
+            for (out, &acc) in out_row[..full_dx]
+                .as_flattened_mut()
+                .iter_mut()
+                .zip(sum_row[..full_dx].as_flattened())
+            {
+                *out = ((acc + 8) >> 4) as u8;
+            }
+        } else if rows == scale && scale == 2 {
+            for (out, &acc) in out_row[..full_dx]
+                .as_flattened_mut()
+                .iter_mut()
+                .zip(sum_row[..full_dx].as_flattened())
+            {
+                *out = ((acc + 2) >> 2) as u8;
+            }
+        } else {
+            let count = (scale * rows) as u32;
             let half = count / 2;
-            small[dy * dw + dx] = [
-                ((sum[0] + half) / count) as u8,
-                ((sum[1] + half) / count) as u8,
-                ((sum[2] + half) / count) as u8,
-                ((sum[3] + half) / count) as u8,
+            for (out, &acc) in out_row[..full_dx]
+                .as_flattened_mut()
+                .iter_mut()
+                .zip(sum_row[..full_dx].as_flattened())
+            {
+                *out = ((acc + half) / count) as u8;
+            }
+        }
+        if rem_x > 0 {
+            let count = (rem_x * rows) as u32;
+            let half = count / 2;
+            let acc = sum_row[full_dx];
+            out_row[full_dx] = [
+                ((acc[0] + half) / count) as u8,
+                ((acc[1] + half) / count) as u8,
+                ((acc[2] + half) / count) as u8,
+                ((acc[3] + half) / count) as u8,
             ];
         }
     }
     (small, dw, dh)
+}
+
+#[inline]
+fn scale_pixel_u16<const K: u16>(p: [u8; 4]) -> [u16; 4] {
+    [
+        u16::from(p[0]) * K,
+        u16::from(p[1]) * K,
+        u16::from(p[2]) * K,
+        u16::from(p[3]) * K,
+    ]
+}
+
+#[inline]
+fn mix_pixel_u16<const W0: u16, const W1: u16>(a: [u8; 4], b: [u8; 4]) -> [u16; 4] {
+    [
+        u16::from(a[0]) * W0 + u16::from(b[0]) * W1,
+        u16::from(a[1]) * W0 + u16::from(b[1]) * W1,
+        u16::from(a[2]) * W0 + u16::from(b[2]) * W1,
+        u16::from(a[3]) * W0 + u16::from(b[3]) * W1,
+    ]
+}
+
+fn upsample_horiz_4x(src_row: &[[u8; 4]], dst: &mut [[u16; 4]]) {
+    let width = dst.len();
+    let dw = src_row.len();
+    if dw <= 1 || width <= 2 {
+        dst.fill(scale_pixel_u16::<8>(src_row[0]));
+        return;
+    }
+    let first = scale_pixel_u16::<8>(src_row[0]);
+    dst[0] = first;
+    dst[1] = first;
+    let full_pairs = ((width - 2) / 4).min(dw - 1);
+    for (out, pair) in dst[2..2 + full_pairs * 4]
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(src_row.windows(2))
+    {
+        let a = pair[0];
+        let b = pair[1];
+        out[0] = mix_pixel_u16::<7, 1>(a, b);
+        out[1] = mix_pixel_u16::<5, 3>(a, b);
+        out[2] = mix_pixel_u16::<3, 5>(a, b);
+        out[3] = mix_pixel_u16::<1, 7>(a, b);
+    }
+    let pos = 2 + full_pairs * 4;
+    if pos < width {
+        if full_pairs < dw - 1 {
+            let a = src_row[full_pairs];
+            let b = src_row[full_pairs + 1];
+            let tail = [
+                mix_pixel_u16::<7, 1>(a, b),
+                mix_pixel_u16::<5, 3>(a, b),
+                mix_pixel_u16::<3, 5>(a, b),
+            ];
+            let rem = width - pos;
+            dst[pos..width].copy_from_slice(&tail[..rem]);
+        } else {
+            dst[pos..width].fill(scale_pixel_u16::<8>(src_row[dw - 1]));
+        }
+    }
+}
+
+fn upsample_horiz_2x(src_row: &[[u8; 4]], dst: &mut [[u16; 4]]) {
+    let width = dst.len();
+    let dw = src_row.len();
+    if dw <= 1 || width <= 1 {
+        dst.fill(scale_pixel_u16::<4>(src_row[0]));
+        return;
+    }
+    dst[0] = scale_pixel_u16::<4>(src_row[0]);
+    let full_pairs = ((width - 1) / 2).min(dw - 1);
+    for (out, pair) in dst[1..1 + full_pairs * 2]
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(src_row.windows(2))
+    {
+        let a = pair[0];
+        let b = pair[1];
+        out[0] = mix_pixel_u16::<3, 1>(a, b);
+        out[1] = mix_pixel_u16::<1, 3>(a, b);
+    }
+    let pos = 1 + full_pairs * 2;
+    if pos < width {
+        if full_pairs < dw - 1 {
+            dst[pos] = mix_pixel_u16::<3, 1>(src_row[full_pairs], src_row[full_pairs + 1]);
+        } else {
+            dst[pos..width].fill(scale_pixel_u16::<4>(src_row[dw - 1]));
+        }
+    }
+}
+
+fn blend_u16_rows<const WY0: u16, const WY1: u16, const ROUND: u16, const SHIFT: u32>(
+    h0: &[u16],
+    h1: &[u16],
+    dst: &mut [u8],
+) {
+    let n = dst.len();
+    let h0 = &h0[..n];
+    let h1 = &h1[..n];
+    for ((out, &a), &b) in dst.iter_mut().zip(h0).zip(h1) {
+        *out = ((a * WY0 + b * WY1 + ROUND) >> SHIFT) as u8;
+    }
+}
+
+fn finish_u16_row<const ROUND: u16, const SHIFT: u32>(h0: &[u16], dst: &mut [u8]) {
+    let n = dst.len();
+    let h0 = &h0[..n];
+    for (out, &a) in dst.iter_mut().zip(h0) {
+        *out = ((a + ROUND) >> SHIFT) as u8;
+    }
+}
+
+struct HorizRowCache {
+    row_a: Vec<[u16; 4]>,
+    row_b: Vec<[u16; 4]>,
+    idx_a: Option<usize>,
+    idx_b: Option<usize>,
+}
+
+impl HorizRowCache {
+    fn new(width: usize) -> Self {
+        Self {
+            row_a: vec![[0u16; 4]; width],
+            row_b: vec![[0u16; 4]; width],
+            idx_a: None,
+            idx_b: None,
+        }
+    }
+
+    fn single(&mut self, iy: usize, fill: impl Fn(usize, &mut [[u16; 4]])) -> &[u16] {
+        if self.idx_a == Some(iy) {
+            return self.row_a.as_flattened();
+        }
+        if self.idx_b == Some(iy) {
+            return self.row_b.as_flattened();
+        }
+        fill(iy, &mut self.row_a);
+        self.idx_a = Some(iy);
+        self.row_a.as_flattened()
+    }
+
+    fn pair(
+        &mut self,
+        iy0: usize,
+        iy1: usize,
+        fill: impl Fn(usize, &mut [[u16; 4]]),
+    ) -> (&[u16], &[u16]) {
+        if self.idx_a == Some(iy0) && self.idx_b == Some(iy1) {
+            return (self.row_a.as_flattened(), self.row_b.as_flattened());
+        }
+        if self.idx_b == Some(iy0) {
+            std::mem::swap(&mut self.row_a, &mut self.row_b);
+            std::mem::swap(&mut self.idx_a, &mut self.idx_b);
+        } else if self.idx_a != Some(iy0) {
+            fill(iy0, &mut self.row_a);
+            self.idx_a = Some(iy0);
+        }
+        if self.idx_b != Some(iy1) {
+            fill(iy1, &mut self.row_b);
+            self.idx_b = Some(iy1);
+        }
+        (self.row_a.as_flattened(), self.row_b.as_flattened())
+    }
 }
 
 fn upsample_bilinear(
@@ -2501,63 +3008,113 @@ fn upsample_bilinear(
     let (dw, dh) = src_size;
     let width = rect.width();
     let height = rect.height();
+    let mut cache = HorizRowCache::new(width);
+    if scale == 4 {
+        let fill = |iy: usize, dst: &mut [[u16; 4]]| {
+            upsample_horiz_4x(&src[iy * dw..(iy + 1) * dw], dst);
+        };
+        for y in 0..height {
+            let row_start = (rect.y0 + y) * stride;
+            let dst = pixels[row_start + rect.x0..row_start + rect.x1].as_flattened_mut();
+            if dh <= 1 || y < 2 {
+                let h0 = cache.single(0, fill);
+                finish_u16_row::<4, 3>(h0, dst);
+                continue;
+            }
+            let num = y - 2;
+            let iy0 = num / 4;
+            if iy0 >= dh - 1 {
+                let h0 = cache.single(dh - 1, fill);
+                finish_u16_row::<4, 3>(h0, dst);
+                continue;
+            }
+            let (h0, h1) = cache.pair(iy0, iy0 + 1, fill);
+            match num & 3 {
+                0 => blend_u16_rows::<7, 1, 32, 6>(h0, h1, dst),
+                1 => blend_u16_rows::<5, 3, 32, 6>(h0, h1, dst),
+                2 => blend_u16_rows::<3, 5, 32, 6>(h0, h1, dst),
+                _ => blend_u16_rows::<1, 7, 32, 6>(h0, h1, dst),
+            }
+        }
+        return;
+    }
+    if scale == 2 {
+        let fill = |iy: usize, dst: &mut [[u16; 4]]| {
+            upsample_horiz_2x(&src[iy * dw..(iy + 1) * dw], dst);
+        };
+        for y in 0..height {
+            let row_start = (rect.y0 + y) * stride;
+            let dst = pixels[row_start + rect.x0..row_start + rect.x1].as_flattened_mut();
+            if dh <= 1 || y == 0 {
+                let h0 = cache.single(0, fill);
+                finish_u16_row::<2, 2>(h0, dst);
+                continue;
+            }
+            let num = y - 1;
+            let iy0 = num / 2;
+            if iy0 >= dh - 1 {
+                let h0 = cache.single(dh - 1, fill);
+                finish_u16_row::<2, 2>(h0, dst);
+                continue;
+            }
+            let (h0, h1) = cache.pair(iy0, iy0 + 1, fill);
+            if (num & 1) == 0 {
+                blend_u16_rows::<3, 1, 8, 4>(h0, h1, dst);
+            } else {
+                blend_u16_rows::<1, 3, 8, 4>(h0, h1, dst);
+            }
+        }
+        return;
+    }
     let scale_f = scale as f64;
     let max_x = (dw - 1) as f64;
     let max_y = (dh - 1) as f64;
-    let x_lut: Vec<(usize, usize, u32, u32)> = (0..width)
+    let x_lut: Vec<(usize, usize, u16, u16)> = (0..width)
         .map(|x| {
             let fx = ((x as f64 + 0.5) / scale_f - 0.5).clamp(0.0, max_x);
             let ix0 = fx.floor() as usize;
             let ix1 = (ix0 + 1).min(dw - 1);
-            let wx1 = ((fx - ix0 as f64) * 256.0).round().clamp(0.0, 256.0) as u32;
+            let wx1 = ((fx - ix0 as f64) * 256.0).round().clamp(0.0, 256.0) as u16;
             (ix0, ix1, 256 - wx1, wx1)
         })
         .collect();
+    let fill = |iy: usize, dst: &mut [[u16; 4]]| {
+        let src_row = &src[iy * dw..(iy + 1) * dw];
+        for (out, &(ix0, ix1, wx0, wx1)) in dst.iter_mut().zip(&x_lut) {
+            let p0 = src_row[ix0];
+            let p1 = src_row[ix1];
+            *out = [
+                u16::from(p0[0]) * wx0 + u16::from(p1[0]) * wx1,
+                u16::from(p0[1]) * wx0 + u16::from(p1[1]) * wx1,
+                u16::from(p0[2]) * wx0 + u16::from(p1[2]) * wx1,
+                u16::from(p0[3]) * wx0 + u16::from(p1[3]) * wx1,
+            ];
+        }
+    };
     for y in 0..height {
         let fy = ((y as f64 + 0.5) / scale_f - 0.5).clamp(0.0, max_y);
         let iy0 = fy.floor() as usize;
         let iy1 = (iy0 + 1).min(dh - 1);
         let wy1 = ((fy - iy0 as f64) * 256.0).round().clamp(0.0, 256.0) as u32;
         let wy0 = 256 - wy1;
-        let row0 = &src[iy0 * dw..(iy0 + 1) * dw];
-        let row1 = &src[iy1 * dw..(iy1 + 1) * dw];
         let row_start = (rect.y0 + y) * stride;
-        let dst_row = &mut pixels[row_start + rect.x0..row_start + rect.x1];
-        for (dst, &(ix0, ix1, wx0, wx1)) in dst_row.iter_mut().zip(&x_lut) {
-            let p00 = row0[ix0];
-            let p01 = row0[ix1];
-            let p10 = row1[ix0];
-            let p11 = row1[ix1];
-            let w00 = wx0 * wy0;
-            let w01 = wx1 * wy0;
-            let w10 = wx0 * wy1;
-            let w11 = wx1 * wy1;
-            *dst = [
-                ((u32::from(p00[0]) * w00
-                    + u32::from(p01[0]) * w01
-                    + u32::from(p10[0]) * w10
-                    + u32::from(p11[0]) * w11
-                    + 32_768)
-                    >> 16) as u8,
-                ((u32::from(p00[1]) * w00
-                    + u32::from(p01[1]) * w01
-                    + u32::from(p10[1]) * w10
-                    + u32::from(p11[1]) * w11
-                    + 32_768)
-                    >> 16) as u8,
-                ((u32::from(p00[2]) * w00
-                    + u32::from(p01[2]) * w01
-                    + u32::from(p10[2]) * w10
-                    + u32::from(p11[2]) * w11
-                    + 32_768)
-                    >> 16) as u8,
-                ((u32::from(p00[3]) * w00
-                    + u32::from(p01[3]) * w01
-                    + u32::from(p10[3]) * w10
-                    + u32::from(p11[3]) * w11
-                    + 32_768)
-                    >> 16) as u8,
-            ];
+        let dst = pixels[row_start + rect.x0..row_start + rect.x1].as_flattened_mut();
+        if iy0 == iy1 || wy1 == 0 {
+            let h0 = cache.single(iy0, fill);
+            for (out, &a) in dst.iter_mut().zip(h0) {
+                *out = ((u32::from(a) + 128) >> 8) as u8;
+            }
+        } else if wy0 == 0 {
+            let h1 = cache.single(iy1, fill);
+            for (out, &b) in dst.iter_mut().zip(h1) {
+                *out = ((u32::from(b) + 128) >> 8) as u8;
+            }
+        } else {
+            let (h0, h1) = cache.pair(iy0, iy1, fill);
+            let n = dst.len();
+            for ((out, &a), &b) in dst.iter_mut().zip(&h0[..n]).zip(&h1[..n]) {
+                *out = ((u32::from(a) * wy0 + u32::from(b) * wy1 + 32_768) >> 16) as u8;
+            }
         }
     }
 }
@@ -2574,6 +3131,15 @@ fn gaussian_blur_region(pixels: &mut [[u8; 4]], stride: usize, rect: PixelRect, 
         let (mut small, dw, dh) = downsample_box(pixels, stride, rect, scale);
         box_blur_3pass(&mut small, dw, dh, sigma / scale as f64);
         upsample_bilinear(&small, (dw, dh), pixels, stride, rect, scale);
+        return;
+    }
+    if rect.x0 == 0 && rect.x1 == stride {
+        box_blur_3pass(
+            &mut pixels[rect.y0 * stride..rect.y1 * stride],
+            width,
+            height,
+            sigma,
+        );
         return;
     }
     let mut region = Vec::with_capacity(width * height);
@@ -2788,10 +3354,59 @@ mod editing_tests {
 
     fn mark(kind: MarkKind) -> Mark {
         Mark {
+            privacy: false,
             id: 1,
             kind,
             style: MarkStyle::default(),
         }
+    }
+
+    #[test]
+    fn privacy_preview_does_not_change_export_history_or_regular_masks() -> Result<()> {
+        let image = CapturedImage {
+            width: 120,
+            height: 60,
+            pixels: vec![255; 120 * 60 * 4],
+        };
+        let mut scene = Scene::default();
+        let mask = |x| MarkKind::Mosaic {
+            bounds: Rect {
+                x,
+                y: 10.,
+                width: 30.,
+                height: 30.,
+            },
+            mode: MosaicMode::Solid,
+            strength: 10.,
+        };
+        let style = MarkStyle {
+            argb: 0xff26594f,
+            ..Default::default()
+        };
+        scene.add(mask(10.), style.clone());
+        let normal = scene.render(&image)?;
+        assert!(!scene.toggle_privacy_preview());
+        scene.add_privacy(mask(70.), style);
+        let redacted = scene.render(&image)?;
+        assert_ne!(normal.pixels, redacted.pixels);
+        assert!(scene.toggle_privacy_preview());
+        assert_eq!(
+            scene.render_editor(&image, None, None, None)?.pixels,
+            normal.pixels
+        );
+        assert_eq!(scene.render_preview(&image, None)?.pixels, redacted.pixels);
+        assert_eq!(scene.select(Point { x: 80., y: 24. }, 2.), None);
+        scene.erase(Point { x: 80., y: 24. }, 2.);
+        assert_eq!(scene.marks().len(), 2);
+        let restored: Scene = serde_json::from_str(&serde_json::to_string(&scene)?)?;
+        assert!(!restored.preview_unmasked() && restored.has_privacy_masks());
+        assert_eq!(restored.render(&image)?.pixels, redacted.pixels);
+        assert!(scene.undo());
+        assert!(!scene.preview_unmasked());
+        assert_eq!(scene.render(&image)?.pixels, normal.pixels);
+        assert!(scene.redo());
+        assert_eq!(scene.render(&image)?.pixels, redacted.pixels);
+        Ok(())
     }
 
     #[test]
@@ -3514,6 +4129,7 @@ mod bgra_preview_tests {
             },
         ] {
             let mark = Mark {
+                privacy: false,
                 id: 99,
                 kind,
                 style: MarkStyle::default(),
@@ -3912,5 +4528,365 @@ mod mosaic_tests {
         assert_eq!(scene.marks()[0].id, b);
         assert!(scene.undo());
         assert_eq!(scene.marks().len(), 2);
+    }
+
+    #[test]
+    fn gaussian_separable_upsample_matches_reference_bilinear_across_scales_and_edges() {
+        fn reference_upsample(
+            src: &[[u8; 4]],
+            src_size: (usize, usize),
+            dst: &mut [[u8; 4]],
+            stride: usize,
+            rect: PixelRect,
+            scale: usize,
+        ) {
+            let (dw, dh) = src_size;
+            let scale_f = scale as f64;
+            let max_x = (dw - 1) as f64;
+            let max_y = (dh - 1) as f64;
+            for y in 0..rect.height() {
+                let fy = ((y as f64 + 0.5) / scale_f - 0.5).clamp(0.0, max_y);
+                let iy0 = fy.floor() as usize;
+                let iy1 = (iy0 + 1).min(dh - 1);
+                let wy1 = ((fy - iy0 as f64) * 256.0).round().clamp(0.0, 256.0) as u32;
+                let wy0 = 256 - wy1;
+                for x in 0..rect.width() {
+                    let fx = ((x as f64 + 0.5) / scale_f - 0.5).clamp(0.0, max_x);
+                    let ix0 = fx.floor() as usize;
+                    let ix1 = (ix0 + 1).min(dw - 1);
+                    let wx1 = ((fx - ix0 as f64) * 256.0).round().clamp(0.0, 256.0) as u32;
+                    let wx0 = 256 - wx1;
+                    let p00 = src[iy0 * dw + ix0];
+                    let p01 = src[iy0 * dw + ix1];
+                    let p10 = src[iy1 * dw + ix0];
+                    let p11 = src[iy1 * dw + ix1];
+                    let w00 = wx0 * wy0;
+                    let w01 = wx1 * wy0;
+                    let w10 = wx0 * wy1;
+                    let w11 = wx1 * wy1;
+                    dst[(rect.y0 + y) * stride + rect.x0 + x] = [
+                        ((u32::from(p00[0]) * w00
+                            + u32::from(p01[0]) * w01
+                            + u32::from(p10[0]) * w10
+                            + u32::from(p11[0]) * w11
+                            + 32_768)
+                            >> 16) as u8,
+                        ((u32::from(p00[1]) * w00
+                            + u32::from(p01[1]) * w01
+                            + u32::from(p10[1]) * w10
+                            + u32::from(p11[1]) * w11
+                            + 32_768)
+                            >> 16) as u8,
+                        ((u32::from(p00[2]) * w00
+                            + u32::from(p01[2]) * w01
+                            + u32::from(p10[2]) * w10
+                            + u32::from(p11[2]) * w11
+                            + 32_768)
+                            >> 16) as u8,
+                        ((u32::from(p00[3]) * w00
+                            + u32::from(p01[3]) * w01
+                            + u32::from(p10[3]) * w10
+                            + u32::from(p11[3]) * w11
+                            + 32_768)
+                            >> 16) as u8,
+                    ];
+                }
+            }
+        }
+
+        let cases: [(usize, usize, usize); 12] = [
+            (4, 1, 1),
+            (4, 2, 3),
+            (4, 5, 6),
+            (4, 17, 13),
+            (4, 18, 14),
+            (4, 19, 15),
+            (4, 20, 16),
+            (2, 1, 1),
+            (2, 3, 4),
+            (2, 15, 11),
+            (2, 16, 12),
+            (3, 10, 11),
+        ];
+        for (scale, width, height) in cases {
+            let dw = width.div_ceil(scale);
+            let dh = height.div_ceil(scale);
+            let src: Vec<[u8; 4]> = (0..dw * dh)
+                .map(|i| {
+                    let a = ((i * 53 + 17) % 256) as u8;
+                    [
+                        ((i * 29 + 3) % (usize::from(a) + 1)) as u8,
+                        ((i * 71 + 11) % (usize::from(a) + 1)) as u8,
+                        ((i * 97 + 5) % (usize::from(a) + 1)) as u8,
+                        a,
+                    ]
+                })
+                .collect();
+            let stride = width + 7;
+            let total_h = height + 5;
+            let rect = PixelRect {
+                x0: 3,
+                y0: 2,
+                x1: 3 + width,
+                y1: 2 + height,
+            };
+            let sentinel = [0xaa, 0x55, 0x33, 0xff];
+            let mut fast = vec![sentinel; stride * total_h];
+            let mut expected = vec![sentinel; stride * total_h];
+            upsample_bilinear(&src, (dw, dh), &mut fast, stride, rect, scale);
+            reference_upsample(&src, (dw, dh), &mut expected, stride, rect, scale);
+            assert_eq!(
+                fast, expected,
+                "scale={scale} size={width}x{height} src={dw}x{dh}"
+            );
+        }
+    }
+
+    #[test]
+    fn gaussian_fast_downsample_and_box_blur_match_exact_integer_reference() {
+        for window in (1u32..=255).step_by(2) {
+            let half = window / 2;
+            let recip = box_blur_recip_q24(window);
+            let max_sum = 255 * window;
+            for sum in [
+                0,
+                1,
+                half,
+                window.saturating_sub(1),
+                window,
+                max_sum.saturating_sub(window),
+                max_sum.saturating_sub(half + 1),
+                max_sum.saturating_sub(1),
+                max_sum,
+            ] {
+                let got = (((sum + half) * recip) >> 24) as u8;
+                let want = ((sum + half) / window) as u8;
+                assert_eq!(got, want, "window={window} sum={sum}");
+            }
+            // Worst-case rounding boundary for every quotient near upper range.
+            for q in 250u32..=254 {
+                let sum = q * window + (window - 1) - half;
+                let got = (((sum + half) * recip) >> 24) as u8;
+                assert_eq!(got, q as u8, "window={window} q={q}");
+            }
+        }
+
+        let stride = 31;
+        let total_h = 25;
+        let canvas: Vec<[u8; 4]> = (0..stride * total_h)
+            .map(|i| {
+                [
+                    (i * 19 + 5) as u8,
+                    (i * 37 + 13) as u8,
+                    (i * 61 + 29) as u8,
+                    (i * 11 + 41) as u8,
+                ]
+            })
+            .collect();
+        let rect = PixelRect {
+            x0: 3,
+            y0: 2,
+            x1: 26,
+            y1: 21,
+        };
+        for scale in [2usize, 3, 4] {
+            let (got, dw, dh) = downsample_box(&canvas, stride, rect, scale);
+            assert_eq!(
+                (dw, dh),
+                (rect.width().div_ceil(scale), rect.height().div_ceil(scale))
+            );
+            for dy in 0..dh {
+                let sy0 = rect.y0 + dy * scale;
+                let sy1 = (sy0 + scale).min(rect.y1);
+                for dx in 0..dw {
+                    let sx0 = rect.x0 + dx * scale;
+                    let sx1 = (sx0 + scale).min(rect.x1);
+                    let mut sum = [0u32; 4];
+                    for sy in sy0..sy1 {
+                        for &p in &canvas[sy * stride + sx0..sy * stride + sx1] {
+                            sum[0] += u32::from(p[0]);
+                            sum[1] += u32::from(p[1]);
+                            sum[2] += u32::from(p[2]);
+                            sum[3] += u32::from(p[3]);
+                        }
+                    }
+                    let count = ((sx1 - sx0) * (sy1 - sy0)) as u32;
+                    let half = count / 2;
+                    let want = [
+                        ((sum[0] + half) / count) as u8,
+                        ((sum[1] + half) / count) as u8,
+                        ((sum[2] + half) / count) as u8,
+                        ((sum[3] + half) / count) as u8,
+                    ];
+                    assert_eq!(got[dy * dw + dx], want, "scale={scale} cell=({dx},{dy})");
+                }
+            }
+        }
+
+        // Solid premultiplied color stays exact across all blur tiers.
+        let solid = [42u8, 84, 120, 160];
+        for (w, h, sigma) in [(19, 13, 3.5), (75, 69, 14.0), (141, 135, 30.0)] {
+            let mut buf = vec![solid; w * h];
+            gaussian_blur_region(
+                &mut buf,
+                w,
+                PixelRect {
+                    x0: 0,
+                    y0: 0,
+                    x1: w,
+                    y1: h,
+                },
+                sigma,
+            );
+            assert!(
+                buf.iter().all(|&p| p == solid),
+                "solid drift for {w}x{h} sigma={sigma}"
+            );
+        }
+    }
+
+    #[test]
+    fn gaussian_mosaic_preserves_alpha_and_export_parity_across_tiers() -> Result<()> {
+        // Exercises scale=1 (sigma < 10), scale=2 (10..24), and scale=4 (>= 24)
+        // including non-multiple-of-4 dimensions and full-width spans.
+        let cases = [
+            (
+                148u32,
+                140u32,
+                Rect {
+                    x: 0.0,
+                    y: 4.0,
+                    width: 148.0,
+                    height: 132.0,
+                },
+                3.0,
+            ),
+            (
+                156,
+                144,
+                Rect {
+                    x: 7.0,
+                    y: 5.0,
+                    width: 135.0,
+                    height: 129.0,
+                },
+                14.0,
+            ),
+            (
+                268,
+                180,
+                Rect {
+                    x: 11.0,
+                    y: 9.0,
+                    width: 245.0,
+                    height: 161.0,
+                },
+                28.0,
+            ),
+        ];
+        for (width, height, bounds, strength) in cases {
+            let opaque = CapturedImage {
+                width,
+                height,
+                pixels: (0..width * height)
+                    .flat_map(|i| {
+                        let x = i % width;
+                        let y = i / width;
+                        let band = if (((x / 6) + (y / 6)) & 1) == 0 {
+                            24
+                        } else {
+                            232
+                        };
+                        [band, ((x * 3) % 256) as u8, ((y * 5) % 256) as u8, 255]
+                    })
+                    .collect(),
+            };
+            let mut scene = Scene::default();
+            let id = scene.add(
+                MarkKind::Mosaic {
+                    bounds,
+                    mode: MosaicMode::Gaussian,
+                    strength,
+                },
+                MarkStyle::default(),
+            );
+            let mark = scene.mark(id).unwrap().clone();
+            let exported = scene.render(&opaque)?;
+            let mut preview = opaque.clone();
+            draw_mark_preview_bgra(&mut preview, (width, height), &mark, None, false)?;
+            assert_eq!(
+                preview.pixels, exported.pixels,
+                "preview/export mismatch size={width}x{height} strength={strength}"
+            );
+
+            // Alpha scene: transparent left half with dirty RGB must stay clean.
+            let half_x = width / 2;
+            let mut alpha_pixels = Vec::with_capacity((width * height) as usize * 4);
+            for y in 0..height {
+                for x in 0..width {
+                    if x < half_x {
+                        alpha_pixels.extend_from_slice(&[250, 10, 240, 0]);
+                    } else {
+                        let v = if (((x + y) / 4) & 1) == 0 { 40 } else { 210 };
+                        alpha_pixels.extend_from_slice(&[v, 110, 60, 180]);
+                    }
+                }
+            }
+            let alpha_img = CapturedImage {
+                width,
+                height,
+                pixels: alpha_pixels,
+            };
+            let alpha_out = scene.render(&alpha_img)?;
+            let probe_y = (height / 2) as usize;
+            let far_left = (probe_y * width as usize + (bounds.x as usize).max(2)) * 4;
+            assert_eq!(alpha_out.pixels[far_left + 3], 0);
+            assert_eq!(&alpha_out.pixels[far_left..far_left + 4], &[0; 4]);
+        }
+
+        // Higher strength must smooth high-frequency stripes more strongly.
+        let (w, h) = (180u32, 160u32);
+        let stripes = CapturedImage {
+            width: w,
+            height: h,
+            pixels: (0..w * h)
+                .flat_map(|i| {
+                    let x = i % w;
+                    let v = if ((x / 4) & 1) == 0 { 16 } else { 240 };
+                    [v, v, v, 255]
+                })
+                .collect(),
+        };
+        let bounds = Rect {
+            x: 8.0,
+            y: 8.0,
+            width: 164.0,
+            height: 144.0,
+        };
+        let contrast = |strength: f64| -> Result<u32> {
+            let mut scene = Scene::default();
+            scene.add(
+                MarkKind::Mosaic {
+                    bounds,
+                    mode: MosaicMode::Gaussian,
+                    strength,
+                },
+                MarkStyle::default(),
+            );
+            let out = scene.render(&stripes)?;
+            let row = (h / 2) as usize * w as usize;
+            // Measure residual stripe contrast at the source frequency. Whole-row
+            // extrema also count the slow brightness ramp from clamping edge pixels.
+            let at = |x: usize| i32::from(out.pixels[(row + x) * 4]);
+            let contrast = (42..130)
+                .step_by(8)
+                .map(|x| 2 * at(x + 4) - at(x) - at(x + 8))
+                .sum::<i32>();
+            Ok(contrast.unsigned_abs())
+        };
+        let low = contrast(6.0)?;
+        let high = contrast(28.0)?;
+        assert!(high < low, "expected stronger blur: high={high} low={low}");
+        Ok(())
     }
 }

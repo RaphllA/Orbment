@@ -3,12 +3,18 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use windows::{
+    Foundation::IClosable,
     Globalization::Language,
-    Graphics::Imaging::{BitmapAlphaMode, BitmapDecoder, BitmapPixelFormat, SoftwareBitmap},
+    Graphics::Imaging::{
+        BitmapAlphaMode, BitmapBuffer, BitmapBufferAccessMode, BitmapDecoder, BitmapPixelFormat,
+        SoftwareBitmap,
+    },
     Media::Ocr::OcrEngine as NativeOcrEngine,
     Storage::{FileAccessMode, StorageFile},
-    Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
-    core::HSTRING,
+    Win32::System::WinRT::{
+        IMemoryBufferByteAccess, RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize,
+    },
+    core::{HSTRING, Interface},
 };
 
 /// Implementations run synchronously on the caller's background worker. Only pure
@@ -20,6 +26,12 @@ pub trait OcrEngine: Send + Sync {
     }
 
     fn recognize(&self, image_path: &Path) -> Result<OcrResult>;
+
+    /// Optional in-memory recognition for tightly packed top-down BGRA8 pixels.
+    /// Engines that require a file path return `None` so callers fall back to `recognize`.
+    fn recognize_bgra(&self, _width: u32, _height: u32, _bgra: &[u8]) -> Option<Result<OcrResult>> {
+        None
+    }
 }
 
 /// Decisions are separate from recognition; missing offline assets use Windows
@@ -79,13 +91,23 @@ impl OcrRouter {
                     });
                 }
             }
-            "WindowsNative" => {}
+            "WindowsNative" | "SmartOcr" => {}
             _ => anyhow::bail!("Invalid OCR tier: {configured_tier}"),
         }
         Ok((
             OcrDecision::WindowsNative,
             Some(std::sync::Arc::new(WindowsNativeOcr::default())),
         ))
+    }
+
+    /// Explicit extraction and privacy scans prefer the offline model in Smart mode.
+    /// Background indexing and interactive text selection use select() directly.
+    pub fn detailed_tier(tier: &str) -> &str {
+        if tier == "SmartOcr" {
+            "OfflineOnnx"
+        } else {
+            tier
+        }
     }
 
     pub fn decision(&self, configured_tier: &str) -> Result<OcrDecision> {
@@ -206,14 +228,38 @@ impl WindowsNativeOcr {
     pub fn recognize_bitmap(&self, bitmap: &SoftwareBitmap) -> Result<OcrResult> {
         let _apartment = OcrApartment::initialize()?;
         let engine = self.create_engine()?;
-        Self::check_dimensions(bitmap.PixelWidth()? as u32, bitmap.PixelHeight()? as u32)?;
-        let converted = SoftwareBitmap::ConvertWithAlpha(
-            bitmap,
-            BitmapPixelFormat::Bgra8,
-            BitmapAlphaMode::Ignore,
-        )
-        .with_context(|| tr("ocr.decode_failed"))?;
-        Self::recognize_native(&engine, &converted)
+        let width = u32::try_from(bitmap.PixelWidth()?)
+            .with_context(|| tr("ocr.image_dimensions_unsupported"))?;
+        let height = u32::try_from(bitmap.PixelHeight()?)
+            .with_context(|| tr("ocr.image_dimensions_unsupported"))?;
+        Self::check_dimensions(width, height)?;
+        if bitmap.BitmapPixelFormat()? == BitmapPixelFormat::Bgra8
+            && bitmap.BitmapAlphaMode()? == BitmapAlphaMode::Ignore
+        {
+            return Self::recognize_native(&engine, bitmap);
+        }
+        let converted = OwnedSoftwareBitmap(
+            SoftwareBitmap::ConvertWithAlpha(
+                bitmap,
+                BitmapPixelFormat::Bgra8,
+                BitmapAlphaMode::Ignore,
+            )
+            .with_context(|| tr("ocr.decode_failed"))?,
+        );
+        Self::recognize_native(&engine, &converted.0)
+    }
+
+    pub fn recognize_bgra_in_memory(
+        &self,
+        width: u32,
+        height: u32,
+        bgra: &[u8],
+    ) -> Result<OcrResult> {
+        validate_bgra_input(width, height, bgra)?;
+        let _apartment = OcrApartment::initialize()?;
+        Self::check_dimensions(width, height)?;
+        let bitmap = bgra_to_software_bitmap(width, height, bgra)?;
+        self.recognize_bitmap(&bitmap.0)
     }
 
     fn check_dimensions(width: u32, height: u32) -> Result<()> {
@@ -281,12 +327,131 @@ impl OcrEngine for WindowsNativeOcr {
             .with_context(|| tr("ocr.decode_failed"))?;
         // Reject oversized decoded images before allocating their pixel buffer.
         Self::check_dimensions(decoder.PixelWidth()?, decoder.PixelHeight()?)?;
-        let bitmap = decoder
-            .GetSoftwareBitmapConvertedAsync(BitmapPixelFormat::Bgra8, BitmapAlphaMode::Ignore)?
-            .get()
-            .with_context(|| tr("ocr.decode_failed"))?;
-        Self::recognize_native(&engine, &bitmap)
+        let bitmap = OwnedSoftwareBitmap(
+            decoder
+                .GetSoftwareBitmapConvertedAsync(BitmapPixelFormat::Bgra8, BitmapAlphaMode::Ignore)?
+                .get()
+                .with_context(|| tr("ocr.decode_failed"))?,
+        );
+        Self::recognize_native(&engine, &bitmap.0)
     }
+
+    fn recognize_bgra(&self, width: u32, height: u32, bgra: &[u8]) -> Option<Result<OcrResult>> {
+        Some(self.recognize_bgra_in_memory(width, height, bgra))
+    }
+}
+
+struct OwnedSoftwareBitmap(SoftwareBitmap);
+
+impl Drop for OwnedSoftwareBitmap {
+    fn drop(&mut self) {
+        let _ = self.0.Close();
+    }
+}
+
+fn validate_bgra_input(width: u32, height: u32, bgra: &[u8]) -> Result<(i32, i32, usize)> {
+    ensure!(
+        width > 0 && height > 0,
+        "{}: {width}x{height}",
+        tr("ocr.image_dimensions_unsupported")
+    );
+    let width_i32 = i32::try_from(width).context("Image width exceeds WinRT range")?;
+    let height_i32 = i32::try_from(height).context("Image height exceeds WinRT range")?;
+    let row_bytes = (width as usize)
+        .checked_mul(4)
+        .context("Image row size overflow")?;
+    let expected = row_bytes
+        .checked_mul(height as usize)
+        .context("Image buffer size overflow")?;
+    ensure!(
+        bgra.len() == expected,
+        "Invalid BGRA buffer length: got {}, expected {expected} ({width}x{height})",
+        bgra.len()
+    );
+    Ok((width_i32, height_i32, row_bytes))
+}
+
+fn copy_bgra_to_plane(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    dst: &mut [u8],
+    start_index: i32,
+    stride: i32,
+) -> Result<()> {
+    let (_, _, row_bytes) = validate_bgra_input(width, height, src)?;
+    let start = usize::try_from(start_index).context("Invalid SoftwareBitmap plane start")?;
+    let stride = usize::try_from(stride).context("Invalid SoftwareBitmap plane stride")?;
+    let rows = height as usize;
+    ensure!(stride >= row_bytes, "Invalid SoftwareBitmap buffer layout");
+    let required = start
+        .checked_add(
+            rows.saturating_sub(1)
+                .checked_mul(stride)
+                .and_then(|value| value.checked_add(row_bytes))
+                .context("SoftwareBitmap buffer size overflow")?,
+        )
+        .context("SoftwareBitmap buffer offset overflow")?;
+    ensure!(
+        required <= dst.len(),
+        "SoftwareBitmap buffer smaller than image"
+    );
+    for (y, src_row) in src.chunks_exact(row_bytes).enumerate() {
+        let offset = start + y * stride;
+        dst[offset..offset + row_bytes].copy_from_slice(src_row);
+    }
+    Ok(())
+}
+
+fn copy_bgra_into_bitmap(
+    bitmap: &SoftwareBitmap,
+    width: u32,
+    height: u32,
+    bgra: &[u8],
+) -> Result<()> {
+    struct LockedBuffer(BitmapBuffer);
+    impl Drop for LockedBuffer {
+        fn drop(&mut self) {
+            let _ = self.0.Close();
+        }
+    }
+
+    struct ClosableGuard<T: Interface>(T);
+    impl<T: Interface> Drop for ClosableGuard<T> {
+        fn drop(&mut self) {
+            if let Ok(closable) = self.0.cast::<IClosable>() {
+                let _ = closable.Close();
+            }
+        }
+    }
+
+    let buffer = LockedBuffer(bitmap.LockBuffer(BitmapBufferAccessMode::Write)?);
+    let plane = buffer.0.GetPlaneDescription(0)?;
+    let reference = ClosableGuard(buffer.0.CreateReference()?);
+    let access: IMemoryBufferByteAccess = reference.0.cast()?;
+    let mut data = std::ptr::null_mut();
+    let mut capacity = 0u32;
+    unsafe {
+        access.GetBuffer(&mut data, &mut capacity)?;
+    }
+    ensure!(!data.is_null(), "Invalid SoftwareBitmap buffer layout");
+    let dst = unsafe { std::slice::from_raw_parts_mut(data, capacity as usize) };
+    copy_bgra_to_plane(bgra, width, height, dst, plane.StartIndex, plane.Stride)
+}
+
+fn bgra_to_software_bitmap(width: u32, height: u32, bgra: &[u8]) -> Result<OwnedSoftwareBitmap> {
+    let (width_i32, height_i32, _) = validate_bgra_input(width, height, bgra)?;
+    let bitmap = OwnedSoftwareBitmap(
+        SoftwareBitmap::CreateWithAlpha(
+            BitmapPixelFormat::Bgra8,
+            width_i32,
+            height_i32,
+            BitmapAlphaMode::Ignore,
+        )
+        .with_context(|| tr("ocr.decode_failed"))?,
+    );
+    copy_bgra_into_bitmap(&bitmap.0, width, height, bgra)?;
+    Ok(bitmap)
 }
 
 struct OcrApartment;
@@ -356,5 +521,50 @@ mod tests {
             OcrDecision::WindowsNative
         );
         assert!(router.decision("invalid").is_err());
+    }
+
+    #[test]
+    fn default_recognize_bgra_returns_none_for_path_only_engines() {
+        let engine = OfflineEngine(Arc::new(AtomicBool::new(true)));
+        assert!(engine.recognize_bgra(1, 1, &[1, 2, 3, 255]).is_none());
+    }
+
+    #[test]
+    fn copy_bgra_to_plane_respects_start_offset_stride_and_rejects_invalid_layouts() {
+        let src: Vec<u8> = (1_u8..=16).collect();
+        let mut dst = [0xAA_u8; 24];
+        copy_bgra_to_plane(&src, 2, 2, &mut dst, 4, 12).unwrap();
+        assert_eq!(&dst[0..4], &[0xAA; 4]);
+        assert_eq!(&dst[4..12], &src[0..8]);
+        assert_eq!(&dst[12..16], &[0xAA; 4]);
+        assert_eq!(&dst[16..24], &src[8..16]);
+
+        let mut exact = [0_u8; 16];
+        assert!(copy_bgra_to_plane(&src, 0, 2, &mut exact, 0, 8).is_err());
+        assert!(copy_bgra_to_plane(&src[..12], 2, 2, &mut exact, 0, 8).is_err());
+        assert!(copy_bgra_to_plane(&src, 2, 2, &mut exact, -1, 8).is_err());
+        assert!(copy_bgra_to_plane(&src, 2, 2, &mut exact, 0, 4).is_err());
+        assert!(copy_bgra_to_plane(&src, 2, 2, &mut exact[..15], 0, 8).is_err());
+    }
+
+    #[test]
+    fn windows_native_ocr_validates_bgra_input_and_creates_software_bitmap_on_mta() {
+        let ocr = WindowsNativeOcr::default();
+        assert!(ocr.recognize_bgra(0, 1, &[]).unwrap().is_err());
+        assert!(ocr.recognize_bgra(2, 2, &[0; 12]).unwrap().is_err());
+
+        std::thread::spawn(|| -> Result<()> {
+            let _apartment = OcrApartment::initialize()?;
+            let pixels = [10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255];
+            let bitmap = bgra_to_software_bitmap(3, 1, &pixels)?;
+            assert_eq!(bitmap.0.PixelWidth()?, 3);
+            assert_eq!(bitmap.0.PixelHeight()?, 1);
+            assert_eq!(bitmap.0.BitmapPixelFormat()?, BitmapPixelFormat::Bgra8);
+            assert_eq!(bitmap.0.BitmapAlphaMode()?, BitmapAlphaMode::Ignore);
+            Ok(())
+        })
+        .join()
+        .unwrap()
+        .unwrap();
     }
 }

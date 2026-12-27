@@ -120,7 +120,7 @@ impl ClipboardService {
     pub fn start(data_dir: &Path, config: ClipboardConfig) -> Result<Self> {
         let global = ConfigStore::load(data_dir)?;
         let engine: Option<Arc<dyn OcrEngine>> = match global.config.app.ocr_engine_tier.as_str() {
-            "WindowsNative" => Some(Arc::new(WindowsNativeOcr::new(None))),
+            "WindowsNative" | "SmartOcr" => Some(Arc::new(WindowsNativeOcr::new(None))),
             _ => None,
         };
         Self::start_with_ocr(data_dir, config, engine)

@@ -1,10 +1,15 @@
+mod chat_layout;
+mod discord;
+mod qq;
 use crate::{CapturedImage, Rect};
 use orbment_core::ocr::{OcrBoundingBox, OcrLine, OcrResult, OcrWord};
 use std::collections::VecDeque;
 
-const MAX_AVATARS: usize = 64;
-const MAX_REGIONS: usize = 256;
-const MAX_ROIS_PER_SIDE: usize = 48;
+const MAX_AVATARS: usize = 256;
+const MAX_REGIONS: usize = 1024;
+const MAX_ROIS_PER_SIDE: usize = 256;
+const MAX_ROI_GRID_CELLS: usize = 180_000;
+const MAX_TILED_ROIS: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PrivacyRegion {
@@ -12,9 +17,23 @@ pub(crate) struct PrivacyRegion {
     pub(crate) avatar: bool,
 }
 
+#[cfg(test)]
 pub(crate) fn detect(image: &CapturedImage, ocr: &OcrResult) -> Vec<PrivacyRegion> {
+    scan(image, ocr).automatic
+}
+
+pub(super) fn chat_masks(image: &CapturedImage) -> Option<super::PrivacyScan> {
+    image.validate().ok()?;
+    let automatic = discord::regions(&ImageView::new(image))?;
+    Some(super::PrivacyScan {
+        targets: automatic.clone(),
+        automatic,
+    })
+}
+
+pub(super) fn scan(image: &CapturedImage, ocr: &OcrResult) -> super::PrivacyScan {
     if image.width == 0 || image.height == 0 {
-        return Vec::new();
+        return super::PrivacyScan::default();
     }
     let img_w = image.width as f64;
     let img_h = image.height as f64;
@@ -24,16 +43,16 @@ pub(crate) fn detect(image: &CapturedImage, ocr: &OcrResult) -> Vec<PrivacyRegio
     let char_lines = build_char_lines(ocr, img_w, img_h, view.as_ref());
     let median_h = estimate_median_line_height(&char_lines);
     let rows = build_visual_rows(&char_lines, median_h);
-    let blocks = build_message_blocks(&rows, median_h);
+    let mut blocks = build_message_blocks(&rows, median_h);
 
     let mut raw_regions = Vec::new();
     let mut chat_confirmed = false;
     let mut avatars = Vec::new();
 
-    if let Some(view) = view
+    if let Some(view) = &view
         && !blocks.is_empty()
     {
-        avatars = detect_avatars(&view, &char_lines, &rows, &blocks, median_h);
+        avatars = detect_avatars(view, &char_lines, &rows, &mut blocks, median_h);
         chat_confirmed = !avatars.is_empty();
         for avatar in &avatars {
             raw_regions.push(PrivacyRegion {
@@ -41,7 +60,7 @@ pub(crate) fn detect(image: &CapturedImage, ocr: &OcrResult) -> Vec<PrivacyRegio
                 avatar: true,
             });
         }
-        let nicknames = detect_nicknames(&view, &char_lines, &rows, &blocks, &avatars, median_h);
+        let nicknames = detect_nicknames(view, &char_lines, &rows, &blocks, &avatars, median_h);
         for bounds in nicknames {
             raw_regions.push(PrivacyRegion {
                 bounds: pad_text(bounds, img_w, img_h),
@@ -50,6 +69,14 @@ pub(crate) fn detect(image: &CapturedImage, ocr: &OcrResult) -> Vec<PrivacyRegio
         }
     }
 
+    // Refine sender geometry before adding explicit account tokens: a quoted
+    // message can contain its own @mentions outside the sender label.
+    let mut targets = Vec::new();
+    if let Some(view) = &view {
+        chat_layout::enhance(view, ocr, median_h, &mut raw_regions, &mut targets);
+        qq::enhance(view, &mut raw_regions);
+        chat_confirmed |= raw_regions.iter().any(|region| region.avatar);
+    }
     for line in &char_lines {
         if is_consumed_monogram(line, &avatars) {
             continue;
@@ -62,7 +89,35 @@ pub(crate) fn detect(image: &CapturedImage, ocr: &OcrResult) -> Vec<PrivacyRegio
         }
     }
 
-    finalize_regions(raw_regions, img_w, img_h)
+    let automatic = finalize_regions(raw_regions, img_w, img_h);
+    targets.extend_from_slice(&automatic);
+    // Keep rectangles only, never the unredacted text. A manual tap may select
+    // an isolated short run even when there's too little evidence for auto masking.
+    for line in &char_lines {
+        let b = line.bounds;
+        if b.width < b.height * 8. && line.non_space_char_count() <= 22 {
+            targets.push(PrivacyRegion {
+                avatar: false,
+                bounds: pad_text(b, img_w, img_h),
+            });
+        }
+        if targets.len() >= 4096 {
+            break;
+        }
+    }
+    for word in ocr.lines.iter().flat_map(|l| &l.words) {
+        if targets.len() >= 4096 {
+            break;
+        }
+        let b = rect_from_ocr(word.bounding_box);
+        if b.width >= 2. && b.height >= 3. {
+            targets.push(PrivacyRegion {
+                avatar: false,
+                bounds: pad_text(b, img_w, img_h),
+            });
+        }
+    }
+    super::PrivacyScan { automatic, targets }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -299,9 +354,7 @@ fn build_char_lines(
 ) -> Vec<CharLine> {
     let mut result = Vec::with_capacity(ocr.lines.len());
     for line in &ocr.lines {
-        if let Some(built) = build_single_char_line(line, img_w, img_h, view) {
-            result.push(built);
-        }
+        push_char_lines_from_ocr(line, img_w, img_h, view, &mut result);
     }
     result.sort_by(|a, b| {
         a.bounds
@@ -312,12 +365,13 @@ fn build_char_lines(
     result
 }
 
-fn build_single_char_line(
+fn push_char_lines_from_ocr(
     line: &OcrLine,
     img_w: f64,
     img_h: f64,
     view: Option<&ImageView<'_>>,
-) -> Option<CharLine> {
+    out: &mut Vec<CharLine>,
+) {
     let mut words: Vec<&OcrWord> = line
         .words
         .iter()
@@ -325,41 +379,78 @@ fn build_single_char_line(
         .collect();
     words.sort_by(|a, b| a.bounding_box.x.total_cmp(&b.bounding_box.x));
 
-    let mut chars = Vec::new();
-    let mut rects = Vec::new();
-
     if !words.is_empty() {
-        for (idx, word) in words.iter().enumerate() {
-            if idx > 0 {
-                let prev = words[idx - 1];
-                if should_insert_space(prev, word) {
-                    let joined = chars
-                        .iter()
-                        .rev()
-                        .take(64)
-                        .take_while(|&&ch| ch == '@' || is_ascii_handle_char(ch))
-                        .any(|&ch| ch == '@')
-                        && word.text.starts_with(is_ascii_handle_char)
-                        && view.is_some_and(|img| {
-                            has_underline(img, prev.bounding_box, word.bounding_box)
-                        });
-                    chars.push(if joined { '_' } else { ' ' });
-                    rects.push(None);
+        let mut seg_start = 0usize;
+        for idx in 1..words.len() {
+            if should_split_ocr_words(&words, seg_start, idx) {
+                if let Some(built) =
+                    build_char_line_from_words(&words[seg_start..idx], img_w, img_h, view)
+                {
+                    out.push(built);
                 }
+                seg_start = idx;
             }
-            push_word_chars(
-                &word.text,
-                clamp_rect(rect_from_ocr(word.bounding_box), img_w, img_h),
-                &mut chars,
-                &mut rects,
-            );
         }
-    } else if !line.text.trim().is_empty()
+        if let Some(built) = build_char_line_from_words(&words[seg_start..], img_w, img_h, view) {
+            out.push(built);
+        }
+        return;
+    }
+
+    if !line.text.trim().is_empty()
         && line.bounding_box.width > 0.0
         && line.bounding_box.height > 0.0
     {
+        let mut chars = Vec::new();
+        let mut rects = Vec::new();
         let bounds = clamp_rect(rect_from_ocr(line.bounding_box), img_w, img_h);
         push_word_chars(line.text.trim(), bounds, &mut chars, &mut rects);
+        if let Some(bounds) = rects.iter().flatten().copied().reduce(union_rect)
+            && bounds.width >= 1.0
+            && bounds.height >= 1.0
+        {
+            out.push(CharLine {
+                chars,
+                rects,
+                bounds,
+            });
+        }
+    }
+}
+
+fn build_char_line_from_words(
+    words: &[&OcrWord],
+    img_w: f64,
+    img_h: f64,
+    view: Option<&ImageView<'_>>,
+) -> Option<CharLine> {
+    let mut chars = Vec::new();
+    let mut rects = Vec::new();
+
+    for (idx, word) in words.iter().enumerate() {
+        if idx > 0 {
+            let prev = words[idx - 1];
+            if should_insert_space(prev, word) {
+                let joined = chars
+                    .iter()
+                    .rev()
+                    .take(64)
+                    .take_while(|&&ch| ch == '@' || is_ascii_handle_char(ch))
+                    .any(|&ch| ch == '@')
+                    && word.text.starts_with(is_ascii_handle_char)
+                    && view.is_some_and(|img| {
+                        has_underline(img, prev.bounding_box, word.bounding_box)
+                    });
+                chars.push(if joined { '_' } else { ' ' });
+                rects.push(None);
+            }
+        }
+        push_word_chars(
+            &word.text,
+            clamp_rect(rect_from_ocr(word.bounding_box), img_w, img_h),
+            &mut chars,
+            &mut rects,
+        );
     }
 
     let bounds = rects.iter().flatten().copied().reduce(union_rect)?;
@@ -371,6 +462,117 @@ fn build_single_char_line(
         rects,
         bounds,
     })
+}
+
+fn should_split_ocr_words(words: &[&OcrWord], seg_start: usize, idx: usize) -> bool {
+    let prev = words[idx - 1];
+    let next = words[idx];
+    let gap = (next.bounding_box.x - (prev.bounding_box.x + prev.bounding_box.width)) as f64;
+    let ref_h = prev
+        .bounding_box
+        .height
+        .max(next.bounding_box.height)
+        .max(8.0) as f64;
+    let prev_cy = prev.bounding_box.y as f64 + prev.bounding_box.height as f64 * 0.5;
+    let next_cy = next.bounding_box.y as f64 + next.bounding_box.height as f64 * 0.5;
+    if (prev_cy - next_cy).abs() > ref_h * 0.75 {
+        return true;
+    }
+
+    // Separate an isolated 1-2 char avatar monogram from the message text to its right.
+    if gap > ref_h * 1.15 && is_isolated_monogram_prefix(&words[seg_start..idx], ref_h) {
+        return true;
+    }
+
+    if gap <= ref_h * 2.6 {
+        return false;
+    }
+
+    // Keep right-aligned timestamp tokens attached within the same column or bubble.
+    if gap <= ref_h * 4.5 && is_trailing_timestamp_run(words, idx, ref_h) {
+        return false;
+    }
+
+    true
+}
+
+fn is_isolated_monogram_prefix(seg: &[&OcrWord], ref_h: f64) -> bool {
+    let Some(first) = seg.first() else {
+        return false;
+    };
+    let Some(last) = seg.last() else {
+        return false;
+    };
+    let seg_w = (last.bounding_box.x + last.bounding_box.width - first.bounding_box.x) as f64;
+    if seg_w > ref_h * 2.2 {
+        return false;
+    }
+    let text: String = seg
+        .iter()
+        .flat_map(|w| w.text.chars())
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    if !(1..=2).contains(&text.chars().count()) {
+        return false;
+    }
+    if text
+        .chars()
+        .any(|c| matches!(c, '@' | ':' | '：' | '=' | '#' | '/' | '.' | ',' | '，'))
+    {
+        return false;
+    }
+    !matches!(
+        text.to_ascii_lowercase().as_str(),
+        "qq" | "dc"
+            | "tg"
+            | "wx"
+            | "id"
+            | "q号"
+            | "微信"
+            | "电报"
+            | "账号"
+            | "帐号"
+            | "群号"
+            | "昵称"
+    )
+}
+
+fn is_trailing_timestamp_run(words: &[&OcrWord], start: usize, ref_h: f64) -> bool {
+    let mut end = start;
+    let mut has_core = false;
+    while end < words.len() && end - start < 4 {
+        if end > start {
+            let prev = words[end - 1];
+            let curr = words[end];
+            let gap =
+                (curr.bounding_box.x - (prev.bounding_box.x + prev.bounding_box.width)) as f64;
+            if gap > ref_h * 2.6 {
+                break;
+            }
+        }
+        let text = words[end].text.as_str();
+        if !(is_time_token(text)
+            || is_meridiem(text)
+            || is_date_qualifier(text)
+            || is_full_date_token(text))
+        {
+            return false;
+        }
+        if is_time_token(text) || is_full_date_token(text) {
+            has_core = true;
+        }
+        end += 1;
+    }
+    if !has_core {
+        return false;
+    }
+    if end < words.len() {
+        let prev = words[end - 1];
+        let next = words[end];
+        let gap = (next.bounding_box.x - (prev.bounding_box.x + prev.bounding_box.width)) as f64;
+        return gap > ref_h * 2.6;
+    }
+    true
 }
 
 // Windows OCR can split an @handle at an underscore without returning
@@ -482,6 +684,15 @@ struct VisualRow {
 fn build_visual_rows(lines: &[CharLine], median_h: f64) -> Vec<VisualRow> {
     let mut rows: Vec<VisualRow> = Vec::new();
     for (idx, line) in lines.iter().enumerate() {
+        // Windows sometimes reports the entire icon as a single "0". Joining
+        // that box to the sender's row would make the avatar gutter disappear.
+        let b = line.bounds;
+        if b.height >= median_h * 1.55
+            && (0.8..=1.25).contains(&(b.width / b.height))
+            && line.non_space_char_count() <= 2
+        {
+            continue;
+        }
         let center_y = line.bounds.y + line.bounds.height * 0.5;
         let target = rows.iter_mut().find(|row| {
             let row_cy = row.bounds.y + row.bounds.height * 0.5;
@@ -566,8 +777,17 @@ struct AvatarCandidate {
     bounds: Rect,
     side: Side,
     is_circle: bool,
+    has_detail: bool,
     gutter_bg: Rgb,
     block_index: usize,
+    score: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct VerifiedAvatar {
+    bounds: Rect,
+    is_circle: bool,
+    has_detail: bool,
     score: f32,
 }
 
@@ -584,11 +804,11 @@ fn detect_avatars(
     view: &ImageView<'_>,
     lines: &[CharLine],
     rows: &[VisualRow],
-    blocks: &[MessageBlock],
+    blocks: &mut Vec<MessageBlock>,
     median_h: f64,
 ) -> Vec<AvatarCandidate> {
-    let min_side = (median_h * 1.25).max(20.0);
-    let max_side = (median_h * 4.5).clamp(48.0, 140.0);
+    let min_side = (median_h * 1.15).max(20.0);
+    let max_side = (median_h * 4.5).clamp(48.0, 160.0);
     let strip_w = (median_h * 5.6).clamp(72.0, 260.0);
     let step = if view.width > 1600 || view.height > 1600 {
         2usize
@@ -597,18 +817,12 @@ fn detect_avatars(
     };
 
     let mut raw_rois = Vec::new();
-    for block in blocks {
+    for block in blocks.iter() {
         // Ignore isolated tiny 1-2 char blocks (potential monograms inside an avatar).
-        if block.row_indices.len() == 1 {
-            let row = &rows[block.row_indices[0]];
-            let total_chars: usize = row
-                .line_indices
-                .iter()
-                .map(|&i| lines[i].non_space_char_count())
-                .sum();
-            if total_chars <= 2 && row.bounds.width < median_h * 1.8 {
-                continue;
-            }
+        if block.row_indices.len() == 1
+            && is_monogram_row(&rows[block.row_indices[0]], lines, median_h)
+        {
+            continue;
         }
         let y0 = (block.bounds.y - max_side * 0.65).max(0.0).floor() as usize;
         let y1 = (block.bounds.y + block.bounds.height + max_side * 0.65)
@@ -617,9 +831,11 @@ fn detect_avatars(
         if y1 <= y0 + 16 {
             continue;
         }
+        let (left_limit, right_limit) =
+            neighbor_x_bounds(block, rows, lines, median_h, min_side, max_side);
         // Left gutter ROI
         let lx1 = (block.bounds.x - 2.0).max(0.0).floor() as usize;
-        let lx0 = (block.bounds.x - strip_w).max(0.0).floor() as usize;
+        let lx0 = (block.bounds.x - strip_w).max(left_limit).max(0.0).floor() as usize;
         if lx1 > lx0 + min_side as usize {
             raw_rois.push(SearchRoi {
                 x0: lx0,
@@ -634,6 +850,7 @@ fn detect_avatars(
             .min(view.width as f64)
             .ceil() as usize;
         let rx1 = (block.bounds.x + block.bounds.width + strip_w)
+            .min(right_limit)
             .min(view.width as f64)
             .ceil() as usize;
         if rx1 > rx0 + min_side as usize {
@@ -647,7 +864,8 @@ fn detect_avatars(
         }
     }
 
-    let rois = merge_search_rois(raw_rois);
+    let max_merge_w = (strip_w.ceil() as usize + 64).max(320);
+    let rois = tile_search_rois(merge_search_rois(raw_rois, max_merge_w), step, max_side);
     let mut candidates = Vec::new();
 
     for roi in rois {
@@ -657,36 +875,75 @@ fn detect_avatars(
         }
         let blobs = extract_foreground_blobs(view, roi, gutter_bg, step, min_side, max_side);
         for blob in blobs {
-            let Some((refined, is_circle, shape_score)) =
-                verify_avatar_shape(view, blob, gutter_bg, min_side, max_side)
+            let Some(verified) = verify_avatar_shape(view, blob, gutter_bg, min_side, max_side)
             else {
                 continue;
             };
-            if overlaps_non_monogram_text(refined, lines) {
+            if overlaps_non_monogram_text(verified.bounds, lines) {
                 continue;
             }
             let Some((block_index, align_score)) =
-                match_avatar_to_block(refined, roi.side, blocks, rows, lines, median_h)
+                match_avatar_to_block(verified.bounds, roi.side, blocks, rows, lines, median_h)
             else {
                 continue;
             };
             candidates.push(AvatarCandidate {
-                bounds: refined,
+                bounds: verified.bounds,
                 side: roi.side,
-                is_circle,
+                is_circle: verified.is_circle,
+                has_detail: verified.has_detail,
                 gutter_bg,
                 block_index,
-                score: shape_score + align_score,
+                score: verified.score + align_score,
             });
         }
     }
 
     let candidates = deduplicate_avatars(candidates);
-    let candidates = filter_horizontal_toolbars(candidates);
+    let mut candidates = filter_horizontal_toolbars(candidates);
+    *blocks = split_blocks_by_avatars(rows, std::mem::take(blocks), &mut candidates);
     filter_chat_corroborated_avatars(view, candidates, lines, rows, blocks)
 }
 
-fn merge_search_rois(mut rois: Vec<SearchRoi>) -> Vec<SearchRoi> {
+fn is_monogram_row(row: &VisualRow, lines: &[CharLine], median_h: f64) -> bool {
+    let total_chars: usize = row
+        .line_indices
+        .iter()
+        .map(|&i| lines[i].non_space_char_count())
+        .sum();
+    total_chars <= 2 && row.bounds.width < median_h * 2.2
+}
+
+fn neighbor_x_bounds(
+    block: &MessageBlock,
+    rows: &[VisualRow],
+    lines: &[CharLine],
+    median_h: f64,
+    min_side: f64,
+    max_side: f64,
+) -> (f64, f64) {
+    let y0 = block.bounds.y - max_side * 0.5;
+    let y1 = block.bounds.y + block.bounds.height + max_side * 0.5;
+    let block_right = block.bounds.x + block.bounds.width;
+    let mut left_limit = 0.0f64;
+    let mut right_limit = f64::INFINITY;
+
+    for row in rows {
+        let row_bottom = row.bounds.y + row.bounds.height;
+        if row_bottom < y0 || row.bounds.y > y1 || is_monogram_row(row, lines, median_h) {
+            continue;
+        }
+        let row_right = row.bounds.x + row.bounds.width;
+        if row_right <= block.bounds.x - min_side * 0.75 {
+            left_limit = left_limit.max(row_right + 2.0);
+        } else if row.bounds.x >= block_right + min_side * 0.75 {
+            right_limit = right_limit.min(row.bounds.x - 2.0);
+        }
+    }
+    (left_limit, right_limit)
+}
+
+fn merge_search_rois(mut rois: Vec<SearchRoi>, max_merge_w: usize) -> Vec<SearchRoi> {
     rois.sort_by_key(|r| (r.side as u8, r.x0, r.y0));
     let mut merged: Vec<SearchRoi> = Vec::new();
     for roi in rois {
@@ -696,7 +953,7 @@ fn merge_search_rois(mut rois: Vec<SearchRoi>) -> Vec<SearchRoi> {
                 && roi.x0 <= existing.x1 + 8
                 && existing.y0 <= roi.y1 + 12
                 && roi.y0 <= existing.y1 + 12
-                && (existing.x1.max(roi.x1) - existing.x0.min(roi.x0)) <= 320
+                && (existing.x1.max(roi.x1) - existing.x0.min(roi.x0)) <= max_merge_w
         });
         if let Some(existing) = combined {
             existing.x0 = existing.x0.min(roi.x0);
@@ -713,6 +970,50 @@ fn merge_search_rois(mut rois: Vec<SearchRoi>) -> Vec<SearchRoi> {
     merged
 }
 
+fn tile_search_rois(rois: Vec<SearchRoi>, step: usize, max_side: f64) -> Vec<SearchRoi> {
+    let overlap = (max_side * 1.35).ceil() as usize;
+    let preferred_h = (max_side * 8.0).clamp(640.0, 1280.0) as usize;
+    let mut tiled = Vec::with_capacity(rois.len());
+
+    for roi in rois {
+        let w = roi.x1.saturating_sub(roi.x0);
+        let h = roi.y1.saturating_sub(roi.y0);
+        if w < 4 || h < 4 {
+            continue;
+        }
+        let gw = w.div_ceil(step).max(1);
+        let max_gh = (MAX_ROI_GRID_CELLS / gw).max(1);
+        let max_tile_h = (max_gh * step).min(preferred_h);
+        if h <= max_tile_h {
+            tiled.push(roi);
+        } else {
+            let stride = max_tile_h
+                .saturating_sub(overlap)
+                .max(max_tile_h / 2)
+                .max(1);
+            let mut y = roi.y0;
+            while y < roi.y1 && tiled.len() < MAX_TILED_ROIS {
+                let y1 = (y + max_tile_h).min(roi.y1);
+                tiled.push(SearchRoi {
+                    x0: roi.x0,
+                    y0: y,
+                    x1: roi.x1,
+                    y1,
+                    side: roi.side,
+                });
+                if y1 >= roi.y1 {
+                    break;
+                }
+                y += stride;
+            }
+        }
+        if tiled.len() >= MAX_TILED_ROIS {
+            break;
+        }
+    }
+    tiled
+}
+
 fn extract_foreground_blobs(
     view: &ImageView<'_>,
     roi: SearchRoi,
@@ -723,7 +1024,7 @@ fn extract_foreground_blobs(
 ) -> Vec<Rect> {
     let gw = (roi.x1 - roi.x0).div_ceil(step);
     let gh = (roi.y1 - roi.y0).div_ceil(step);
-    if gw < 4 || gh < 4 || gw * gh > 260_000 {
+    if gw < 4 || gh < 4 || gw * gh > MAX_ROI_GRID_CELLS {
         return Vec::new();
     }
     let mut fg = vec![false; gw * gh];
@@ -810,7 +1111,7 @@ fn verify_avatar_shape(
     bg: Rgb,
     min_side: f64,
     max_side: f64,
-) -> Option<(Rect, bool, f32)> {
+) -> Option<VerifiedAvatar> {
     // Refine blob bounds at full pixel resolution within +/- 3px.
     let rx0 = (blob.x - 3.0).max(0.0).floor() as usize;
     let ry0 = (blob.y - 3.0).max(0.0).floor() as usize;
@@ -971,7 +1272,12 @@ fn verify_avatar_shape(
     } else {
         0.9 + box_fill * 0.4 + (internal_contrast / 80.0).min(0.4)
     };
-    Some((rect, is_circle, shape_score))
+    Some(VerifiedAvatar {
+        bounds: rect,
+        is_circle,
+        has_detail: internal_contrast >= 10.0,
+        score: shape_score,
+    })
 }
 
 fn interior_color_spread(colors: &[Rgb]) -> f32 {
@@ -999,8 +1305,10 @@ fn overlaps_non_monogram_text(avatar: Rect, lines: &[CharLine]) -> bool {
         }
         // Allow 1-2 char centered monogram initials inside an avatar.
         let monogram = line.non_space_char_count() <= 2
-            && line.bounds.width <= avatar.width * 0.78
-            && line.bounds.height <= avatar.height * 0.78
+            && ((line.bounds.width <= avatar.width * 0.78
+                && line.bounds.height <= avatar.height * 0.78)
+                || ((0.85..=1.12).contains(&(line.bounds.width / avatar.width))
+                    && (0.85..=1.12).contains(&(line.bounds.height / avatar.height))))
             && inter_area / line_area >= 0.75;
         if !monogram {
             return true;
@@ -1073,7 +1381,12 @@ fn match_avatar_to_block(
         if !aligned {
             continue;
         }
-        let align_err = top_diff.min(bottom_diff);
+        let row_top_diff = block
+            .row_indices
+            .iter()
+            .map(|&ri| (avatar.y - rows[ri].bounds.y).abs())
+            .fold(f64::INFINITY, f64::min);
+        let align_err = top_diff.min(bottom_diff).min(row_top_diff);
         let score = 1.0
             - (align_err / (side_len * 2.0)).min(0.6) as f32
             - (gap_x.max(0.0) / (side_len * 4.0)).min(0.3) as f32;
@@ -1116,16 +1429,147 @@ fn filter_horizontal_toolbars(candidates: Vec<AvatarCandidate>) -> Vec<AvatarCan
         .filter(|cand| {
             let s = cand.bounds.width.max(cand.bounds.height);
             let cy = cand.bounds.y + cand.bounds.height * 0.5;
+            let column_peers = candidates
+                .iter()
+                .filter(|other| {
+                    other.side == cand.side
+                        && (other.bounds.x - cand.bounds.x).abs() <= s * 0.45
+                        && (0.75..=1.33).contains(&(other.bounds.width / cand.bounds.width))
+                })
+                .count();
+            let max_dx = if column_peers >= 2 { s * 2.8 } else { s * 8.0 };
             let same_row_count = candidates
                 .iter()
                 .filter(|other| {
                     let ocy = other.bounds.y + other.bounds.height * 0.5;
-                    (cy - ocy).abs() <= s * 0.4 && (cand.bounds.x - other.bounds.x).abs() <= s * 8.0
+                    (cy - ocy).abs() <= s * 0.4 && (cand.bounds.x - other.bounds.x).abs() <= max_dx
                 })
                 .count();
             same_row_count < 3
         })
         .collect()
+}
+
+fn split_blocks_by_avatars(
+    rows: &[VisualRow],
+    blocks: Vec<MessageBlock>,
+    avatars: &mut [AvatarCandidate],
+) -> Vec<MessageBlock> {
+    let mut attached: Vec<Vec<usize>> = vec![Vec::new(); blocks.len()];
+    for (av_idx, av) in avatars.iter().enumerate() {
+        if av.block_index < blocks.len() {
+            attached[av.block_index].push(av_idx);
+        }
+    }
+
+    let mut new_blocks = Vec::with_capacity(blocks.len());
+    for (block_idx, block) in blocks.into_iter().enumerate() {
+        let av_indices = &attached[block_idx];
+        if block.row_indices.len() <= 1 || av_indices.len() <= 1 {
+            let new_idx = new_blocks.len();
+            for &av_idx in av_indices {
+                avatars[av_idx].block_index = new_idx;
+            }
+            new_blocks.push(block);
+            continue;
+        }
+
+        let mut sorted_avs = av_indices.clone();
+        sorted_avs.sort_by(|&a, &b| avatars[a].bounds.y.total_cmp(&avatars[b].bounds.y));
+        let primary_side = avatars[sorted_avs[0]].side;
+
+        let mut starts = vec![0usize];
+        let mut matched_starts: Vec<(usize, usize)> = Vec::new();
+        for &av_idx in &sorted_avs {
+            let av = avatars[av_idx];
+            if av.side != primary_side {
+                continue;
+            }
+            let s = av.bounds.width.max(av.bounds.height);
+            let best_row_pos = block
+                .row_indices
+                .iter()
+                .enumerate()
+                .map(|(pos, &ri)| (pos, (av.bounds.y - rows[ri].bounds.y).abs()))
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some((pos, diff)) = best_row_pos
+                && diff <= s * 0.85
+            {
+                starts.push(pos);
+                matched_starts.push((av_idx, pos));
+            }
+        }
+        starts.sort_unstable();
+        starts.dedup();
+
+        if starts.len() <= 1 {
+            let new_idx = new_blocks.len();
+            for &av_idx in av_indices {
+                avatars[av_idx].block_index = new_idx;
+            }
+            new_blocks.push(block);
+            continue;
+        }
+
+        let base_new_idx = new_blocks.len();
+        for (win_idx, &from) in starts.iter().enumerate() {
+            let to = starts
+                .get(win_idx + 1)
+                .copied()
+                .unwrap_or(block.row_indices.len());
+            let sub_rows = block.row_indices[from..to].to_vec();
+            let bounds = sub_rows
+                .iter()
+                .map(|&ri| rows[ri].bounds)
+                .reduce(union_rect)
+                .expect("sub-block has at least one row");
+            new_blocks.push(MessageBlock {
+                row_indices: sub_rows,
+                bounds,
+            });
+        }
+
+        let end_new_idx = new_blocks.len();
+        for &av_idx in av_indices {
+            if let Some(&(_, pos)) = matched_starts.iter().find(|&&(idx, _)| idx == av_idx)
+                && let Ok(offset) = starts.binary_search(&pos)
+            {
+                avatars[av_idx].block_index = base_new_idx + offset;
+                continue;
+            }
+            let av = avatars[av_idx];
+            let best_sub = (base_new_idx..end_new_idx)
+                .min_by(|&a, &b| {
+                    let da = (av.bounds.y - new_blocks[a].bounds.y).abs();
+                    let db = (av.bounds.y - new_blocks[b].bounds.y).abs();
+                    da.total_cmp(&db)
+                })
+                .unwrap_or(base_new_idx);
+            avatars[av_idx].block_index = best_sub;
+        }
+    }
+
+    new_blocks
+}
+
+fn avatar_block_has_chat_signal(
+    view: &ImageView<'_>,
+    cand: AvatarCandidate,
+    lines: &[CharLine],
+    rows: &[VisualRow],
+    blocks: &[MessageBlock],
+) -> bool {
+    let block = &blocks[cand.block_index];
+    if block.row_indices.len() >= 2 {
+        return true;
+    }
+    let first_row = &rows[block.row_indices[0]];
+    let first_bg = view.estimate_row_bg(first_row.bounds);
+    if first_bg.diff(cand.gutter_bg) >= 14 {
+        return true;
+    }
+    let first_text = row_joined_text(first_row, lines);
+    strip_row_timestamps(&first_text).1
 }
 
 fn filter_chat_corroborated_avatars(
@@ -1140,21 +1584,32 @@ fn filter_chat_corroborated_avatars(
     }
     let has_left_right_pair = candidates.iter().any(|c| c.side == Side::Left)
         && candidates.iter().any(|c| c.side == Side::Right);
+    let block_signals: Vec<bool> = candidates
+        .iter()
+        .map(|&cand| avatar_block_has_chat_signal(view, cand, lines, rows, blocks))
+        .collect();
 
     candidates
         .iter()
         .copied()
-        .filter(|cand| {
+        .filter(|&cand| {
             let s = cand.bounds.width.max(cand.bounds.height);
-            let column_peers = candidates
-                .iter()
-                .filter(|other| {
-                    other.side == cand.side
-                        && (other.bounds.x - cand.bounds.x).abs() <= s * 0.45
-                        && (0.75..=1.33).contains(&(other.bounds.width / cand.bounds.width))
-                })
-                .count();
-            if column_peers >= 2 {
+            let mut column_peers = 0usize;
+            let mut column_has_chat_signal = false;
+            for (other_idx, other) in candidates.iter().enumerate() {
+                if other.side == cand.side
+                    && (other.bounds.x - cand.bounds.x).abs() <= s * 0.45
+                    && (0.75..=1.33).contains(&(other.bounds.width / cand.bounds.width))
+                {
+                    column_peers += 1;
+                    if block_signals[other_idx] {
+                        column_has_chat_signal = true;
+                    }
+                }
+            }
+            if column_peers >= 2
+                && (cand.has_detail || column_has_chat_signal || has_left_right_pair)
+            {
                 return true;
             }
             if has_left_right_pair
@@ -2268,6 +2723,102 @@ fn finalize_regions(raw: Vec<PrivacyRegion>, img_w: f64, img_h: f64) -> Vec<Priv
     merged
 }
 
+/// Last resort for a manual tap on a label or icon that the recognizer skipped.
+/// Look only in the immediate neighbourhood. Never expand to a whole paragraph.
+pub(super) fn at_point(image: &CapturedImage, point: crate::Point) -> Option<PrivacyRegion> {
+    let view = ImageView::new(image);
+    let x = point.x as usize;
+    let y = point.y as usize;
+    if x >= view.width || y >= view.height {
+        return None;
+    }
+    let top = y.saturating_sub(112);
+    let bottom = (y + 113).min(view.height);
+    let left = x.saturating_sub(160);
+    let right = (x + 161).min(view.width);
+    let (bg, coverage) = view.dominant_color(left, top, right, bottom, 3);
+    if coverage < 0.32 {
+        return None;
+    }
+    let ink = |x, y| view.pixel(x, y).diff(bg) > 60;
+    // Find the contiguous span around the clicked glyph, bridging antialiasing gaps.
+    fn span(
+        min: usize,
+        max: usize,
+        pos: usize,
+        gap: usize,
+        occupied: impl Fn(usize) -> bool,
+    ) -> Option<(usize, usize)> {
+        let near = (pos.saturating_sub(6).max(min)..(pos + 7).min(max))
+            .filter(|&i| occupied(i))
+            .min_by_key(|&i| pos.abs_diff(i))?;
+        let mut a = near;
+        let mut b = near + 1;
+        for i in (min..near).rev() {
+            if a - i > gap + 1 {
+                break;
+            }
+            if occupied(i) {
+                a = i;
+            }
+        }
+        for i in (near + 1)..max {
+            if i - b > gap {
+                break;
+            }
+            if occupied(i) {
+                b = i + 1;
+            }
+        }
+        Some((a, b))
+    }
+    let col =
+        |l: usize, r: usize| move |row| (l..r).filter(|&xx| ink(xx, row)).take(2).count() >= 2;
+    let (y0, y1) = span(
+        top,
+        bottom,
+        y,
+        3,
+        col(x.saturating_sub(12), (x + 13).min(view.width)),
+    )?;
+    let height = y1 - y0;
+    if !(6..=162).contains(&height) {
+        return None;
+    }
+    let (x0, x1) = span(left, right, x, (height / 3).clamp(3, 12), |xx| {
+        (y0..y1).filter(|&yy| ink(xx, yy)).take(2).count() >= 2
+    })?;
+    // Reaching a search-window edge is not a detected boundary. In particular
+    // a row highlight near the image edge can be narrower than the size limit.
+    if x1 <= x0 + 2
+        || x1 - x0 >= 310
+        || (x0 == left && left > 0)
+        || (x1 == right && right < view.width)
+        || (x0 == 0 && x1 == view.width)
+    {
+        return None;
+    }
+    let (y0, y1) = span(top, bottom, y, 3, col(x0, x1))?;
+    if (y0 == top && top > 0) || (y1 == bottom && bottom < view.height) {
+        return None;
+    }
+    let b = Rect {
+        x: x0 as f64,
+        y: y0 as f64,
+        width: (x1 - x0) as f64,
+        height: (y1 - y0) as f64,
+    };
+    if b.height > 166. || b.width > b.height * 14. {
+        return None;
+    }
+    let avatar = b.height >= 18. && (0.75..=1.35).contains(&(b.width / b.height));
+    let pad = if avatar { pad_avatar } else { pad_text };
+    Some(PrivacyRegion {
+        avatar,
+        bounds: pad(b, view.width as f64, view.height as f64),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2453,6 +3004,345 @@ mod tests {
         regions
             .iter()
             .any(|r| r.bounds.intersection(target).is_some())
+    }
+
+    #[test]
+    fn desktop_composer_is_independent_of_call_panel_and_skips_drafts() {
+        for text in [Some((108, 109, 118)), Some((246, 246, 246)), None] {
+            let mut c = Canvas::new(1620, 1080, (18, 18, 20));
+            c.fill_rect(440, 58, 1180, 1022, (26, 26, 30));
+            c.fill_rect(128, 58, 2, 780, (44, 44, 49));
+            c.fill_rect(13, 838, 411, 228, (41, 41, 46));
+            c.fill_rect(454, 964, 1152, 102, (34, 35, 39));
+            if let Some(fg) = text {
+                c.fill_rect(568, 1002, 355, 27, fg);
+            }
+            for y in [190, 390, 590] {
+                c.fill_circle_avatar(470, y - 28, 70, (145, 75, 133), (227, 175, 190));
+                c.fill_rect(570, y - 20, 142, 22, (215, 112, 48));
+                c.fill_rect(570, y + 25, 430, 25, (245, 245, 245));
+                for x in [730, 743, 761, 774] {
+                    c.fill_rect(x, y - 17, 9, 17, (129, 130, 138));
+                }
+                for dy in [-11, -3] {
+                    c.fill_rect(756, y + dy, 2, 3, (129, 130, 138));
+                }
+            }
+            let masks = chat_masks(&c.into_image()).unwrap().automatic;
+            let covered = |x, y| {
+                masks
+                    .iter()
+                    .any(|b| b.bounds.contains(crate::Point { x, y }))
+            };
+            assert!(covered(128., 888.) && covered(128., 1007.));
+            assert_eq!(covered(825., 1013.), text == Some((108, 109, 118)));
+            assert!(!covered(680., 422.) && !covered(1495., 1015.));
+        }
+    }
+
+    #[test]
+    fn light_qq_masks_profile_header_previews_and_ranked_sender_only() {
+        let mut c = Canvas::new(1130, 820, (245, 245, 245));
+        let line = (235, 235, 235);
+        c.fill_rect(0, 0, 1130, 43, (200, 200, 200));
+        c.fill_rect(56, 43, 1, 777, line);
+        c.fill_rect(368, 43, 2, 777, line);
+        c.fill_rect(370, 101, 760, 1, line);
+        c.fill_rect(370, 645, 760, 1, line);
+        c.fill_rect(74, 57, 243, 32, line);
+        c.fill_rect(390, 65, 189, 16, (0, 0, 0));
+        c.fill_rect(71, 140, 45, 45, (65, 71, 117));
+        c.fill_rect(132, 143, 150, 16, (0, 0, 0));
+        c.fill_rect(132, 174, 203, 12, (154, 154, 154));
+        c.fill_rect(390, 221, 36, 36, (95, 108, 138));
+        c.fill_rect(436, 221, 68, 18, (229, 229, 229));
+        c.fill_rect(440, 226, 58, 11, (161, 161, 161));
+        c.fill_rect(514, 223, 58, 14, (154, 154, 154));
+        c.fill_rect(436, 245, 200, 73, (255, 255, 255));
+        c.fill_rect(449, 265, 140, 22, (0, 0, 0));
+        let mut masks = vec![PrivacyRegion {
+            avatar: false,
+            bounds: Rect {
+                x: 332.,
+                y: 65.,
+                width: 15.,
+                height: 16.,
+            },
+        }];
+        qq::enhance(&ImageView::new(&c.into_image()), &mut masks);
+        let covered = |x, y| {
+            masks
+                .iter()
+                .any(|b| b.bounds.contains(crate::Point { x, y }))
+        };
+        for (x, y) in [
+            (80., 20.),
+            (120., 20.),
+            (533., 70.),
+            (98., 157.),
+            (230., 145.),
+            (330., 180.),
+            (419., 238.),
+            (568., 232.),
+        ] {
+            assert!(covered(x, y), "missed {x} {y}");
+        }
+        assert!(
+            !covered(477., 268.)
+                && !covered(341., 72.)
+                && !covered(124., 70.)
+                && !covered(530., 698.)
+        );
+    }
+
+    #[test]
+    fn desktop_chat_prefers_sender_lane_over_server_strip_and_ignores_body() {
+        let mut c = Canvas::new(1520, 940, (18, 18, 20));
+        c.fill_rect(442, 58, 1078, 882, (26, 26, 30));
+        c.fill_rect(131, 58, 2, 745, (55, 55, 63));
+        let gray = (129, 130, 138);
+        for y in [201, 388, 605] {
+            c.fill_circle_avatar(30, y - 25, 70, (96, 77, 202), (210, 210, 55));
+            c.fill_rect(178, y - 32, 160, 26, (179, 182, 185));
+            // Narrow transparent sprite in one row and full circle in others.
+            if y == 201 {
+                c.fill_rect(502, y - 19, 15, 61, (208, 190, 154));
+            } else {
+                c.fill_circle_avatar(471, y - 28, 70, (145, 75, 133), (227, 175, 190));
+            }
+            c.fill_rect(570, y - 20, 142, 22, (215, 112, 48));
+            c.fill_rect(570, y + 25, 430, 25, (245, 245, 245));
+            for x in [730, 743, 761, 774] {
+                c.fill_rect(x, y - 17, 9, 17, gray);
+            }
+            for start in [y - 11, y - 3] {
+                c.fill_rect(756, start, 2, 3, gray);
+            }
+        }
+        c.fill_rect(570, 670, 217, 41, (38, 41, 71));
+        let input = c.into_image();
+        let result = chat_masks(&input).expect("repeated chat layout");
+        for y in [201., 388., 605.] {
+            let hit = |x, dy, icon| {
+                result
+                    .automatic
+                    .iter()
+                    .any(|b| b.avatar == icon && b.bounds.contains(crate::Point { x, y: y + dy }))
+            };
+            assert!(
+                hit(510., 12., true) && hit(602., -9., false),
+                "{:?}",
+                result.automatic
+            );
+            assert!(hit(59., 7., true) && hit(232., -20., false));
+            assert!(!hit(697., 35., false) && !hit(754., -12., false));
+        }
+        assert!(
+            result
+                .automatic
+                .iter()
+                .any(|b| b.bounds.contains(crate::Point { x: 689., y: 691. }))
+        );
+    }
+
+    #[test]
+    fn repeated_rank_chips_confirm_chat_without_ocr_but_icons_alone_do_not() {
+        for ranks in [false, true] {
+            let mut c = Canvas::new(920, 630, (245, 245, 245));
+            for y in [40, 245, 440] {
+                c.fill_rounded_avatar(20, y, 80, (40, 120, 165), (250, 180, 70));
+                if ranks {
+                    c.fill_rect(113, y + 3, 99, 32, (228, 228, 228));
+                    c.fill_rect(126, y + 10, 24, 15, (155, 155, 155));
+                }
+                c.fill_rect(222, y + 6, 49, 23, (161, 161, 161));
+                c.fill_rect(113, y + 46, 245, 80, (255, 255, 255));
+                if y > 40 {
+                    // A dark sticker touches the lower part of the portrait.
+                    c.fill_rect(100, y + 48, 21, 25, (30, 30, 30));
+                }
+            }
+            let result = detect(&c.into_image(), &OcrResult::default());
+            if ranks {
+                assert_eq!(result.iter().filter(|m| m.avatar).count(), 3);
+                for y in [40., 245., 440.] {
+                    assert!(
+                        has_region_covering(
+                            &result,
+                            false,
+                            Rect {
+                                x: 222.,
+                                y: y + 6.,
+                                width: 49.,
+                                height: 23.
+                            },
+                            0.94
+                        ),
+                        "{result:?}"
+                    );
+                    assert!(!overlaps_any(
+                        &result,
+                        Rect {
+                            x: 118.,
+                            y: y + 55.,
+                            width: 220.,
+                            height: 55.
+                        }
+                    ));
+                }
+            } else {
+                assert!(result.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn dark_reply_connectors_separate_identity_from_body_even_when_ocr_skips_a_name() {
+        let mut c = Canvas::new(820, 520, (32, 33, 38));
+        let mut lines = vec![];
+        for y in [72, 242, 412] {
+            c.fill_circle_avatar(18, y, 80, (115, 72, 222), (240, 221, 100));
+            c.fill_rect(58, y - 24, 2, 23, (91, 96, 103));
+            c.fill_rect(58, y - 24, 56, 3, (91, 96, 103));
+            c.fill_circle_avatar(120, y - 38, 30, (201, 135, 77), (96, 63, 45));
+            c.fill_rect(158, y - 35, 93, 21, (135, 160, 212));
+            c.fill_rect(269, y - 35, 200, 21, (240, 240, 241));
+            c.fill_rect(120, y + 6, 63, 25, (221, 130, 44));
+            c.fill_rect(198, y + 8, 55, 21, (79, 83, 88));
+            c.fill_rect(265, y + 11, 43, 15, (146, 147, 150));
+            c.fill_rect(120, y + 50, 310, 26, (235, 234, 230));
+            lines.push(ocr_line(vec![
+                ocr_word("user", 158., (y - 34) as f32, 93., 20.),
+                ocr_word("quote content", 269., (y - 34) as f32, 200., 20.),
+                ocr_word("@cobalt", 503., (y - 34) as f32, 86., 20.),
+            ]));
+            lines.push(ocr_line(vec![ocr_word(
+                "12:31",
+                265.,
+                (y + 11) as f32,
+                43.,
+                15.,
+            )]));
+            lines.push(ocr_line(vec![ocr_word(
+                "ordinary message",
+                120.,
+                (y + 50) as f32,
+                310.,
+                26.,
+            )]));
+        }
+        let image = c.into_image();
+        let m = detect(
+            &image,
+            &OcrResult {
+                lines,
+                ..Default::default()
+            },
+        );
+        for y in [72., 242., 412.] {
+            let at = |x, y| m.iter().any(|r| r.bounds.contains(crate::Point { x, y }));
+            assert!(
+                at(58., y + 40.) && at(133., y - 22.) && at(187., y - 22.) && at(146., y + 16.),
+                "{m:?}"
+            );
+            assert!(at(534., y - 23.), "{m:?}");
+            assert!(!at(320., y - 23.) && !at(189., y + 63.), "{m:?}");
+        }
+    }
+
+    #[test]
+    fn tapped_avatar_in_bordered_highlight_is_not_a_whole_row() {
+        let mut c = Canvas::new(1049, 655, (26, 26, 30));
+        c.fill_rect(2, 6, 1047, 172, (41, 41, 46));
+        c.fill_rect(0, 0, 2, 655, (18, 18, 20));
+        for y in [68, 229, 389] {
+            c.fill_circle_avatar(36, y, 88, (110, 66, 102), (95, 175, 161));
+            c.fill_rect(159, y + 4, 142, 34, (178, 160, 109));
+            c.fill_rect(159, y + 59, 301, 31, (242, 241, 241));
+        }
+        let image = c.into_image();
+        let mut scan = scan(&image, &OcrResult::default());
+        // An OCR rectangle can include the portrait, timestamp and message.
+        scan.targets.insert(
+            0,
+            PrivacyRegion {
+                bounds: Rect {
+                    x: 0.,
+                    y: 15.,
+                    width: 226.,
+                    height: 168.,
+                },
+                avatar: false,
+            },
+        );
+        let mut touch = crate::TouchUp {
+            targets: scan.targets,
+            size: (1049, 655),
+            offset: crate::Point::default(),
+        };
+        for (x, y) in [(67., 88.), (80., 110.), (99., 134.)] {
+            let got = touch.pick(crate::Point { x, y }).expect("portrait");
+            assert!(got.avatar, "{got:?}");
+            assert!(got.bounds.x + got.bounds.width < 155. && got.bounds.height <= 110.);
+            assert!(got.bounds.contains(crate::Point { x: 80., y: 110. }));
+        }
+        // If the portrait itself goes undetected, do not accept a whole-row box.
+        touch.targets.retain(|m| !m.avatar || m.bounds.y > 150.);
+        assert!(touch.pick(crate::Point { x: 80., y: 110. }).is_none());
+        // A column of reply icons elsewhere does not hide this row's text target.
+        touch.targets.clear();
+        for y in [14., 245.] {
+            touch.targets.push(PrivacyRegion {
+                avatar: true,
+                bounds: Rect {
+                    x: 155.,
+                    y,
+                    width: 40.,
+                    height: 40.,
+                },
+            });
+        }
+        touch.targets.push(PrivacyRegion {
+            avatar: false,
+            bounds: Rect {
+                x: 155.,
+                y: 130.,
+                width: 138.,
+                height: 28.,
+            },
+        });
+        assert!(
+            !touch
+                .pick(crate::Point { x: 178., y: 146. })
+                .unwrap()
+                .avatar
+        );
+    }
+
+    #[test]
+    fn tapping_an_unbounded_background_band_never_masks_the_row() {
+        let mut c = Canvas::new(900, 400, (23, 23, 26));
+        c.fill_rect(0, 130, 900, 70, (90, 91, 97));
+        let image = c.into_image();
+        assert!(at_point(&image, crate::Point { x: 66., y: 160. }).is_none());
+    }
+
+    #[test]
+    fn touchup_finds_only_nearby_pixels_and_leaves_blank_space_alone() {
+        let mut c = Canvas::new(600, 250, (244, 244, 244));
+        c.fill_rect(102, 50, 86, 21, (126, 126, 126));
+        c.fill_rect(220, 50, 78, 21, (126, 126, 126));
+        c.fill_circle_avatar(28, 45, 50, (210, 144, 81), (150, 80, 90));
+        let image = c.into_image();
+        let picked = at_point(&image, crate::Point { x: 145., y: 60. }).unwrap();
+        assert!(!picked.avatar && picked.bounds.contains(crate::Point { x: 104., y: 62. }));
+        assert!(!picked.bounds.contains(crate::Point { x: 230., y: 58. }));
+        assert!(
+            at_point(&image, crate::Point { x: 52., y: 63. })
+                .unwrap()
+                .avatar
+        );
+        assert!(at_point(&image, crate::Point { x: 500., y: 190. }).is_none());
     }
 
     #[test]
@@ -2961,5 +3851,213 @@ mod tests {
                 height: 18.0,
             },
         ));
+    }
+
+    #[test]
+    fn detects_four_column_4k_merged_ocr_rows_avatars_nicknames_and_tokens() {
+        let mut canvas = Canvas::new(3840, 2160, (49, 51, 56));
+        let mut lines = Vec::new();
+        let mut avatar_targets = Vec::new();
+        let mut nick_targets = Vec::new();
+        let mut token_targets = Vec::new();
+        let mut preserved_targets = Vec::new();
+
+        for row in 0..19usize {
+            let mut nick_words = Vec::new();
+            let mut body_words = Vec::new();
+            let avatar_y = 22 + 110 * row as i32;
+            let nick_y = avatar_y as f32;
+            let body_y = (avatar_y + 40) as f32;
+
+            for col in 0..4usize {
+                let base_x = 925 * col as i32;
+                let avatar_x = 25 + base_x;
+                let text_x = (100 + base_x) as f32;
+
+                let (base_rgb, accent_rgb) = if row & 1 == 0 {
+                    ((88, 101, 242), (235, 242, 255))
+                } else {
+                    ((59, 165, 93), (59, 165, 93))
+                };
+                canvas.fill_circle_avatar(avatar_x, avatar_y, 52, base_rgb, accent_rgb);
+                avatar_targets.push(Rect {
+                    x: avatar_x as f64,
+                    y: avatar_y as f64,
+                    width: 52.0,
+                    height: 52.0,
+                });
+
+                if row % 3 == 2 {
+                    // Windows OCR can mistake the entire circle for a digit.
+                    lines.push(ocr_line(vec![ocr_word(
+                        "0",
+                        avatar_x as f32,
+                        avatar_y as f32,
+                        52.,
+                        51.,
+                    )]));
+                }
+                if matches!(row, 0 | 5 | 10 | 15) && col == 0 {
+                    nick_words.push(ocr_word(
+                        "U",
+                        (avatar_x + 18) as f32,
+                        (avatar_y + 12) as f32,
+                        16.0,
+                        24.0,
+                    ));
+                }
+
+                let nick_word =
+                    ocr_word(&format!("UserC{col}R{row:02}"), text_x, nick_y, 130.0, 28.0);
+                let ts_word = ocr_word(
+                    &format!("14:{:02}", row + 10),
+                    text_x + 144.0,
+                    nick_y,
+                    68.0,
+                    28.0,
+                );
+                canvas.paint_text_strokes(rect_from_ocr(nick_word.bounding_box), (235, 160, 80));
+                canvas.paint_text_strokes(rect_from_ocr(ts_word.bounding_box), (150, 155, 165));
+                nick_targets.push(rect_from_ocr(nick_word.bounding_box));
+                preserved_targets.push(rect_from_ocr(ts_word.bounding_box));
+                nick_words.push(nick_word);
+                nick_words.push(ts_word);
+
+                let (lead, token, prose) = if (col + row) & 1 == 0 {
+                    (
+                        ocr_word("请看", text_x, body_y, 70.0, 28.0),
+                        ocr_word(
+                            &format!("@dev_c{col}_r{row:02}"),
+                            text_x + 82.0,
+                            body_y,
+                            168.0,
+                            28.0,
+                        ),
+                        ocr_word(
+                            "下午同步进展并整理记录",
+                            text_x + 264.0,
+                            body_y,
+                            266.0,
+                            28.0,
+                        ),
+                    )
+                } else {
+                    (
+                        ocr_word("QQ号:", text_x, body_y, 76.0, 28.0),
+                        ocr_word(
+                            &(10_000_000 + col * 1000 + row).to_string(),
+                            text_x + 86.0,
+                            body_y,
+                            144.0,
+                            28.0,
+                        ),
+                        ocr_word(
+                            "确认版本内容后直接发出",
+                            text_x + 244.0,
+                            body_y,
+                            286.0,
+                            28.0,
+                        ),
+                    )
+                };
+                canvas.paint_text_strokes(rect_from_ocr(lead.bounding_box), (220, 222, 226));
+                canvas.paint_text_strokes(rect_from_ocr(token.bounding_box), (220, 222, 226));
+                canvas.paint_text_strokes(rect_from_ocr(prose.bounding_box), (220, 222, 226));
+                token_targets.push(rect_from_ocr(token.bounding_box));
+                preserved_targets.push(rect_from_ocr(prose.bounding_box));
+                body_words.push(lead);
+                body_words.push(token);
+                body_words.push(prose);
+            }
+
+            // Simulate Windows OCR merging same-y words across all 4 columns into one line.
+            lines.push(ocr_line(nick_words));
+            lines.push(ocr_line(body_words));
+        }
+
+        let regions = detect(
+            &canvas.into_image(),
+            &OcrResult {
+                text: String::new(),
+                lines,
+            },
+        );
+        let avatar_count = regions.iter().filter(|r| r.avatar).count();
+        assert_eq!(avatar_count, 76);
+
+        for target in avatar_targets {
+            assert!(
+                has_region_covering(&regions, true, target, 0.90),
+                "missing avatar {target:?}"
+            );
+        }
+        for target in nick_targets {
+            assert!(
+                has_region_covering(&regions, false, target, 0.90),
+                "missing nickname {target:?}"
+            );
+        }
+        for target in token_targets {
+            assert!(
+                has_region_covering(&regions, false, target, 0.90),
+                "missing account/mention token {target:?}"
+            );
+        }
+        for target in preserved_targets {
+            assert!(
+                !overlaps_any(&regions, target),
+                "unexpected overlap on preserved text {target:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn avoids_false_positives_on_multi_column_tables_and_documents() {
+        let mut canvas = Canvas::new(1600, 440, (248, 248, 248));
+        let mut lines = Vec::new();
+
+        for row in 0..10usize {
+            let y = 24 + 38 * row as i32;
+            let text_y = (y + 3) as f32;
+            let mut row_words = Vec::new();
+
+            for col in 0..3usize {
+                let col_x = 40 + 480 * col as i32;
+                // Flat monochrome status dots in dense single-line table rows.
+                canvas.fill_circle_avatar(col_x, y, 24, (64, 175, 96), (64, 175, 96));
+
+                let word = match col {
+                    0 => ocr_word("QQ", (col_x + 36) as f32, text_y, 34.0, 18.0),
+                    1 => ocr_word(
+                        &(1234_5600 + row).to_string(),
+                        (col_x + 36) as f32,
+                        text_y,
+                        86.0,
+                        18.0,
+                    ),
+                    _ if row & 1 == 0 => ocr_word(
+                        "alice@example.com",
+                        (col_x + 36) as f32,
+                        text_y,
+                        160.0,
+                        18.0,
+                    ),
+                    _ => ocr_word("@Override", (col_x + 36) as f32, text_y, 88.0, 18.0),
+                };
+                canvas.paint_text_strokes(rect_from_ocr(word.bounding_box), (40, 40, 40));
+                row_words.push(word);
+            }
+
+            lines.push(ocr_line(row_words));
+        }
+
+        let regions = detect(
+            &canvas.into_image(),
+            &OcrResult {
+                text: String::new(),
+                lines,
+            },
+        );
+        assert!(regions.is_empty(), "unexpected regions: {regions:?}");
     }
 }

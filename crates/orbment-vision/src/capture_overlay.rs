@@ -4335,6 +4335,9 @@ impl CaptureAndPinWindows {
     pub fn set_wake_hwnd(&mut self, hwnd: isize) {
         self.state.borrow_mut().wake = Some(hwnd);
     }
+    pub(crate) fn set_privacy_ocr(&mut self, engine: crate::PrivacyReader) {
+        self.state.borrow_mut().privacy.reader = engine;
+    }
     pub fn configure(&mut self, config: &orbment_core::config::VisionScreenshotConfig) {
         let mut state = self.state.borrow_mut();
         state.mask = u32::from_str_radix(&config.unselected_mask_color, 16).unwrap_or(0x80000000);
@@ -4493,9 +4496,32 @@ impl OverlayState {
         if self.passive || self.editing.phase != CapturePhase::Editing {
             return None;
         }
+        if self.editing.scene.preview_unmasked() {
+            return Some(PrivacyNotice::Preview);
+        }
         self.privacy
             .notice_for(self.current_privacy_snapshot().as_ref())
     }
+    fn toggle_privacy(&mut self) {
+        self.cancel_pointer();
+        if self.privacy.is_in_flight() {
+            self.cancel_privacy();
+            return;
+        }
+        if self.editing.scene.toggle_privacy_preview() {
+            self.privacy.clear_transient_notice();
+            self.editing.tool =
+                if self.editing.scene.preview_unmasked() || self.privacy.touch.size.0 == 0 {
+                    None
+                } else {
+                    Some(ToolbarIcon::Privacy)
+                };
+            self.preview_epoch = self.preview_epoch.wrapping_add(1);
+        } else if !self.exit_touchup() {
+            self.request_privacy();
+        }
+    }
+
     fn request_privacy(&mut self) {
         if self.finished || self.passive || self.editing.phase != CapturePhase::Editing {
             return;
@@ -4532,6 +4558,16 @@ impl OverlayState {
         }
         self.redraw();
     }
+    fn exit_touchup(&mut self) -> bool {
+        if self.editing.tool != Some(ToolbarIcon::Privacy) {
+            return false;
+        }
+        self.editing.tool = None;
+        self.editing.points.clear();
+        self.privacy.end_touchup();
+        self.kill_privacy_notice_timer();
+        true
+    }
     fn handle_privacy_ready(&mut self) {
         let mut redraw = false;
         for result in self.privacy.drain() {
@@ -4541,11 +4577,17 @@ impl OverlayState {
                 .accept(result, current.as_ref(), &mut self.editing.scene)
             {
                 PrivacyApply::Ignored => {}
-                PrivacyApply::Stale | PrivacyApply::Applied(_) => {
+                PrivacyApply::Stale => {
                     self.kill_privacy_notice_timer();
                     redraw = true;
                 }
-                PrivacyApply::Empty | PrivacyApply::Failed => {
+                result
+                @ (PrivacyApply::Applied(_) | PrivacyApply::Empty | PrivacyApply::Failed) => {
+                    self.editing.tool = Some(ToolbarIcon::Privacy);
+                    self.editing.scene.clear_selection();
+                    if matches!(result, PrivacyApply::Applied(_)) {
+                        self.privacy.set_notice(Some(PrivacyNotice::TouchUp));
+                    }
                     self.arm_privacy_notice_timer();
                     redraw = true;
                 }
@@ -4665,7 +4707,7 @@ impl OverlayState {
             image
         } else if preview {
             let selected = pending.as_ref().map(|mark| mark.id).or(scene.selected());
-            scene.render_scene(
+            scene.render_editor(
                 &image,
                 self.editing.text.as_ref(),
                 pending.as_ref(),
@@ -4674,6 +4716,9 @@ impl OverlayState {
         } else {
             scene.render(&image)?
         };
+        if preview {
+            self.paint_mask_close(&mut image);
+        }
         if shaped {
             // Annotation strokes must not fill the transparent corners of shaped captures.
             for y in 0..image.height {
@@ -4740,6 +4785,7 @@ impl OverlayState {
         self.windows.clone()
     }
     fn enter_editing(&mut self, desktop: Rect) {
+        self.exit_touchup();
         self.cancel_privacy();
         if let Some(rect) = self.selection.and_then(|r| r.intersection(desktop))
             && rect.width >= 1.
@@ -4998,6 +5044,11 @@ impl OverlayState {
                 self.cancel_pointer();
                 self.editing.scene.delete_selected();
             }
+            key if key == VK_ESCAPE.0 && self.editing.scene.preview_unmasked() => {
+                self.toggle_privacy();
+                return Some(CaptureKey::Handled);
+            }
+            key if key == VK_ESCAPE.0 && self.exit_touchup() => return Some(CaptureKey::Handled),
             key if key == VK_ESCAPE.0 => return Some(CaptureKey::Cancel),
             key if key == VK_RETURN.0 => {
                 if selecting {
@@ -5093,6 +5144,7 @@ impl OverlayState {
                     | ToolbarIcon::Circle
                     | ToolbarIcon::Arrow
                     | ToolbarIcon::Mosaic
+                    | ToolbarIcon::Privacy
             )
         )
     }
@@ -5151,6 +5203,9 @@ impl OverlayState {
         };
         let editor = &self.editing;
         let scene = &editor.scene;
+        if scene.preview_unmasked() {
+            return Ok(None);
+        }
         let (mark, under, over, selected) = if let Some(text_editor) = &editor.text {
             let Some((top, under)) = scene.marks().split_last() else {
                 return Ok(None);
@@ -5222,6 +5277,7 @@ impl OverlayState {
         let bounds = Rect::from_points(first, last);
         let mut style = self.editing.style.clone();
         let kind = match self.editing.tool {
+            Some(ToolbarIcon::Privacy) => return self.privacy.touchup_mark(first, last),
             Some(ToolbarIcon::Rectangle) => MarkKind::Rectangle { bounds },
             Some(ToolbarIcon::Circle) => MarkKind::Ellipse { bounds },
             Some(ToolbarIcon::Pen) => MarkKind::Brush {
@@ -5251,13 +5307,74 @@ impl OverlayState {
         Some((kind, style))
     }
     fn commit_mark(&mut self) {
-        if let Some((kind, style)) = self.pending_mark() {
+        let manual =
+            self.editing.tool == Some(ToolbarIcon::Privacy) && !self.editing.points.is_empty();
+        if manual {
+            self.privacy.clear_transient_notice();
+        }
+        let candidate = self.pending_mark().or_else(|| {
+            if !manual {
+                return None;
+            }
+            let sel = self.selection?;
+            let first = *self.editing.points.first()?;
+            let last = *self.editing.points.last()?;
+            let point = Point {
+                x: first.x + sel.x,
+                y: first.y + sel.y,
+            };
+            let (monitor, image) = self
+                .monitors
+                .iter()
+                .find(|(m, _)| m.bounds.contains(point))?;
+            self.privacy.tap_pixels(
+                first,
+                last,
+                image,
+                Point {
+                    x: monitor.bounds.x - sel.x,
+                    y: monitor.bounds.y - sel.y,
+                },
+            )
+        });
+        if let Some((kind, style)) = candidate {
             self.editing.scene.begin_edit();
-            self.editing.scene.add(kind, style);
+            if manual {
+                self.editing.scene.add_privacy(kind, style);
+                self.editing.scene.clear_selection();
+            } else {
+                self.editing.scene.add(kind, style);
+            }
             self.editing.scene.commit_edit();
+        } else if manual {
+            self.privacy.set_notice(Some(PrivacyNotice::Miss));
+            self.arm_privacy_notice_timer();
         }
         self.editing.points.clear();
     }
+    fn mask_close(&self) -> Option<crate::canvas_mark::MaskClose> {
+        if self.editing.mark_drag.is_some()
+            || !self.editing.points.is_empty()
+            || self.editing.tool == Some(ToolbarIcon::Eraser)
+        {
+            return None;
+        }
+        let area = self.selection?;
+        let bounds = self.editing.scene.selected_mark()?.mosaic_box()?;
+        crate::canvas_mark::MaskClose::place(bounds, area.width, area.height)
+    }
+
+    fn mask_close_hit(&self, p: Point) -> bool {
+        self.mask_close()
+            .is_some_and(|button| button.contains(self.mark_point(p)))
+    }
+
+    fn paint_mask_close(&self, image: &mut CapturedImage) {
+        if let Some(button) = self.mask_close() {
+            button.paint(&mut image.pixels, image.width, image.height);
+        }
+    }
+
     fn mark_point(&self, point: Point) -> Point {
         let rect = self.selection.unwrap_or_default();
         Point {
@@ -5331,6 +5448,7 @@ impl OverlayState {
         } else if self.tool_at(point).is_some()
             || self.more_toggle_at(point)
             || self.style_at(point).is_some()
+            || self.mask_close_hit(point)
         {
             IDC_HAND
         } else if let Some(cursor) = self.mark_cursor(point) {
@@ -5851,6 +5969,8 @@ impl OverlayState {
                 }
             }
             CaptureBarItem::Tool(tool) => match tool {
+                ToolbarIcon::Privacy if self.privacy.is_in_flight() => "取消识别".into(),
+                ToolbarIcon::Privacy => self.editing.scene.privacy_label().into(),
                 ToolbarIcon::Ocr => "文字识别 (OCR)".into(),
                 ToolbarIcon::Copy => "复制并完成 (Enter / Ctrl+C)".into(),
                 ToolbarIcon::Cancel => "取消 (Esc)".into(),
@@ -5978,6 +6098,8 @@ impl OverlayState {
         if let Some(tool) = tool.filter(|tool| self.tool_at(point) == Some(*tool)) {
             self.editing.more_open = false;
             if tool.annotation() {
+                self.exit_touchup();
+                self.cancel_privacy();
                 let next = (self.editing.tool != Some(tool)).then_some(tool);
                 self.editing.tool = next;
                 if next == Some(ToolbarIcon::Mosaic)
@@ -5994,8 +6116,7 @@ impl OverlayState {
                 self.cancel_pointer();
                 self.editing.scene.undo();
             } else if tool == ToolbarIcon::Privacy {
-                self.cancel_pointer();
-                self.request_privacy();
+                self.toggle_privacy();
             } else {
                 return (true, Some(tool));
             }
@@ -7050,8 +7171,10 @@ fn render_privacy_notice(
 ) -> Result<Option<(CapturedImage, i32, i32)>> {
     let (dot_color, border_color) = match notice {
         PrivacyNotice::Detecting => (CAPTURE_ACCENT, CAPTURE_ACCENT),
-        PrivacyNotice::Empty => (CAPTURE_TEXT_SECONDARY, CAPTURE_BORDER),
-        PrivacyNotice::Failed => (CAPTURE_DANGER, CAPTURE_DANGER),
+        PrivacyNotice::Empty | PrivacyNotice::TouchUp | PrivacyNotice::Miss => {
+            (CAPTURE_TEXT_SECONDARY, CAPTURE_BORDER)
+        }
+        PrivacyNotice::Failed | PrivacyNotice::Preview => (CAPTURE_DANGER, CAPTURE_DANGER),
     };
     let text = render_ui_text(notice.label(), 13.5 * scale, true, CAPTURE_TEXT_PRIMARY)?;
     let dot_area = 12. * scale;
@@ -7200,13 +7323,14 @@ impl OverlaySurface {
                     .pending_mark()
                     .map(|(kind, style)| scene.pending_mark(kind, style));
                 let selected = pending.as_ref().map(|mark| mark.id).or(scene.selected());
-                let rendered = Scene::render_opaque_scene(
-                    scene.marks(),
+                let mut rendered = Scene::render_opaque_scene(
+                    &scene.display_marks(),
                     source.crop(clip)?,
                     state.editing.text.as_ref(),
                     pending.as_ref(),
                     selected,
                 )?;
+                state.paint_mask_close(&mut rendered);
                 blit_opaque(image, &rendered, clip.x as usize, clip.y as usize);
             } else {
                 let (selected, rect) = state.selection_image(true)?;
@@ -7526,7 +7650,11 @@ unsafe extern "system" fn overlay_proc(
                         SetCapture(hwnd);
                     } else {
                         state.commit_text();
-                        if state.press_control(point) || state.begin_mark_drag(point) {
+                        if state.press_control(point) {
+                            SetCapture(hwnd);
+                        } else if state.mask_close_hit(point) {
+                            state.editing.scene.delete_selected();
+                        } else if state.begin_mark_drag(point) {
                             SetCapture(hwnd);
                         } else if let Some(rect) = state.selection {
                             if let Some(handle) = state.handle_at(point) {
@@ -7693,6 +7821,7 @@ unsafe extern "system" fn overlay_proc(
                         state.cancel_pointer();
                         release_capture = true;
                         state.editing.scene.clear_selection();
+                        state.exit_touchup();
                         state.editing.tool = None;
                         state.editing.more_open = false;
                         state.redraw();
@@ -12998,7 +13127,7 @@ mod tests {
             ]),
         );
         state.handle_privacy_ready();
-        assert_eq!(state.privacy_notice(), None);
+        assert_eq!(state.privacy_notice(), Some(PrivacyNotice::TouchUp));
         assert_eq!(state.editing.scene.marks().len(), 2);
         assert!(matches!(
             state.editing.scene.marks()[0].kind,
@@ -13015,6 +13144,32 @@ mod tests {
             }
         ));
 
+        // A display-only delete control is distinct from the top-right grip.
+        let clean = state.selection_image(false)?.0;
+        state.toggle_privacy();
+        assert!(state.editing.scene.preview_unmasked());
+        assert_ne!(state.selection_image(true)?.0.pixels, clean.pixels);
+        assert_eq!(state.selection_image(false)?.0.pixels, clean.pixels);
+        assert_eq!(state.privacy_notice(), Some(PrivacyNotice::Preview));
+        state.toggle_privacy();
+        assert!(!state.editing.scene.preview_unmasked());
+        assert_eq!(state.selection_image(true)?.0.pixels, clean.pixels);
+        assert_eq!(state.editing.tool, Some(ToolbarIcon::Privacy));
+        assert!(state.begin_mark_drag(Point { x: 150., y: 62. }));
+        state.commit_mark_drag();
+        let close = state.mask_close().unwrap().0;
+        assert!(state.mask_close_hit(Point {
+            x: close.x + 40.,
+            y: close.y + 30.
+        }));
+        assert!(!state.mask_close_hit(Point { x: 206., y: 52. }));
+        let preview = state.selection_image(true)?.0;
+        let i = 4 * ((close.y as usize + 2) * preview.width as usize + close.x as usize);
+        assert_ne!(preview.pixels[i..i + 4], clean.pixels[i..i + 4]);
+        assert_eq!(state.selection_image(false)?.0.pixels, clean.pixels);
+        state.editing.scene.delete_selected();
+        assert_eq!(state.editing.scene.marks().len(), 1);
+        assert!(state.editing.scene.undo());
         // Individual move/delete and one-step batch undo both work.
         assert!(state.begin_mark_drag(Point { x: 60., y: 60. }));
         state.drag_mark(Point { x: 70., y: 65. });
@@ -13031,6 +13186,33 @@ mod tests {
         assert!(state.editing.scene.undo());
         assert!(state.editing.scene.marks().is_empty());
 
+        // The next tap covers one target only; a manual drag is its own undo entry.
+        state.privacy.touch.targets = vec![
+            crate::PrivacyMaskRegion {
+                bounds: ui_rect(12., 18., 36., 36.),
+                avatar: true,
+            },
+            crate::PrivacyMaskRegion {
+                bounds: ui_rect(56., 22., 110., 20.),
+                avatar: false,
+            },
+        ];
+        state.editing.points = vec![Point { x: 64., y: 31. }];
+        state.commit_mark();
+        assert_eq!(state.editing.scene.marks().len(), 1);
+        assert_eq!(
+            state.editing.scene.marks()[0].bounds(),
+            ui_rect(56., 22., 110., 20.)
+        );
+        state.editing.points = vec![Point { x: 212., y: 100. }, Point { x: 185., y: 85. }];
+        state.commit_mark();
+        assert_eq!(state.editing.scene.marks().len(), 2);
+        assert_eq!(
+            state.editing.scene.marks()[1].bounds(),
+            ui_rect(185., 85., 27., 15.)
+        );
+        assert!(state.editing.scene.undo() && state.editing.scene.undo());
+        assert!(state.exit_touchup());
         // Manual mosaic drawing remains intact after privacy masking.
         state.editing.tool = Some(ToolbarIcon::Mosaic);
         state.editing.points = vec![Point { x: 10., y: 10. }, Point { x: 80., y: 40. }];

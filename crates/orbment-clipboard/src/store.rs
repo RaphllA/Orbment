@@ -23,7 +23,7 @@ use uuid::Uuid;
 const COLUMNS: &str = "i.seq,i.id,i.kind,i.sub_kind,i.group_id,i.source_app_id,i.content,i.raw_payload,i.search_text,i.summary,i.size,i.width,i.height,i.use_count,i.is_favorite,i.is_pinned,i.is_sensitive,i.note,i.created_at,i.updated_at,a.name";
 /// Item rows joined with their source application, which supplies the display name.
 const ITEMS: &str = "clipboard_items i LEFT JOIN clipboard_apps a ON a.id=i.source_app_id";
-type ChangeCallback = Arc<dyn Fn() + Send + Sync>;
+type ChangeCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
 #[derive(Clone)]
 pub struct ClipboardStore {
@@ -79,16 +79,24 @@ impl ClipboardStore {
             .map_err(|_| anyhow::anyhow!(tr("clipboard.error.store_poisoned")))
     }
 
-    pub fn set_on_change(&self, callback: ChangeCallback) {
+    pub fn set_on_change(&self, callback: Arc<dyn Fn() + Send + Sync>) {
+        self.set_on_kind_change(Arc::new(move |_| callback()));
+    }
+
+    pub fn set_on_kind_change(&self, callback: ChangeCallback) {
         if let Ok(mut slot) = self.on_change.lock() {
             *slot = Some(callback);
         }
     }
 
     fn changed(&self) {
+        self.kind_changed("all");
+    }
+
+    fn kind_changed(&self, kind: &str) {
         let callback = self.on_change.lock().ok().and_then(|slot| slot.clone());
         if let Some(callback) = callback {
-            callback();
+            callback(kind);
         }
     }
 
@@ -130,6 +138,26 @@ impl ClipboardStore {
     }
 
     pub fn query(&self, query: &ClipboardQuery) -> Result<Vec<ClipboardItem>> {
+        // SQLite otherwise often chooses the kind index then sorts every matching
+        // row. Try a bounded prefix in the exact display order for the first page.
+        if query.offset == 0
+            && query.limit > 0
+            && query.limit <= 128
+            && query.kind.is_some()
+            && query.group_id.is_none()
+            && !query.favorites_only
+            && query.text.is_empty()
+            && self.config.content.sort == "updatedAtDesc"
+        {
+            let rows = self.query_page(query, true)?;
+            if rows.len() == query.limit as usize {
+                return Ok(rows);
+            }
+        }
+        self.query_page(query, false)
+    }
+
+    fn query_page(&self, query: &ClipboardQuery, recent: bool) -> Result<Vec<ClipboardItem>> {
         let (filter, mut values) = query_filter(query);
         let sort = match self.config.content.sort.as_str() {
             "createdAtDesc" => "i.created_at DESC",
@@ -138,8 +166,17 @@ impl ClipboardStore {
         };
         // List pages never materialize potentially multi-megabyte rich payloads; get() serves previews.
         let columns = COLUMNS.replace("i.raw_payload", "NULL");
+        let source = if recent {
+            "(SELECT seq,kind,is_pinned,updated_at FROM clipboard_items
+              ORDER BY is_pinned DESC,updated_at DESC,seq DESC LIMIT 512) i"
+        } else {
+            "clipboard_items i"
+        };
         let sql = format!(
-            "SELECT {columns} FROM {ITEMS} WHERE {filter} ORDER BY i.is_pinned DESC,{sort},i.seq DESC LIMIT ? OFFSET ?"
+            "SELECT {columns} FROM {ITEMS}
+             WHERE i.seq IN (SELECT i.seq FROM {source} WHERE {filter}
+               ORDER BY i.is_pinned DESC,{sort},i.seq DESC LIMIT ? OFFSET ?)
+             ORDER BY i.is_pinned DESC,{sort},i.seq DESC"
         );
         values.push(Value::Integer(query.limit.clamp(1, 1000) as i64));
         values.push(Value::Integer(query.offset as i64));
@@ -634,10 +671,11 @@ impl ClipboardStore {
 
     pub(crate) fn save_capture(&self, captured: Captured) -> Result<Option<i64>> {
         let mut connection = self.write_connection()?;
+        let kind = captured.kind.clone();
         let seq = self.save_capture_locked(&mut connection, captured)?;
         drop(connection);
         if seq.is_some() {
-            self.changed();
+            self.kind_changed(&kind);
         }
         Ok(seq)
     }
@@ -724,7 +762,7 @@ impl ClipboardStore {
             connection.execute("UPDATE clipboard_items SET search_text=?3,summary=?4,is_sensitive=?5 WHERE seq=?1 AND kind='image' AND content=?2",params![seq,expected_content,truncate_search_text(text),text.chars().take(240).collect::<String>(),sensitive])?;
         }
         drop(connection);
-        self.changed();
+        self.kind_changed("image");
         Ok(())
     }
 
@@ -757,7 +795,7 @@ impl ClipboardStore {
         )?;
         drop(connection);
         if seq.is_some() {
-            self.changed();
+            self.kind_changed("image");
         }
         Ok(seq)
     }
@@ -963,6 +1001,32 @@ fn query_filter(query: &ClipboardQuery) -> (String, Vec<Value>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_prefix_matches_full_order_for_ties_pins_and_rare_kinds() {
+        let dir = std::env::temp_dir().join(format!("orbment-order-{}", Uuid::new_v4()));
+        let store = ClipboardStore::open(&dir, &ClipboardConfig::default()).unwrap();
+        store.write_connection().unwrap().execute_batch(
+            "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM t WHERE n<900)
+            INSERT INTO clipboard_items(id,kind,content,content_hash,search_text,is_pinned,created_at,updated_at)
+            SELECT n,CASE WHEN n<=20 THEN 'image' ELSE 'text' END,
+            'item'||n,'hash'||n,'search'||n,n%157=0,'2026-01-01','2026-01-02' FROM t;").unwrap();
+        for (kind, limit) in [("text", 32), ("image", 12), ("image", 32), ("files", 32)] {
+            let query = ClipboardQuery {
+                kind: Some(kind.into()),
+                limit,
+                ..Default::default()
+            };
+            let ids =
+                |rows: Vec<ClipboardItem>| rows.into_iter().map(|it| it.seq).collect::<Vec<_>>();
+            assert_eq!(
+                ids(store.query(&query).unwrap()),
+                ids(store.query_page(&query, false).unwrap())
+            );
+        }
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn credentials_stay_out_of_new_history_until_collection_is_enabled() {

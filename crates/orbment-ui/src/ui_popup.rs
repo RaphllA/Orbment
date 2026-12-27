@@ -33,7 +33,7 @@ pub struct ClipboardRow {
     /// RFC 3339 UTC capture time.
     pub created_at: Option<String>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ClipboardGroup {
     pub id: String,
     pub name: String,
@@ -49,6 +49,10 @@ pub struct PopupQuery {
 }
 #[derive(Clone, Debug)]
 pub enum ClipboardPopupEvent {
+    Restored {
+        generation: u64,
+        query: PopupQuery,
+    },
     Query {
         generation: u64,
         query: PopupQuery,
@@ -85,7 +89,7 @@ pub(crate) enum PopupCommand {
     Drag,
 }
 
-const PAGE: usize = 128;
+const PAGE: usize = 32;
 static NEXT_QUERY: AtomicU64 = AtomicU64::new(1);
 const MAX_THUMB_QUEUE: usize = 16;
 const MAX_THUMB_RESULTS: usize = 32;
@@ -496,7 +500,53 @@ impl Images {
     }
 }
 
+const TAB_LIMIT: usize = 5;
+const TAB_BUDGET: usize = 4 * 1024 * 1024;
+const FRAME_GRACE: Duration = Duration::from_millis(100);
+
+/// Only valid for the current search text and history. Never carries disclosure
+/// state, decoded pixels, dialogs or a pending operation across filters.
+struct RecentTab {
+    category: String,
+    group: Option<String>,
+    selected: usize,
+    scroll: f32,
+    visible: std::ops::Range<usize>,
+    page: Option<RecentPage>,
+}
+struct RecentPage {
+    total: usize,
+    rows: BTreeMap<usize, Rc<ClipboardRow>>,
+    heights: BTreeMap<usize, f32>,
+    layout: Option<[u32; 7]>,
+    loaded: BTreeSet<usize>,
+    bytes: usize,
+}
+
+impl ClipboardRow {
+    fn retained_bytes(&self) -> usize {
+        let strings = [&self.summary, &self.note, &self.source, &self.created_at];
+        std::mem::size_of::<Self>()
+            + 96
+            + self.content.capacity()
+            + self.id.capacity()
+            + self.kind.capacity()
+            + strings
+                .into_iter()
+                .flatten()
+                .map(String::capacity)
+                .sum::<usize>()
+            + self.group_ids.capacity() * std::mem::size_of::<String>()
+            + self.group_ids.iter().map(String::capacity).sum::<usize>()
+            + self.image_path.as_ref().map_or(0, PathBuf::capacity)
+    }
+}
+
 pub(crate) struct ClipboardView {
+    tabs: VecDeque<RecentTab>,
+    scroll_y: f32,
+    waiting_for_page: bool,
+    hold_until: Option<Instant>,
     pub config: ClipboardConfig,
     query: PopupQuery,
     generation: u64,
@@ -536,6 +586,10 @@ impl ClipboardView {
                 limit: PAGE,
                 ..Default::default()
             },
+            tabs: VecDeque::new(),
+            scroll_y: 0.,
+            waiting_for_page: false,
+            hold_until: None,
             generation: 0,
             counting: false,
             failed_pages: BTreeSet::new(),
@@ -601,6 +655,8 @@ impl ClipboardView {
         self.reset_results();
     }
     pub fn hidden(&mut self) {
+        self.tabs.clear();
+        self.hold_until = None;
         if self.config.search.clear_on_hide {
             self.query.text.clear();
         }
@@ -615,21 +671,41 @@ impl ClipboardView {
         self.manage_groups = false;
         self.composing = false;
     }
-    fn reset_results(&mut self) {
-        // Old cards must not remain clickable under a different filter.
+
+    fn clear_cards(&mut self) {
+        self.waiting_for_page = false;
+        self.hold_until = None;
         self.rows.clear();
         self.row_heights.clear();
         self.row_geometry = None;
         self.reveal_sensitive_for = None;
         self.confirm_delete = None;
         self.scroll_selection = false;
+    }
+    fn reset_results(&mut self) {
+        self.clear_cards();
+        self.tabs.clear();
         if self.reset_scroll {
             self.total = 0;
+            self.scroll_y = 0.;
         }
         self.refresh();
     }
 
-    pub fn refresh(&mut self) {
+    // During an uncached filter switch the new view is already empty and inert.
+    // Keep the last presented frame briefly while the reader loads the first page.
+    pub(crate) fn defer_present(&self, ctx: &Context) -> bool {
+        if let Some(remaining) = self
+            .hold_until
+            .and_then(|t| t.checked_duration_since(Instant::now()))
+        {
+            ctx.request_repaint_after(remaining);
+            return true;
+        }
+        false
+    }
+
+    fn start_generation(&mut self) {
         self.counting = true;
         self.generation = NEXT_QUERY.fetch_add(1, Ordering::Relaxed);
         self.pending.clear();
@@ -638,10 +714,43 @@ impl ClipboardView {
         self.commands.retain(|command| {
             !matches!(
                 command,
-                PopupCommand::Event(ClipboardPopupEvent::Query { .. })
+                PopupCommand::Event(
+                    ClipboardPopupEvent::Query { .. } | ClipboardPopupEvent::Restored { .. }
+                )
             )
         });
-        if self.reset_scroll {
+    }
+    pub fn refresh(&mut self) {
+        for tab in &mut self.tabs {
+            tab.page = None;
+        }
+        self.reload_pages();
+    }
+    pub(crate) fn history_changed(&mut self, kinds: u8) -> bool {
+        let affected =
+            |category: &str| crate::TransientPopupWindow::kind_mask(category) & kinds != 0;
+        for tab in &mut self.tabs {
+            if affected(&tab.category) {
+                tab.page = None;
+            }
+        }
+        if affected(&self.query.category) {
+            let hold = self.reveal_sensitive_for.is_none() && !self.rows.is_empty();
+            self.clear_cards();
+            self.total = 0;
+            self.waiting_for_page = true;
+            self.reset_scroll = true;
+            if hold {
+                self.hold_until = Some(Instant::now() + FRAME_GRACE);
+            }
+            self.reload_pages();
+            return true;
+        }
+        false
+    }
+    fn reload_pages(&mut self) {
+        self.start_generation();
+        if self.reset_scroll && !self.waiting_for_page {
             self.visible_range = 0..0;
         }
         self.request_page(self.visible_range.start);
@@ -667,6 +776,8 @@ impl ClipboardView {
             self.counting = false;
             self.pending.remove(&offset);
             self.failed_pages.insert(offset);
+            self.waiting_for_page = false;
+            self.hold_until = None;
         }
     }
 
@@ -704,6 +815,18 @@ impl ClipboardView {
         }
         self.counting = false;
         self.pending.remove(&offset);
+        if self.waiting_for_page {
+            self.waiting_for_page = false;
+            self.hold_until = None;
+            if offset > 0 && rows.is_empty() {
+                self.scroll_y = 0.;
+                self.selected = 0;
+                self.reset_scroll = true;
+                if total > 0 {
+                    self.request_page(0);
+                }
+            }
+        }
         self.loaded_pages.insert(offset);
         self.total = total;
         self.row_heights.retain(|index, _| *index < total);
@@ -727,6 +850,19 @@ impl ClipboardView {
         }
     }
     pub fn set_groups(&mut self, groups: Vec<ClipboardGroup>) {
+        if self.groups == groups {
+            return;
+        }
+        self.tabs.retain(|tab| {
+            tab.group
+                .as_ref()
+                .is_none_or(|g| groups.iter().any(|group| group.id == *g))
+        });
+        for tab in &mut self.tabs {
+            if let Some(page) = &mut tab.page {
+                page.heights.clear();
+            }
+        }
         let removed_active = self.query.group_id.as_deref().is_some_and(|active| {
             self.groups.iter().any(|group| group.id == active)
                 && !groups.iter().any(|group| group.id == active)
@@ -796,19 +932,126 @@ impl ClipboardView {
             self.row_geometry = None;
         }
     }
+
+    fn remember_tab(&mut self) {
+        if self.waiting_for_page || self.generation == 0 {
+            return;
+        }
+        let page = if self.failed_pages.is_empty()
+            && !self.counting
+            && (self.total == 0
+                || self
+                    .visible_range
+                    .clone()
+                    .all(|i| self.rows.contains_key(&i)))
+        {
+            let first = self.visible_range.start / PAGE * PAGE;
+            let last = self.visible_range.end.saturating_sub(1) / PAGE * PAGE;
+            let selected = self.selected / PAGE * PAGE;
+            let mut rows = std::mem::take(&mut self.rows);
+            rows.retain(|i, _| matches!(*i/PAGE*PAGE,x if x==first || x==last || x==selected));
+            let mut bytes = rows.values().map(|r| r.retained_bytes()).sum::<usize>()
+                + self.row_heights.len() * 48;
+            if bytes > TAB_BUDGET {
+                // A few large entries must not crowd out a whole visible screen.
+                rows.retain(|i, _| self.visible_range.contains(i) || *i == self.selected);
+                bytes = rows.values().map(|r| r.retained_bytes()).sum::<usize>()
+                    + self.row_heights.len() * 48;
+            }
+            if bytes <= TAB_BUDGET && (self.total == 0 || rows.contains_key(&self.selected)) {
+                let loaded = [first, last, selected]
+                    .into_iter()
+                    .filter(|i| self.loaded_pages.contains(i))
+                    .collect();
+                Some(RecentPage {
+                    total: self.total,
+                    rows,
+                    heights: std::mem::take(&mut self.row_heights),
+                    layout: self.layout_key,
+                    loaded,
+                    bytes,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        self.tabs.push_front(RecentTab {
+            category: self.query.category.clone(),
+            group: self.query.group_id.clone(),
+            selected: self.selected,
+            scroll: self.scroll_y,
+            visible: self.visible_range.clone(),
+            page,
+        });
+        self.tabs.truncate(TAB_LIMIT);
+        let mut remaining = TAB_BUDGET;
+        for tab in &mut self.tabs {
+            if let Some(p) = &tab.page {
+                if p.bytes <= remaining {
+                    remaining -= p.bytes;
+                } else {
+                    tab.page = None;
+                }
+            }
+        }
+    }
+
     fn select_category(&mut self, category: &str) {
-        self.query.category = category.into();
-        self.query.group_id = None;
-        self.selected = 0;
-        self.reset_scroll = true;
-        self.reset_results();
+        self.switch_filter(category, None);
     }
     fn select_group(&mut self, group_id: String) {
-        self.query.group_id = Some(group_id);
-        self.query.category = "all".into();
+        self.switch_filter("all", Some(group_id));
+    }
+    fn switch_filter(&mut self, category: &str, group: Option<String>) {
+        if self.query.category == category && self.query.group_id == group {
+            if !self.failed_pages.is_empty() {
+                self.refresh();
+            }
+            return;
+        }
+        let cached = self
+            .tabs
+            .iter()
+            .position(|t| t.category == category && t.group == group)
+            .and_then(|i| self.tabs.remove(i));
+        let can_hold = self.reveal_sensitive_for.is_none()
+            && (!self.rows.is_empty() || self.hold_until.is_some());
+        self.remember_tab();
+        self.query.category = category.to_owned();
+        self.query.group_id = group;
+        self.clear_cards();
+        self.start_generation();
         self.selected = 0;
+        self.scroll_y = 0.;
+        self.visible_range = 0..0;
         self.reset_scroll = true;
-        self.reset_results();
+        self.total = 0;
+        if let Some(tab) = cached {
+            self.scroll_y = tab.scroll;
+            self.visible_range = tab.visible;
+            self.selected = tab.selected;
+            if let Some(page) = tab.page {
+                self.total = page.total;
+                self.rows = page.rows;
+                self.row_heights = page.heights;
+                self.layout_key = page.layout;
+                self.loaded_pages = page.loaded;
+                self.counting = false;
+                self.commands
+                    .push(PopupCommand::Event(ClipboardPopupEvent::Restored {
+                        generation: self.generation,
+                        query: self.query.clone(),
+                    }));
+                return;
+            }
+        }
+        self.waiting_for_page = true;
+        if can_hold {
+            self.hold_until = Some(Instant::now() + FRAME_GRACE);
+        }
+        self.request_page(self.visible_range.start);
     }
     fn delete_group(&mut self, group_id: &str) {
         self.emit_action(group_id, "deleteGroup", None, true);
@@ -1648,7 +1891,12 @@ impl ClipboardView {
         } else if let Some(images) = &mut self.images {
             images.clear_preview();
         }
+        let before_header = self.generation;
         self.draw_header(context);
+        if self.generation != before_header && !self.waiting_for_page && !self.counting {
+            // The expanded preview and active chip were painted before the click.
+            context.request_discard("restore clipboard filter");
+        }
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -1668,16 +1916,19 @@ impl ClipboardView {
                         })));
                     });
                 }
+                if self.waiting_for_page || self.total == 0 {
+                    return;
+                }
                 let overhead = CARD_PADDING * 2.0 + CARD_HEADER + CARD_BODY_GAP + CARD_GAP;
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let mut scroll = egui::ScrollArea::vertical()
                     .id_salt("clipboard-list")
                     .auto_shrink([false, false]);
                 if self.reset_scroll {
-                    scroll = scroll.vertical_scroll_offset(0.0);
+                    scroll = scroll.vertical_scroll_offset(self.scroll_y);
                     self.reset_scroll = false;
                 }
-                scroll.show_viewport(ui, |ui, viewport| {
+                let drawn = scroll.show_viewport(ui, |ui, viewport| {
                     let width = ui.available_width();
                     let line_height = context
                         .fonts(|fonts| fonts.row_height(&egui::FontId::proportional(CARD_FONT)));
@@ -1760,6 +2011,7 @@ impl ClipboardView {
                         });
                     }
                 });
+                self.scroll_y = drawn.state.offset.y;
             });
         self.dialogs(context);
         std::mem::take(&mut self.commands)
@@ -2099,6 +2351,26 @@ impl ClipboardView {
             }
         }
         response.context_menu(|ui| {
+            if !row.is_sensitive && matches!(row.kind.as_str(), "text" | "image") {
+                for (label, action) in [
+                    ("钉成便签", "desktopNote"),
+                    ("追加到当前便签", "appendNote"),
+                ] {
+                    if ui
+                        .button(label)
+                        .on_hover_text(if action == "appendNote" {
+                            "追加到最近操作的可见便签，没有时新建"
+                        } else {
+                            "生成可编辑的独立副本"
+                        })
+                        .clicked()
+                    {
+                        self.emit_action(&row.id, action, None, false);
+                        ui.close_menu();
+                    }
+                }
+                ui.separator();
+            }
             for (action, caption) in context_actions(row) {
                 if ui.button(caption).clicked() {
                     if action == "preview" {
@@ -2839,6 +3111,97 @@ mod tests {
         );
         assert_eq!(view.rows[&(PAGE * 4)].id, "updated");
         assert!(!view.row_heights.contains_key(&(PAGE * 4)));
+    }
+
+    #[test]
+    fn recent_filters_restore_scroll_and_selection_without_a_second_read() {
+        let mut view = ClipboardView::with_rows(
+            ClipboardConfig::default(),
+            vec![row("a", "text")],
+            vec![],
+            0,
+        );
+        let ctx = Context::default();
+        view.select_category("text");
+        assert!(view.defer_present(&ctx) && view.selected_row().is_none());
+        let g = view.generation;
+        view.set_page(
+            g,
+            PAGE,
+            0,
+            (0..PAGE).map(|i| row(&i.to_string(), "text")).collect(),
+        );
+        view.selected = 10;
+        view.scroll_y = 780.;
+        view.reveal_sensitive_for = Some("10".into());
+        draw_frame(&mut view, &ctx, 620.);
+        let y = view.scroll_y;
+        assert!(y > 0.);
+        view.select_category("image");
+        let late = view.generation;
+        assert!(view.selected_row().is_none() && view.reveal_sensitive_for.is_none());
+        assert!(!view.defer_present(&ctx));
+        view.select_category("text");
+        assert!(
+            !view
+                .commands
+                .iter()
+                .any(|c| matches!(c, PopupCommand::Event(ClipboardPopupEvent::Query { .. })))
+        );
+        assert!(matches!(
+            view.commands.last(),
+            Some(PopupCommand::Event(ClipboardPopupEvent::Restored { .. }))
+        ));
+        view.set_page(late, 1, 0, vec![row("late", "image")]);
+        assert_eq!(view.selected_row().unwrap().id, "10");
+        assert!(view.reveal_sensitive_for.is_none());
+        draw_frame(&mut view, &ctx, 620.);
+        assert!((view.scroll_y - y).abs() < 1.);
+        let generation = view.generation;
+        view.select_category("text");
+        assert_eq!(generation, view.generation);
+        view.select_group("g".into());
+        view.set_page(view.generation, 1, 0, vec![row("group-row", "text")]);
+        view.select_category("text");
+        assert!(!view.history_changed(crate::TransientPopupWindow::kind_mask("image")));
+        assert!(view.selected_row().is_some());
+        view.select_group("g".into());
+        assert!(view.waiting_for_page && view.selected_row().is_none());
+        view.set_page(view.generation, 1, 0, vec![row("group-new", "text")]);
+        assert!(view.history_changed(u8::MAX));
+        view.select_category("text");
+        assert!(view.selected_row().is_none() && view.waiting_for_page);
+        view.query_failed(view.generation, 0);
+        assert!(!view.defer_present(&ctx));
+        view.select_category("text");
+        assert!(view.pending.contains(&0));
+    }
+    #[test]
+    fn recent_filters_have_bounded_retention_and_clear_on_hide_or_search() {
+        let mut view = ClipboardView::new(ClipboardConfig::default());
+        for i in 0..16 {
+            view.select_group(i.to_string());
+            let mut item = row("item", "text");
+            item.content = "x".repeat(TAB_BUDGET / 3);
+            view.set_page(view.generation, 1, 0, vec![item]);
+        }
+        assert_eq!(view.tabs.len(), TAB_LIMIT);
+        assert!(
+            view.tabs
+                .iter()
+                .filter_map(|t| t.page.as_ref())
+                .map(|p| p.bytes)
+                .sum::<usize>()
+                <= TAB_BUDGET
+        );
+        view.query.text.push('a');
+        view.reset_results();
+        assert!(view.tabs.is_empty());
+        view.set_page(view.generation, 1, 0, vec![row("item", "text")]);
+        view.select_category("text");
+        assert!(!view.tabs.is_empty());
+        view.hidden();
+        assert!(view.tabs.is_empty());
     }
 
     #[test]

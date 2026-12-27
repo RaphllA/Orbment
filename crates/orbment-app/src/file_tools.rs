@@ -209,6 +209,7 @@ impl FileTools {
             analysis_config_dirty: false,
             search_cache: SearchCache::default(),
             scope_cache: DiskScopeCache::default(),
+            volume_index: ActiveVolumeIndex::default(),
             list_drives: disk::list_fixed_drives,
         };
         self.thread = Some(
@@ -547,6 +548,58 @@ impl DiskScopeCache {
     }
 }
 
+struct ActiveVolumeEntry {
+    engine_revision: u64,
+    root_target: String,
+    index: disk::VolumeIndex,
+}
+
+#[derive(Default)]
+struct ActiveVolumeIndex {
+    entry: Option<ActiveVolumeEntry>,
+}
+
+impl ActiveVolumeIndex {
+    fn clear(&mut self) {
+        self.entry = None;
+    }
+
+    fn invalidate_if_stale(&mut self, engine_revision: u64) {
+        if self
+            .entry
+            .as_ref()
+            .is_some_and(|entry| entry.engine_revision != engine_revision)
+        {
+            self.entry = None;
+        }
+    }
+
+    fn get_valid(
+        &mut self,
+        engine_revision: u64,
+        root_target: &str,
+        tree: &orbment_analyzer::mft_engine::MftTree,
+    ) -> Option<&disk::VolumeIndex> {
+        let valid = self.entry.as_ref().is_some_and(|entry| {
+            entry.engine_revision == engine_revision
+                && entry.root_target == root_target
+                && entry.index.matches_tree(tree)
+        });
+        if !valid {
+            self.entry = None;
+        }
+        self.entry.as_ref().map(|entry| &entry.index)
+    }
+
+    fn replace(&mut self, engine_revision: u64, root_target: String, index: disk::VolumeIndex) {
+        self.entry = Some(ActiveVolumeEntry {
+            engine_revision,
+            root_target,
+            index,
+        });
+    }
+}
+
 struct SearchCacheKey {
     revision: u64,
     query: String,
@@ -627,6 +680,7 @@ struct Worker {
     lock_path: Option<PathBuf>,
     search_cache: SearchCache,
     scope_cache: DiskScopeCache,
+    volume_index: ActiveVolumeIndex,
     list_drives: fn() -> Vec<disk::LocalDrive>,
 }
 
@@ -680,6 +734,10 @@ impl Worker {
                 if self.engine.tree().is_none() {
                     self.search_cache.clear();
                     self.scope_cache.clear();
+                    self.volume_index.clear();
+                } else {
+                    self.volume_index
+                        .invalidate_if_stale(self.engine.revision());
                 }
                 self.publish_status(result.as_ref().err().map(|error| format!("{error:#}")));
                 if let Err(error) = result {
@@ -730,6 +788,13 @@ impl Worker {
                     self.search_cache.clear();
                     self.engine.configure(self.search.clone());
                     let result = self.sync_refs();
+                    if !self.disk_open || !self.disk.enabled || self.engine.tree().is_none() {
+                        self.scope_cache.clear();
+                        self.volume_index.clear();
+                    } else {
+                        self.volume_index
+                            .invalidate_if_stale(self.engine.revision());
+                    }
                     self.publish_status(result.as_ref().err().map(|error| format!("{error:#}")));
                     self.finish(result);
                 }
@@ -756,6 +821,9 @@ impl Worker {
                 }
             }
         }
+        self.search_cache.clear();
+        self.scope_cache.clear();
+        self.volume_index.clear();
         if self.search_ref {
             self.engine.release().map_err(anyhow::Error::msg)?;
         }
@@ -964,9 +1032,43 @@ impl Worker {
     ) -> Result<disk::DiskReport> {
         ensure!(self.disk.enabled, "{}", tr("file_tools.error.disabled"));
         let config = self.disk.clone();
-        self.with_tree(Some(target), refresh, |tree| {
-            disk::analyze(tree, target, &config, filter).map_err(anyhow::Error::msg)
-        })
+        self.engine.acquire().map_err(anyhow::Error::msg)?;
+        let result = (|| {
+            if refresh {
+                self.engine.refresh_target(target)
+            } else {
+                self.engine.ensure_target(target)
+            }
+            .map_err(anyhow::Error::msg)?;
+            let revision = self.engine.revision();
+            let root_key = normalized_disk_target(target);
+            let tree = self
+                .engine
+                .tree()
+                .context(tr("file_tools.error.unavailable"))?;
+            let reusable = self.volume_index.get_valid(revision, &root_key, tree);
+            let (report, built_index) =
+                disk::analyze_with_index(tree, target, &config, filter, reusable)
+                    .map_err(anyhow::Error::msg)?;
+            if let Some(index) = built_index {
+                self.volume_index.replace(revision, root_key, index);
+            }
+            Ok(report)
+        })();
+        let release = self.engine.release().map_err(anyhow::Error::msg);
+        if self.engine.tree().is_none() {
+            self.volume_index.clear();
+        } else {
+            self.volume_index
+                .invalidate_if_stale(self.engine.revision());
+        }
+        match result {
+            Ok(value) => {
+                release?;
+                Ok(value)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn commit_disk_report(&mut self, report: disk::DiskReport, filter: &str, clear_error: bool) {
@@ -1041,8 +1143,9 @@ impl Worker {
             if self.disk_scope_superseded() {
                 return Ok(None);
             }
+            let revision = self.engine.revision();
             let key = DiskScopeCacheKey {
-                engine_revision: self.engine.revision(),
+                engine_revision: revision,
                 root_target: normalized_disk_target(target),
                 scope_target: normalized_disk_target(scope),
                 filter: filter.to_owned(),
@@ -1056,12 +1159,26 @@ impl Worker {
                 .engine
                 .tree()
                 .context(tr("file_tools.error.unavailable"))?;
-            let summary = disk::analyze_scope(tree, target, scope, &config, filter)
-                .map_err(anyhow::Error::msg)?;
+            let reusable = self
+                .volume_index
+                .get_valid(revision, &key.root_target, tree);
+            let (summary, built_index) =
+                disk::analyze_scope_with_index(tree, target, scope, &config, filter, reusable)
+                    .map_err(anyhow::Error::msg)?;
+            if let Some(index) = built_index {
+                self.volume_index
+                    .replace(revision, key.root_target.clone(), index);
+            }
             self.scope_cache.insert(key, summary.clone());
             Ok(Some(summary))
         })();
         let release = self.engine.release().map_err(anyhow::Error::msg);
+        if self.engine.tree().is_none() {
+            self.volume_index.clear();
+        } else {
+            self.volume_index
+                .invalidate_if_stale(self.engine.revision());
+        }
         match result {
             Ok(value) => {
                 release?;
@@ -1280,6 +1397,7 @@ impl Worker {
                 };
                 drop(old);
                 self.scope_cache.clear();
+                self.volume_index.clear();
                 self.analysis_revision = None;
                 self.sync_refs()?;
             }
@@ -1291,6 +1409,7 @@ impl Worker {
             FileToolsAction::Analyze { target, filter } => {
                 let target = checked_path(&target)?;
                 self.scope_cache.clear();
+                self.volume_index.clear();
                 self.analyze(&target, &filter, true)?;
                 self.analysis = Some((target, filter));
                 self.state.lock().unwrap().duplicates.clear();
@@ -1706,6 +1825,7 @@ mod tests {
             lock_path: None,
             search_cache: SearchCache::default(),
             scope_cache: DiskScopeCache::default(),
+            volume_index: ActiveVolumeIndex::default(),
             list_drives: Vec::new,
         }
     }
@@ -2592,5 +2712,119 @@ mod tests {
         let state = worker.state.lock().unwrap();
         assert!(state.disk_drives.is_none());
         assert!(state.disk_scope.is_none());
+    }
+
+    #[test]
+    fn active_volume_index_is_single_volume_revision_bound_and_released_on_invalidation() {
+        use orbment_analyzer::mft_engine::{MftNode, MftTree, MftVolume};
+
+        fn sample_tree(drive: u8, serial: u64, sub_file: &str) -> MftTree {
+            let mut tree = MftTree::default();
+            let root = format!("{}:\\", drive as char);
+            for (name, parent, frn, flags, logical, allocated) in [
+                (root.as_str(), u32::MAX, 5u64, 1u16, 0u64, 0u64),
+                ("work", 0, 6, 1, 0, 0),
+                (sub_file, 1, 7, 0, 256, 4096),
+            ] {
+                let offset = tree.strings.len() as u32;
+                tree.strings.extend_from_slice(name.as_bytes());
+                tree.nodes.push(MftNode {
+                    file_ref_number: frn,
+                    logical_size: logical,
+                    allocated_size: allocated,
+                    modified_time_ns100: 0,
+                    parent_index: parent,
+                    name_offset: offset,
+                    name_len: name.len() as u16,
+                    flags,
+                    reserved: 0,
+                });
+            }
+            tree.volumes.push(MftVolume {
+                volume_serial: serial,
+                usn_journal_id: 0,
+                last_usn: 0,
+                root_frn: 5,
+                first_node_index: 0,
+                node_count: tree.nodes.len() as u32,
+                drive_letter: u16::from(drive),
+                flags: 0,
+                reserved: 0,
+            });
+            tree
+        }
+
+        let tree_c = sample_tree(b'C', 101, "clip.mp4");
+        let config = DiskAnalyzerConfig {
+            show_free_space: false,
+            ..Default::default()
+        };
+        let (_, built_c) =
+            disk::analyze_with_index(&tree_c, Path::new(r"C:\"), &config, "", None).unwrap();
+        let index_c = built_c.unwrap();
+
+        let mut active = ActiveVolumeIndex::default();
+        active.replace(7, normalized_disk_target(Path::new(r"C:\")), index_c);
+
+        // Matching revision, target, and tree reuses the single-volume index for scoped analysis.
+        let reusable = active.get_valid(7, &normalized_disk_target(Path::new(r"c:/")), &tree_c);
+        assert!(reusable.is_some());
+        let (scoped, rebuilt) = disk::analyze_scope_with_index(
+            &tree_c,
+            Path::new(r"C:\"),
+            Path::new(r"C:\work"),
+            &config,
+            "*.mp4",
+            reusable,
+        )
+        .unwrap();
+        assert!(rebuilt.is_none());
+        let expected = disk::analyze_scope(
+            &tree_c,
+            Path::new(r"C:\"),
+            Path::new(r"C:\work"),
+            &config,
+            "*.mp4",
+        )
+        .unwrap();
+        assert_eq!(scoped.scope_target, expected.scope_target);
+        assert_eq!(scoped.matched_file_count, expected.matched_file_count);
+        assert_eq!(scoped.top_files.len(), expected.top_files.len());
+        assert_eq!(scoped.top_files[0].path, expected.top_files[0].path);
+
+        // Mismatched target invalidates and releases the cached volume.
+        assert!(active.get_valid(7, "d:", &tree_c).is_none());
+        assert!(active.entry.is_none());
+
+        // Mismatched revision invalidates and releases the cached volume.
+        let (_, built_c) =
+            disk::analyze_with_index(&tree_c, Path::new(r"C:\"), &config, "", None).unwrap();
+        active.replace(7, "c:".into(), built_c.unwrap());
+        active.invalidate_if_stale(7);
+        assert!(active.entry.is_some());
+        active.invalidate_if_stale(8);
+        assert!(active.entry.is_none());
+
+        // Switching volume replaces rather than accumulating, and DiskClosed releases it.
+        let tree_d = sample_tree(b'D', 202, "movie.mp4");
+        let (_, built_d) =
+            disk::analyze_with_index(&tree_d, Path::new(r"D:\"), &config, "", None).unwrap();
+        let mut worker = test_worker();
+        worker
+            .volume_index
+            .replace(9, "d:".into(), built_d.unwrap());
+        assert_eq!(
+            worker
+                .volume_index
+                .entry
+                .as_ref()
+                .unwrap()
+                .index
+                .volume_serial(),
+            202
+        );
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        worker.ui(&db, FileToolsAction::DiskClosed).unwrap();
+        assert!(worker.volume_index.entry.is_none());
     }
 }

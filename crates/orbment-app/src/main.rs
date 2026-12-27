@@ -6,6 +6,7 @@ mod elevation;
 mod file_tools;
 mod memory;
 mod modules;
+mod notes;
 mod preview;
 mod quickask;
 mod recording_editor;
@@ -488,6 +489,7 @@ struct App {
     vision_gestures: Option<orbment_vision::global_mouse::GlobalMouseRegistration>,
     vision_hook_config: Option<Value>,
     search_popup: SearchPopupWindow,
+    notes: notes::Notebook,
     utilities: Rc<RefCell<UtilitiesModule>>,
     graphics: Rc<D2dContext>,
     settings: Option<MainHostWindow>,
@@ -858,6 +860,12 @@ impl App {
             ));
         }
         if self.ctx.config.vision.enabled {
+            bindings.push((
+                470,
+                self.ctx.config.vision.pin.note_hotkey.clone(),
+                "notes.new",
+                Value::Null,
+            ));
             for (index, (action, chord)) in self.ctx.config.vision.hotkeys.iter().enumerate() {
                 if !self.ctx.config.vision.allow_simple_hotkey
                     && !chord.split('+').any(|key| {
@@ -1221,6 +1229,9 @@ impl App {
             || path == "app"
             || path.starts_with("app.ocr_")
         {
+            if let Err(error) = self.notes.configure(self.ctx.config.vision.enabled) {
+                errors.push(error);
+            }
             if let Err(error) = self.vision.borrow_mut().apply_config(&self.ctx) {
                 errors.push(error);
             }
@@ -1468,7 +1479,28 @@ impl App {
             utilities: self.ctx.config.utilities.enabled,
             is_awake: self.ctx.config.utilities.enabled && self.utilities.borrow().is_awake(),
         };
-        build_tray_menu(flags, &hidden_pins)
+        let mut menu = build_tray_menu(flags, &hidden_pins);
+        if flags.vision {
+            menu.items.insert(
+                1,
+                MenuItem {
+                    label: "新建桌面便签".into(),
+                    action: "notes.new".into(),
+                    checked: false,
+                },
+            );
+            if self.notes.has_hidden() {
+                menu.items.insert(
+                    2,
+                    MenuItem {
+                        label: "恢复隐藏便签".into(),
+                        action: "notes.restore".into(),
+                        checked: false,
+                    },
+                );
+            }
+        }
+        menu
     }
     fn restore_hidden_pin(&mut self, id: &str) -> Result<()> {
         if !self.ctx.config.vision.enabled {
@@ -1486,6 +1518,15 @@ impl App {
     }
     fn command(&mut self, action: &str, params: Value) -> Result<Value> {
         match action {
+            "notes.new" | "notes.restore" => {
+                ensure!(self.ctx.config.vision.enabled, "请先启用截图、贴图与录屏");
+                if action == "notes.new" {
+                    self.notes.insert(None, false)?;
+                } else {
+                    self.notes.restore()?;
+                }
+                return Ok(json!({"ok":true}));
+            }
             "vision.open_history" => {
                 self.show_settings()?;
                 if let Some(host) = &self.settings {
@@ -1501,6 +1542,12 @@ impl App {
                     action: String,
                 }
                 let request: PinAction = parameters(params)?;
+                if request.action == "vision.pin_precise_ocr" {
+                    self.vision
+                        .borrow_mut()
+                        .read_pin(request.id, true, &self.ctx)?;
+                    return Ok(Value::Null);
+                }
                 let action = match request.action.as_str() {
                     "copy_image" => "vision.copy_image",
                     "save_image" => "vision.save_image",
@@ -2067,6 +2114,7 @@ impl App {
         if let Some(host) = &mut self.settings {
             host.rebuild_graphics(graphics.clone())?;
         }
+        self.notes.rebuild(graphics.clone())?;
         self.search_popup.rebuild_graphics(graphics.clone())?;
         self.vision
             .borrow_mut()
@@ -2099,6 +2147,18 @@ impl App {
                 failure.get_or_insert(error);
             }
         }
+        let note_device_lost = match self.notes.service() {
+            Ok(lost) => lost,
+            Err(err) => {
+                failure.get_or_insert(err);
+                false
+            }
+        };
+        for (content, append) in self.clipboard.borrow_mut().take_note_requests() {
+            if let Err(err) = self.notes.insert(Some(content), append) {
+                failure.get_or_insert(err);
+            }
+        }
         let pending_pins = self.clipboard.borrow_mut().take_pin_requests();
         for params in pending_pins {
             if let Err(error) = self.command("vision.pin_create", params) {
@@ -2112,7 +2172,7 @@ impl App {
         }
         let clipboard_device_lost = self.clipboard.borrow_mut().take_device_lost();
         let quickask_device_lost = self.quickask.borrow_mut().take_device_lost();
-        if (clipboard_device_lost || quickask_device_lost)
+        if (clipboard_device_lost || quickask_device_lost || note_device_lost)
             && let Err(error) = self.rebuild_graphics()
         {
             failure.get_or_insert(error);
@@ -2160,6 +2220,7 @@ fn hotkey_failure_message(action: &str, chord: &str, error: &anyhow::Error) -> S
         "clipboard.open_settings" => "剪贴板设置",
         "clipboard.quick_paste" => "数字快捷粘贴",
         "vision.capture" | "vision.capture_screen" => "区域截图",
+        "notes.new" => "新建桌面便签",
         "vision.pin_last" => "贴图",
         "vision.ocr_capture" | "vision.ocr" => "文字识别",
         "vision.restore_last" => "恢复上一张关闭的贴图",
@@ -2353,7 +2414,12 @@ fn run() -> Result<()> {
         data_dir,
         ocr: std::sync::Arc::new(orbment_core::ocr::OcrRouter::default()),
     };
+    let mut notes = notes::Notebook::new(&ctx.data_dir, graphics.clone(), hwnd, started);
+    if let Err(e) = notes.configure(ctx.config.vision.enabled) {
+        tracing::error!(error=%e,"Restoring notes");
+    }
     let app = Rc::new(RefCell::new(App {
+        notes,
         store,
         ctx,
         database,
@@ -2400,6 +2466,8 @@ fn run() -> Result<()> {
     }
     let mut bus = ActionBus::default();
     for name in [
+        "notes.new",
+        "notes.restore",
         "app.status",
         "app.config_get",
         "app.config_set",
@@ -2665,6 +2733,7 @@ fn run() -> Result<()> {
                     }
                     let idle = u64::from(app.ctx.config.app.idle_destroy_seconds);
                     app.search_popup.tick(idle);
+                    app.notes.save_due()?;
                     app.checkpoint_database(IDLE_CHECKPOINT_INTERVAL)?;
                     None
                 }
@@ -2684,6 +2753,7 @@ fn run() -> Result<()> {
                 .manager
                 .idle_deadline_ms(&app.ctx)
                 .into_iter()
+                .chain(app.notes.deadline())
                 .chain(
                     app.search_popup
                         .idle_deadline_ms(u64::from(app.ctx.config.app.idle_destroy_seconds)),
@@ -2698,6 +2768,7 @@ fn run() -> Result<()> {
     let mut app = app.borrow_mut();
     app.pipe.take();
     app.settings.take();
+    app.notes.flush()?;
     app.search_popup.hide();
     let audio = app.audio.clone();
     if let Some(gestures) = &mut app.vision_gestures
