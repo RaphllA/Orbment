@@ -336,6 +336,16 @@ unsafe fn set_audio(media: &IMFMediaType, subtype: &GUID) -> Result<()> {
     Ok(())
 }
 
+// Media Foundation RGB32 has an unused fourth byte. Make it opaque while
+// the row is still in cache instead of walking the full frame a second time.
+fn append_rgb32_row(pixels: &mut Vec<u8>, row: &[u8]) {
+    let offset = pixels.len();
+    pixels.extend_from_slice(row);
+    for pixel in pixels[offset..].as_chunks_mut::<4>().0 {
+        pixel[3] = 255;
+    }
+}
+
 pub struct VideoReader {
     reader: IMFSourceReader,
     width: u32,
@@ -393,7 +403,8 @@ impl VideoReader {
                 }
                 if let Some(sample) = sample {
                     let buffer = sample.ConvertToContiguousBuffer()?;
-                    let mut pixels = vec![0; self.width as usize * self.height as usize * 4];
+                    let mut pixels =
+                        Vec::with_capacity(self.width as usize * self.height as usize * 4);
                     if let Ok(buffer2d) = buffer.cast::<IMF2DBuffer>() {
                         let mut scan = std::ptr::null_mut();
                         let mut pitch = 0;
@@ -403,8 +414,7 @@ impl VideoReader {
                                 scan.offset(y as isize * pitch as isize),
                                 self.width as usize * 4,
                             );
-                            pixels[y * self.width as usize * 4..(y + 1) * self.width as usize * 4]
-                                .copy_from_slice(row);
+                            append_rgb32_row(&mut pixels, row);
                         }
                         buffer2d.Unlock2D()?;
                     } else {
@@ -432,13 +442,9 @@ impl VideoReader {
                                 data.add(source_y * stride.unsigned_abs() as usize),
                                 self.width as usize * 4,
                             );
-                            pixels[y * self.width as usize * 4..(y + 1) * self.width as usize * 4]
-                                .copy_from_slice(row);
+                            append_rgb32_row(&mut pixels, row);
                         }
                         buffer.Unlock()?;
-                    }
-                    for pixel in pixels.as_chunks_mut::<4>().0 {
-                        pixel[3] = 255;
                     }
                     return Ok(Some((
                         time,
@@ -654,6 +660,17 @@ mod tests {
             expected.extend_from_slice(&src[y * row..(y + 1) * row]);
         }
         (src, expected)
+    }
+
+    #[test]
+    fn rgb32_rows_keep_color_order_and_ignore_unused_alpha() {
+        let mut result = Vec::new();
+        append_rgb32_row(&mut result, &[1, 2, 3, 0, 4, 5, 6, 178]);
+        append_rgb32_row(&mut result, &[7, 8, 9, 255, 10, 11, 12, 64]);
+        assert_eq!(
+            result,
+            [1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255]
+        );
     }
 
     #[test]

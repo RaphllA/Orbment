@@ -1,12 +1,13 @@
 use crate::{
-    file_search::{Query, normalized_path},
+    file_search::{DiskQuery, normalized_path},
     mft_engine::MftTree,
     treemap::Node,
 };
 use orbment_core::{config::DiskAnalyzerConfig, i18n::tr};
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, HashSet},
+    cmp::Reverse,
+    collections::{BTreeMap, BinaryHeap, HashMap, HashSet},
     fs::{File, OpenOptions},
     io::Read,
     path::Path,
@@ -51,22 +52,62 @@ fn identity(volume_serial: u64, file_ref_number: u64) -> (u64, u64) {
     (volume_serial, file_ref_number & RECORD_MASK)
 }
 
-struct Subtree {
-    entries: Vec<DiskEntry>,
-    sources: Vec<usize>,
-    parents: Vec<Option<usize>>,
+struct SubtreeNode {
+    source: usize,
+    parent: Option<usize>,
+    logical_size: u64,
+    allocated_size: u64,
+    is_directory: bool,
 }
 
-// Parents precede descendants. A physical file belongs to its first encountered path
-// within this target, so totals add up without counting hard-link aliases twice.
-fn collect(tree: &MftTree, target: &Path) -> Result<Subtree, String> {
+struct SubtreeIndex {
+    volume_serial: u64,
+    root_path: String,
+    nodes: Vec<SubtreeNode>,
+}
+
+fn join_child_path_into(parent_path: &str, child_name: &str, out: &mut String) -> bool {
+    let Some(&parent_last) = parent_path.as_bytes().last() else {
+        return false;
+    };
+    let child_bytes = child_name.as_bytes();
+    let Some(&child_first) = child_bytes.first() else {
+        return false;
+    };
+    if parent_path.starts_with(r"\\?\")
+        || parent_last == b':'
+        || child_first == b'\\'
+        || child_first == b'/'
+        || child_bytes.get(1) == Some(&b':')
+    {
+        return false;
+    }
+    let need_sep = parent_last != b'\\' && parent_last != b'/';
+    out.clear();
+    out.reserve(parent_path.len() + usize::from(need_sep) + child_name.len());
+    out.push_str(parent_path);
+    if need_sep {
+        out.push('\\');
+    }
+    out.push_str(child_name);
+    true
+}
+
+fn join_child_path(parent_path: &str, child_name: &str) -> Option<String> {
+    let mut path = String::new();
+    join_child_path_into(parent_path, child_name, &mut path).then_some(path)
+}
+
+// Parents precede descendants in DFS preorder. A physical file belongs to its first encountered
+// path within this target, so totals add up without counting hard-link aliases twice.
+fn walk_subtree(tree: &MftTree, target: &Path) -> Result<SubtreeIndex, String> {
     let target_text = target.to_string_lossy();
     let normalized = normalized_path(&target_text);
     if normalized.is_empty() {
         return Err("A disk analysis target is required".into());
     }
     let basename = normalized.rsplit('\\').next().unwrap_or(&normalized);
-    let root = tree
+    let (root, root_path) = tree
         .nodes
         .iter()
         .enumerate()
@@ -77,7 +118,8 @@ fn collect(tree: &MftTree, target: &Path) -> Result<Subtree, String> {
             {
                 return None;
             }
-            (normalized_path(&tree.path(index).to_string_lossy()) == normalized).then_some(index)
+            let path = tree.path(index).to_string_lossy().into_owned();
+            (normalized_path(&path) == normalized).then_some((index, path))
         })
         .ok_or_else(|| format!("Target is not present in the MFT tree: {target_text}"))?;
     let volume = tree
@@ -107,29 +149,28 @@ fn collect(tree: &MftTree, target: &Path) -> Result<Subtree, String> {
             next_sibling[offset] = std::mem::replace(head, offset as u32);
         }
     }
-    let mut entries = Vec::new();
-    let mut sources = Vec::new();
-    let mut parents = Vec::new();
-    let mut seen = HashSet::new();
-    let mut pending = vec![(root, None)];
+    let whole_volume = tree.nodes[root].parent_index == u32::MAX
+        && tree.nodes[root].flags & REPARSE_POINT == 0
+        && first_child[root - start] != u32::MAX;
+    let reserve = if whole_volume { nodes.len() } else { 0 };
+    let mut subtree_nodes = Vec::with_capacity(reserve);
+    let mut seen = HashSet::with_capacity(reserve);
+    let mut pending = Vec::with_capacity(64);
+    pending.push((root, None));
     while let Some((index, parent)) = pending.pop() {
         let node = &tree.nodes[index];
-        if !seen.insert(identity(volume.volume_serial, node.file_ref_number)) {
+        if !seen.insert(node.file_ref_number & RECORD_MASK) {
             continue;
         }
-        let position = entries.len();
+        let position = subtree_nodes.len();
         let is_directory = node.flags & DIRECTORY != 0;
-        entries.push(DiskEntry {
-            path: tree.path(index).to_string_lossy().into_owned(),
-            name: tree.name(index).to_owned(),
+        subtree_nodes.push(SubtreeNode {
+            source: index,
+            parent,
             logical_size: if is_directory { 0 } else { node.logical_size },
             allocated_size: if is_directory { 0 } else { node.allocated_size },
             is_directory,
-            file_ref_number: node.file_ref_number,
-            volume_serial: volume.volume_serial,
         });
-        sources.push(index);
-        parents.push(parent);
         if is_directory && node.flags & REPARSE_POINT == 0 {
             let mut child = first_child[index - start];
             while child != u32::MAX {
@@ -138,25 +179,48 @@ fn collect(tree: &MftTree, target: &Path) -> Result<Subtree, String> {
             }
         }
     }
-    for index in (1..entries.len()).rev() {
-        if let Some(parent) = parents[index] {
-            let logical = entries[index].logical_size;
-            let allocated = entries[index].allocated_size;
-            entries[parent].logical_size = entries[parent]
+    for index in (1..subtree_nodes.len()).rev() {
+        if let Some(parent) = subtree_nodes[index].parent {
+            let logical = subtree_nodes[index].logical_size;
+            let allocated = subtree_nodes[index].allocated_size;
+            subtree_nodes[parent].logical_size = subtree_nodes[parent]
                 .logical_size
                 .checked_add(logical)
                 .ok_or("Logical disk size overflow")?;
-            entries[parent].allocated_size = entries[parent]
+            subtree_nodes[parent].allocated_size = subtree_nodes[parent]
                 .allocated_size
                 .checked_add(allocated)
                 .ok_or("Allocated disk size overflow")?;
         }
     }
-    Ok(Subtree {
-        entries,
-        sources,
-        parents,
+    Ok(SubtreeIndex {
+        volume_serial: volume.volume_serial,
+        root_path,
+        nodes: subtree_nodes,
     })
+}
+
+fn collect(tree: &MftTree, target: &Path) -> Result<Vec<DiskEntry>, String> {
+    let subtree = walk_subtree(tree, target)?;
+    let mut entries: Vec<DiskEntry> = Vec::with_capacity(subtree.nodes.len());
+    for node in &subtree.nodes {
+        let name = tree.name(node.source);
+        let path = match node.parent {
+            None => subtree.root_path.clone(),
+            Some(parent) => join_child_path(&entries[parent].path, name)
+                .unwrap_or_else(|| tree.path(node.source).to_string_lossy().into_owned()),
+        };
+        entries.push(DiskEntry {
+            path,
+            name: name.to_owned(),
+            logical_size: node.logical_size,
+            allocated_size: node.allocated_size,
+            is_directory: node.is_directory,
+            file_ref_number: tree.nodes[node.source].file_ref_number,
+            volume_serial: subtree.volume_serial,
+        });
+    }
+    Ok(entries)
 }
 
 fn sort_entries<T: std::borrow::Borrow<DiskEntry>>(
@@ -185,108 +249,358 @@ fn sort_entries<T: std::borrow::Borrow<DiskEntry>>(
     entries.sort_unstable_by(order);
 }
 
+struct TopFiles {
+    limit: usize,
+    heap: BinaryHeap<(Reverse<u64>, String, usize)>,
+}
+
+impl TopFiles {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            heap: BinaryHeap::with_capacity(limit.min(1024)),
+        }
+    }
+
+    fn consider(&mut self, size: u64, path: &str, position: usize) {
+        if self.limit == 0 {
+            return;
+        }
+        // A max-heap keeps the smallest file (last path in a tie) on top.
+        if self.heap.len() == self.limit {
+            let (Reverse(min_size), last_path, _) = self.heap.peek().unwrap();
+            if size < *min_size || (size == *min_size && path >= last_path.as_str()) {
+                return;
+            }
+            self.heap.pop();
+        }
+        self.heap.push((Reverse(size), path.to_owned(), position));
+    }
+
+    fn into_entries(self, tree: &MftTree, subtree: &SubtreeIndex) -> Vec<DiskEntry> {
+        self.heap
+            .into_sorted_vec()
+            .into_iter()
+            .map(|(_, path, position)| {
+                let node = &subtree.nodes[position];
+                DiskEntry {
+                    path,
+                    name: tree.name(node.source).to_owned(),
+                    logical_size: node.logical_size,
+                    allocated_size: node.allocated_size,
+                    is_directory: false,
+                    file_ref_number: tree.nodes[node.source].file_ref_number,
+                    volume_serial: subtree.volume_serial,
+                }
+            })
+            .collect()
+    }
+}
+
+fn sort_node_children(node: &mut Node) {
+    node.children
+        .sort_unstable_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.id.cmp(&b.id)));
+}
+
+struct TreemapBuilder {
+    stack: Vec<(usize, Node)>,
+    single_file_root: Option<Node>,
+}
+
+impl TreemapBuilder {
+    fn new() -> Self {
+        Self {
+            stack: Vec::with_capacity(32),
+            single_file_root: None,
+        }
+    }
+
+    fn close_to_parent(&mut self, parent: usize) {
+        while self.stack.last().is_some_and(|(pos, _)| *pos != parent) {
+            let (_, mut finished) = self
+                .stack
+                .pop()
+                .expect("Disk traversal keeps active ancestors on stack");
+            sort_node_children(&mut finished);
+            let parent_node = &mut self
+                .stack
+                .last_mut()
+                .expect("Non-root directory always has an active parent")
+                .1;
+            parent_node.bytes += finished.bytes;
+            parent_node.children.push(finished);
+        }
+    }
+
+    fn child_path(&self, tree: &MftTree, source: usize, name: &str) -> String {
+        let parent_path = &self
+            .stack
+            .last()
+            .expect("Active parent directory must be on stack")
+            .1
+            .id;
+        join_child_path(parent_path, name)
+            .unwrap_or_else(|| tree.path(source).to_string_lossy().into_owned())
+    }
+
+    fn push_current(
+        &mut self,
+        position: usize,
+        is_directory: bool,
+        path: String,
+        label: String,
+        bytes: u64,
+    ) {
+        let node = Node {
+            id: path,
+            label,
+            bytes: if is_directory { 0 } else { bytes },
+            children: Vec::new(),
+        };
+        if is_directory {
+            self.stack.push((position, node));
+        } else if let Some((_, parent_node)) = self.stack.last_mut() {
+            parent_node.bytes += node.bytes;
+            parent_node.children.push(node);
+        } else {
+            self.single_file_root = Some(node);
+        }
+    }
+
+    fn finish(mut self) -> Node {
+        if let Some(root) = self.single_file_root {
+            return root;
+        }
+        self.close_to_parent(0);
+        let (_, mut root) = self
+            .stack
+            .pop()
+            .expect("Disk target always produces a root node");
+        sort_node_children(&mut root);
+        root
+    }
+}
+
+fn record_extension(
+    extensions: &mut HashMap<String, ExtensionStat>,
+    ext_buf: &mut String,
+    name: &str,
+    logical_size: u64,
+    allocated_size: u64,
+) {
+    ext_buf.clear();
+    if let Some(ext) = Path::new(name).extension().and_then(|e| e.to_str()) {
+        if ext.is_ascii() {
+            ext_buf.reserve(ext.len());
+            for &byte in ext.as_bytes() {
+                ext_buf.push(byte.to_ascii_lowercase() as char);
+            }
+        } else {
+            ext_buf.push_str(&ext.to_lowercase());
+        }
+    }
+    if let Some(stat) = extensions.get_mut(ext_buf.as_str()) {
+        stat.file_count += 1;
+        stat.logical_size += logical_size;
+        stat.allocated_size += allocated_size;
+    } else {
+        let extension = ext_buf.clone();
+        extensions.insert(
+            extension.clone(),
+            ExtensionStat {
+                extension,
+                file_count: 1,
+                logical_size,
+                allocated_size,
+            },
+        );
+    }
+}
+
 pub fn analyze(
     tree: &MftTree,
     target: &Path,
     config: &DiskAnalyzerConfig,
     filter: &str,
 ) -> Result<DiskReport, String> {
-    let query = Query::parse(filter)?;
-    let subtree = collect(tree, target)?;
-    let root = &subtree.entries[0];
-    let mut extensions = BTreeMap::<String, ExtensionStat>::new();
-    let mut top_files = Vec::new();
+    let mut query = DiskQuery::parse(filter)?;
+    let subtree = walk_subtree(tree, target)?;
+    let mut extensions = HashMap::<String, ExtensionStat>::new();
+    let mut ext_buf = String::new();
+    let mut top_files = TopFiles::new(config.max_top_files as usize);
     let mut file_count = 0u64;
     let mut directory_count = 0u64;
-    let mut visible = vec![false; subtree.entries.len()];
-    let mut inherited_match = vec![false; subtree.entries.len()];
-    for (position, entry) in subtree.entries.iter().enumerate() {
-        let source = &tree.nodes[subtree.sources[position]];
-        let matches = query
-            .score(
-                &entry.name,
-                &entry.path,
-                entry.logical_size,
-                source.modified_time_ns100,
-                entry.is_directory,
-            )
-            .is_some();
-        let parent_matches =
-            subtree.parents[position].is_some_and(|parent| inherited_match[parent]);
-        inherited_match[position] = parent_matches || (entry.is_directory && matches);
-        visible[position] = matches || parent_matches;
-        if entry.is_directory {
-            directory_count += 1;
-        } else {
-            file_count += 1;
-            let extension = Path::new(&entry.name)
-                .extension()
-                .map(|e| e.to_string_lossy().to_lowercase())
-                .unwrap_or_default();
-            let stat = extensions
-                .entry(extension.clone())
-                .or_insert_with(|| ExtensionStat {
-                    extension,
-                    file_count: 0,
-                    logical_size: 0,
-                    allocated_size: 0,
-                });
-            stat.file_count += 1;
-            stat.logical_size += entry.logical_size;
-            stat.allocated_size += entry.allocated_size;
-            if visible[position] {
-                top_files.push(entry);
-            }
-        }
-    }
+
     // Filtering changes the visible tree and file list, never the target's accounting.
-    let mut nodes: Vec<Option<Node>> = subtree
-        .entries
-        .iter()
-        .map(|entry| {
-            Some(Node {
-                id: entry.path.clone(),
-                label: entry.name.clone(),
-                bytes: 0,
-                children: Vec::new(),
-            })
-        })
-        .collect();
-    for position in (0..subtree.entries.len()).rev() {
-        let entry = &subtree.entries[position];
-        let mut node = nodes[position]
-            .take()
-            .expect("Each disk tree node is consumed once");
-        if !entry.is_directory && visible[position] {
-            node.bytes = if config.show_allocated_size {
-                entry.allocated_size
+    let mut treemap = if query.is_empty() {
+        let mut builder = TreemapBuilder::new();
+        for (position, node) in subtree.nodes.iter().enumerate() {
+            let name = tree.name(node.source);
+            let path = if let Some(parent) = node.parent {
+                builder.close_to_parent(parent);
+                builder.child_path(tree, node.source, name)
             } else {
-                entry.logical_size
+                subtree.root_path.clone()
             };
+            let bytes = if node.is_directory {
+                directory_count += 1;
+                0
+            } else {
+                file_count += 1;
+                record_extension(
+                    &mut extensions,
+                    &mut ext_buf,
+                    name,
+                    node.logical_size,
+                    node.allocated_size,
+                );
+                let size = if config.show_allocated_size {
+                    node.allocated_size
+                } else {
+                    node.logical_size
+                };
+                top_files.consider(size, &path, position);
+                size
+            };
+            builder.push_current(position, node.is_directory, path, name.to_owned(), bytes);
         }
-        node.children
-            .sort_unstable_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.id.cmp(&b.id)));
-        if let Some(parent) = subtree.parents[position] {
-            if visible[position] || !node.children.is_empty() {
-                let parent = nodes[parent]
-                    .as_mut()
-                    .expect("Disk traversal visits descendants before parents");
-                parent.bytes += node.bytes;
-                parent.children.push(node);
+        builder.finish()
+    } else {
+        let len = subtree.nodes.len();
+        let needs_path = query.needs_path();
+        let mut visible = vec![false; len];
+        let mut inherited_match = vec![false; len];
+        let mut path_stack: Vec<(usize, String)> = Vec::new();
+        let mut path_buf = String::new();
+
+        for (position, node) in subtree.nodes.iter().enumerate() {
+            let name = tree.name(node.source);
+            if node.is_directory {
+                directory_count += 1;
+            } else {
+                file_count += 1;
+                record_extension(
+                    &mut extensions,
+                    &mut ext_buf,
+                    name,
+                    node.logical_size,
+                    node.allocated_size,
+                );
             }
-        } else {
-            nodes[position] = Some(node);
+            let parent_matches = node.parent.is_some_and(|parent| inherited_match[parent]);
+            if parent_matches {
+                inherited_match[position] = true;
+                visible[position] = true;
+                continue;
+            }
+            let source = &tree.nodes[node.source];
+            let mut path_ready = false;
+            let matches = if !query.matches_disk_without_path(
+                name,
+                node.logical_size,
+                source.modified_time_ns100,
+                node.is_directory,
+            ) {
+                false
+            } else if !needs_path {
+                true
+            } else {
+                let candidate_path = if let Some(parent) = node.parent {
+                    while path_stack.last().is_some_and(|(pos, _)| *pos != parent) {
+                        path_stack.pop();
+                    }
+                    let parent_path = &path_stack
+                        .last()
+                        .expect("Active ancestor path must be on stack")
+                        .1;
+                    if !join_child_path_into(parent_path, name, &mut path_buf) {
+                        path_buf.clear();
+                        path_buf.push_str(&tree.path(node.source).to_string_lossy());
+                    }
+                    path_ready = true;
+                    path_buf.as_str()
+                } else {
+                    subtree.root_path.as_str()
+                };
+                query.matches_disk_path_terms(candidate_path)
+            };
+            inherited_match[position] = node.is_directory && matches;
+            visible[position] = matches;
+            if needs_path
+                && node.is_directory
+                && !matches
+                && subtree
+                    .nodes
+                    .get(position + 1)
+                    .is_some_and(|next| next.parent == Some(position))
+            {
+                let dir_path = if let Some(parent) = node.parent {
+                    if path_ready {
+                        path_buf.clone()
+                    } else {
+                        while path_stack.last().is_some_and(|(pos, _)| *pos != parent) {
+                            path_stack.pop();
+                        }
+                        let parent_path = &path_stack
+                            .last()
+                            .expect("Active ancestor path must be on stack")
+                            .1;
+                        join_child_path(parent_path, name).unwrap_or_else(|| {
+                            tree.path(node.source).to_string_lossy().into_owned()
+                        })
+                    }
+                } else {
+                    subtree.root_path.clone()
+                };
+                path_stack.push((position, dir_path));
+            }
         }
-    }
-    let mut treemap = nodes[0]
-        .take()
-        .expect("Disk target always produces a root node");
+
+        let mut keep = visible.clone();
+        keep[0] = true;
+        for position in (1..len).rev() {
+            if keep[position]
+                && let Some(parent) = subtree.nodes[position].parent
+            {
+                keep[parent] = true;
+            }
+        }
+
+        let mut builder = TreemapBuilder::new();
+        for (position, node) in subtree.nodes.iter().enumerate() {
+            if !keep[position] {
+                continue;
+            }
+            let name = tree.name(node.source);
+            let path = if let Some(parent) = node.parent {
+                builder.close_to_parent(parent);
+                builder.child_path(tree, node.source, name)
+            } else {
+                subtree.root_path.clone()
+            };
+            let bytes = if !node.is_directory && visible[position] {
+                let size = if config.show_allocated_size {
+                    node.allocated_size
+                } else {
+                    node.logical_size
+                };
+                top_files.consider(size, &path, position);
+                size
+            } else {
+                0
+            };
+            builder.push_current(position, node.is_directory, path, name.to_owned(), bytes);
+        }
+        builder.finish()
+    };
+
+    let root = &subtree.nodes[0];
     if config.show_free_space
-        && tree.nodes[subtree.sources[0]].parent_index == u32::MAX
-        && let Some(free) = volume_free_space(Path::new(&root.path))?
+        && tree.nodes[root.source].parent_index == u32::MAX
+        && let Some(free) = volume_free_space(Path::new(&subtree.root_path))?
     {
         treemap.children.push(Node {
-            id: format!("orbment:free-space:{}", root.volume_serial),
+            id: format!("orbment:free-space:{}", subtree.volume_serial),
             label: tr("file_tools.free_space"),
             bytes: free,
             children: Vec::new(),
@@ -296,11 +610,6 @@ pub fn analyze(
             .checked_add(free)
             .ok_or("Disk treemap size overflow")?;
     }
-    sort_entries(
-        &mut top_files,
-        config.max_top_files as usize,
-        config.show_allocated_size,
-    );
     let mut extensions: Vec<_> = extensions.into_values().collect();
     extensions.sort_unstable_by(|a, b| {
         let a_size = if config.show_allocated_size {
@@ -318,9 +627,9 @@ pub fn analyze(
             .then_with(|| a.extension.cmp(&b.extension))
     });
     Ok(DiskReport {
-        target: root.path.clone(),
+        target: subtree.root_path.clone(),
         treemap,
-        top_files: top_files.into_iter().cloned().collect(),
+        top_files: top_files.into_entries(tree, &subtree),
         extensions,
         logical_size: root.logical_size,
         allocated_size: root.allocated_size,
@@ -335,7 +644,7 @@ pub fn top_consumers(
     limit: usize,
     allocated: bool,
 ) -> Result<Vec<DiskEntry>, String> {
-    let mut entries = collect(tree, target)?.entries;
+    let mut entries = collect(tree, target)?;
     // The selected directory is the container, not one of its own consumers.
     if entries.first().is_some_and(|entry| entry.is_directory) {
         entries.remove(0);
@@ -346,7 +655,6 @@ pub fn top_consumers(
 
 pub fn files_in_subtree(tree: &MftTree, target: &Path) -> Result<Vec<DiskEntry>, String> {
     Ok(collect(tree, target)?
-        .entries
         .into_iter()
         .filter(|entry| !entry.is_directory)
         .collect())
@@ -627,5 +935,177 @@ mod tests {
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[&100].len(), 2);
         assert_eq!(groups[&100][1].path, "D:\\other");
+    }
+
+    fn build_tree(
+        volume_serial: u64,
+        drive_letter: u16,
+        specs: &[(&str, u32, u64, u16, u64, u64)],
+    ) -> MftTree {
+        let mut tree = MftTree::default();
+        for &(name, parent, frn, flags, logical, allocated) in specs {
+            let offset = tree.strings.len() as u32;
+            tree.strings.extend_from_slice(name.as_bytes());
+            tree.nodes.push(MftNode {
+                file_ref_number: frn,
+                logical_size: logical,
+                allocated_size: allocated,
+                modified_time_ns100: 0,
+                parent_index: parent,
+                name_offset: offset,
+                name_len: name.len() as u16,
+                flags,
+                reserved: 0,
+            });
+        }
+        tree.volumes.push(MftVolume {
+            volume_serial,
+            usn_journal_id: 0,
+            last_usn: 0,
+            root_frn: 5,
+            first_node_index: 0,
+            node_count: tree.nodes.len() as u32,
+            drive_letter,
+            flags: 0,
+            reserved: 0,
+        });
+        tree
+    }
+
+    #[test]
+    fn incremental_paths_match_tree_path_for_drive_unc_and_abnormal_components() {
+        let drive_tree = build_tree(
+            1,
+            b'C' as u16,
+            &[
+                (r"C:\", u32::MAX, 5, DIRECTORY, 0, 0),
+                ("dir", 0, 6, DIRECTORY, 0, 0),
+                (r"\escaped", 1, 7, DIRECTORY, 0, 0),
+                ("leaf.rs", 2, 8, 0, 100, 4096),
+                (r"D:\hijack.rs", 1, 9, 0, 200, 4096),
+                ("", 1, 10, 0, 50, 4096),
+                ("nested/slash.txt", 1, 11, 0, 75, 4096),
+            ],
+        );
+        let walked = walk_subtree(&drive_tree, Path::new(r"C:\")).unwrap();
+        let collected = collect(&drive_tree, Path::new(r"C:\")).unwrap();
+        assert_eq!(collected.len(), drive_tree.nodes.len());
+        for (node, entry) in walked.nodes.iter().zip(&collected) {
+            assert_eq!(entry.path, drive_tree.path(node.source).to_string_lossy());
+        }
+
+        let bare_drive_tree = build_tree(
+            3,
+            b'C' as u16,
+            &[
+                ("C:", u32::MAX, 5, DIRECTORY, 0, 0),
+                ("rel.txt", 0, 6, 0, 10, 4096),
+            ],
+        );
+        let bare_collected = collect(&bare_drive_tree, Path::new("C:")).unwrap();
+        assert_eq!(
+            bare_collected[1].path,
+            bare_drive_tree.path(1).to_string_lossy()
+        );
+
+        let config = DiskAnalyzerConfig {
+            show_free_space: false,
+            ..Default::default()
+        };
+        let escaped_rs = analyze(
+            &drive_tree,
+            Path::new(r"C:\"),
+            &config,
+            r"C:\escaped ext:rs",
+        )
+        .unwrap();
+        assert_eq!(escaped_rs.top_files.len(), 1);
+        assert_eq!(escaped_rs.top_files[0].path, r"C:\escaped\leaf.rs");
+        assert_eq!(escaped_rs.treemap.bytes, 4096);
+
+        let unc_tree = build_tree(
+            2,
+            0,
+            &[
+                (r"\\Server\Share", u32::MAX, 5, DIRECTORY, 0, 0),
+                ("Docs", 0, 6, DIRECTORY, 0, 0),
+                ("Report.RS", 1, 7, 0, 300, 4096),
+            ],
+        );
+        let unc_report =
+            analyze(&unc_tree, Path::new(r"\\server\share"), &config, "ext:rs").unwrap();
+        assert_eq!(unc_report.target, r"\\Server\Share");
+        assert_eq!(unc_report.top_files.len(), 1);
+        assert_eq!(
+            unc_report.top_files[0].path,
+            r"\\Server\Share\Docs\Report.RS"
+        );
+        assert_eq!(unc_report.treemap.bytes, 4096);
+    }
+
+    #[test]
+    fn analyze_preserves_inheritance_extensions_tie_order_and_single_file_targets() {
+        let tree = build_tree(
+            7,
+            b'C' as u16,
+            &[
+                (r"C:\", u32::MAX, 5, DIRECTORY, 0, 0),
+                ("sub", 0, 6, DIRECTORY, 0, 0),
+                ("b.RS", 1, 7, 0, 100, 4096),
+                ("a.rs", 1, 8, 0, 100, 4096),
+                (".rs", 1, 9, 0, 50, 4096),
+                ("other", 0, 10, DIRECTORY, 0, 0),
+                ("note.TXT", 5, 11, 0, 200, 8192),
+                ("empty_dir", 0, 12, DIRECTORY, 0, 0),
+            ],
+        );
+        let config = DiskAnalyzerConfig {
+            show_free_space: false,
+            max_top_files: 2,
+            ..Default::default()
+        };
+
+        // Directory match inherits all descendants regardless of their own names.
+        let inherited = analyze(&tree, Path::new(r"C:\"), &config, "sub").unwrap();
+        assert_eq!(inherited.file_count, 4);
+        assert_eq!(inherited.directory_count, 4);
+        assert_eq!(inherited.logical_size, 450);
+        assert_eq!(inherited.allocated_size, 20480);
+        assert_eq!(inherited.treemap.bytes, 12288);
+        assert_eq!(inherited.treemap.children.len(), 1);
+        assert_eq!(inherited.treemap.children[0].id, r"C:\sub");
+        // Tie-breaker orders equal-sized files by ascending path.
+        assert_eq!(inherited.top_files.len(), 2);
+        assert_eq!(inherited.top_files[0].path, r"C:\sub\.rs");
+        assert_eq!(inherited.top_files[1].path, r"C:\sub\a.rs");
+
+        // Extension stats follow Path::extension (".rs" has empty extension) and lowercase ASCII.
+        let ext_map: HashMap<_, _> = inherited
+            .extensions
+            .iter()
+            .map(|stat| {
+                (
+                    stat.extension.as_str(),
+                    (stat.file_count, stat.logical_size),
+                )
+            })
+            .collect();
+        assert_eq!(ext_map.get("rs"), Some(&(2, 200)));
+        assert_eq!(ext_map.get("txt"), Some(&(1, 200)));
+        assert_eq!(ext_map.get(""), Some(&(1, 50)));
+
+        // Matching an empty directory still keeps it visible in the treemap.
+        let empty_dir = analyze(&tree, Path::new(r"C:\"), &config, "empty_dir").unwrap();
+        assert_eq!(empty_dir.treemap.bytes, 0);
+        assert_eq!(empty_dir.treemap.children.len(), 1);
+        assert_eq!(empty_dir.treemap.children[0].id, r"C:\empty_dir");
+
+        // A single-file target excluded by filter keeps zero treemap bytes and full accounting.
+        let single = analyze(&tree, Path::new(r"C:\other\note.TXT"), &config, "ext:rs").unwrap();
+        assert_eq!(single.file_count, 1);
+        assert_eq!(single.logical_size, 200);
+        assert_eq!(single.treemap.id, r"C:\other\note.TXT");
+        assert_eq!(single.treemap.bytes, 0);
+        assert!(single.top_files.is_empty());
     }
 }

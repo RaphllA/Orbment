@@ -64,7 +64,12 @@ fn memory_category_hue(value: &str) -> Option<usize> {
         (["free", "可用"], 7),
     ]
     .into_iter()
-    .find_map(|(names, hue)| names.iter().any(|name| value.contains(*name)).then_some(hue))
+    .find_map(|(names, hue)| {
+        names
+            .iter()
+            .any(|name| value.contains(*name))
+            .then_some(hue)
+    })
 }
 
 /// Colors depend on source identity, never on which siblings survive layout aggregation.
@@ -125,6 +130,19 @@ unsafe fn draw_label(
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NavCrumb {
+    id: String,
+    label: String,
+    index: usize,
+}
+
+impl PartialEq<&str> for NavCrumb {
+    fn eq(&self, other: &&str) -> bool {
+        self.id.as_str() == *other
+    }
+}
+
 struct Request {
     generation: u64,
     root: Arc<Node>,
@@ -135,7 +153,11 @@ struct Request {
     min_area: f32,
 }
 enum Job {
-    Layout(Request),
+    Retire(Arc<Node>),
+    Layout {
+        request: Request,
+        path: Vec<NavCrumb>,
+    },
     Stop,
 }
 pub enum TreemapEvent {
@@ -147,7 +169,7 @@ pub enum TreemapEvent {
 /// The same nested canvas accepts memory, virtual-memory, or future disk trees.
 pub struct NestedTreemap {
     root: Option<Arc<Node>>,
-    path: Vec<String>,
+    path: Vec<NavCrumb>,
     selected: Option<String>,
     depth: usize,
     filter: String,
@@ -169,12 +191,22 @@ impl NestedTreemap {
             .name("orbment-treemap-layout".into())
             .spawn(move || {
                 while let Ok(job) = requests.recv() {
-                    let mut job = job;
-                    while let Ok(next) = requests.try_recv() {
-                        job = next;
+                    let mut latest = None;
+                    for job in std::iter::once(job).chain(requests.try_iter()) {
+                        match job {
+                            Job::Retire(tree) => drop(tree),
+                            Job::Layout { request, path } => latest = Some((request, path)),
+                            Job::Stop => return,
+                        }
                     }
-                    let Job::Layout(request) = job else { break };
-                    let output = layout_request(&request);
+                    let Some((request, path)) = latest else {
+                        continue;
+                    };
+                    let output = if path.is_empty() {
+                        layout_request(&request)
+                    } else {
+                        layout_request_at(&request, &path)
+                    };
                     if results.send((request.generation, output)).is_err() {
                         break;
                     }
@@ -199,7 +231,18 @@ impl NestedTreemap {
             disk_config: None,
         }
     }
+    // Deallocating a disk report can take longer than a frame. Reuse the
+    // layout worker on replacement and close, without keeping an idle cache.
+    fn retire_disk_root(&mut self) {
+        if self.disk_config.is_some()
+            && let Some(previous) = self.root.take()
+        {
+            let _ = self.sender.send(Job::Retire(previous));
+        }
+    }
+
     pub fn set_root(&mut self, root: impl Into<Arc<Node>>) {
+        self.retire_disk_root();
         self.root = Some(root.into());
         self.path.clear();
         self.selected = None;
@@ -220,14 +263,21 @@ impl NestedTreemap {
     }
     pub fn update_root(&mut self, root: impl Into<Arc<Node>>) {
         let root = root.into();
-        self.path.retain(|id| find(&root, id).is_some());
-        if self
-            .selected
-            .as_ref()
-            .is_some_and(|id| find(&root, id).is_none())
-        {
+        let previous_len = self.path.len();
+        let (resolved, current) = reconcile_path(&root, &self.path);
+        let truncated = resolved.len() != previous_len;
+        let keep_selected = !truncated
+            && self
+                .selected
+                .as_ref()
+                .is_some_and(|id| find(current, id).is_some());
+        self.path = resolved;
+        if truncated {
+            self.invalidate_navigation();
+        } else if !keep_selected {
             self.selected = None;
         }
+        self.retire_disk_root();
         self.root = Some(root);
         self.dirty = true;
     }
@@ -236,10 +286,62 @@ impl NestedTreemap {
             self.dirty = true;
         }
     }
+    fn navigate_from_primitives(&mut self, block_index: usize, target_id: &str) -> bool {
+        let Some(root) = &self.root else {
+            return false;
+        };
+        let current = walk_path(root, &self.path);
+        if current.id == target_id {
+            let has_children = !current.children.is_empty();
+            if has_children {
+                self.invalidate_navigation();
+            }
+            return true;
+        }
+        let Some(chain) =
+            primitive_ancestor_chain(&self.primitives, block_index, &current.id, target_id)
+        else {
+            return false;
+        };
+        let mut node = current;
+        let mut added = Vec::with_capacity(chain.len());
+        for id in chain {
+            let Some((index, child)) = node
+                .children
+                .iter()
+                .enumerate()
+                .find(|(_, child)| child.id == id)
+            else {
+                return false;
+            };
+            added.push(NavCrumb {
+                id: child.id.clone(),
+                label: child.label.clone(),
+                index,
+            });
+            node = child;
+        }
+        let has_children = !node.children.is_empty();
+        if has_children {
+            self.path.extend(added);
+            self.invalidate_navigation();
+        }
+        true
+    }
     fn navigate_to(&mut self, id: &str) {
-        if let Some(root) = &self.root
-            && find(root, id).is_some_and(|node| !node.children.is_empty())
-            && let Some(path) = node_path(root, id)
+        let Some(root) = &self.root else {
+            return;
+        };
+        let current = walk_path(root, &self.path);
+        if let Some((relative, has_children)) = find_nav_path(current, id) {
+            if has_children {
+                self.path.extend(relative);
+                self.invalidate_navigation();
+            }
+            return;
+        }
+        if !self.path.is_empty()
+            && let Some((path, true)) = find_nav_path(root, id)
         {
             self.path = path;
             self.invalidate_navigation();
@@ -351,12 +453,10 @@ impl NestedTreemap {
                     target = Some(0);
                 }
                 let count = self.path.len();
-                for (index, id) in self.path.iter().enumerate() {
-                    if let Some(node) = find(root, id) {
-                        ui.label(theme::faint("›"));
-                        if crumb(ui, &node.label, index + 1 == count).clicked() {
-                            target = Some(index + 1);
-                        }
+                for (index, segment) in self.path.iter().enumerate() {
+                    ui.label(theme::faint("›"));
+                    if crumb(ui, &segment.label, index + 1 == count).clicked() {
+                        target = Some(index + 1);
                     }
                 }
             }
@@ -410,7 +510,7 @@ impl NestedTreemap {
                 let request = Request {
                     generation: self.generation,
                     root: root.clone(),
-                    subpath: self.path.last().cloned(),
+                    subpath: self.path.last().map(|crumb| crumb.id.clone()),
                     bounds: Rect {
                         x: bounds.left(),
                         y: bounds.top(),
@@ -427,23 +527,33 @@ impl NestedTreemap {
                         (config.min_block_pixel_size as f32).powi(2)
                     }),
                 };
-                if self.sender.send(Job::Layout(request)).is_err() {
+                if self
+                    .sender
+                    .send(Job::Layout {
+                        request,
+                        path: self.path.clone(),
+                    })
+                    .is_err()
+                {
                     ui.colored_label(theme::DANGER, tr("analyzer.worker_stopped"));
                 }
             }
             self.dirty = false;
         }
         if let Some(pos) = response.interact_pointer_pos()
-            && let Some(block) = self
+            && let Some((block_index, block)) = self
                 .primitives
                 .iter()
+                .enumerate()
                 .rev()
-                .find(|block| block.rect.contains(pos.x, pos.y))
+                .find(|(_, block)| block.rect.contains(pos.x, pos.y))
             && let Some(id) = block.id.clone()
         {
             self.selected = Some(id.clone());
             if response.double_clicked() {
-                self.navigate_to(&id);
+                if !self.navigate_from_primitives(block_index, &id) {
+                    self.navigate_to(&id);
+                }
                 events.push(TreemapEvent::Drill(id));
             }
         }
@@ -754,13 +864,25 @@ impl NestedTreemap {
 }
 impl Drop for NestedTreemap {
     fn drop(&mut self) {
+        self.retire_disk_root();
         let _ = self.sender.send(Job::Stop);
     }
 }
 fn layout_request(request: &Request) -> Vec<Primitive> {
-    let root = request.subpath.as_deref()
+    let root = request
+        .subpath
+        .as_deref()
         .and_then(|id| find(&request.root, id))
         .unwrap_or(&request.root);
+    layout_subtree(request, root)
+}
+
+fn layout_request_at(request: &Request, path: &[NavCrumb]) -> Vec<Primitive> {
+    let root = walk_path(&request.root, path);
+    layout_subtree(request, root)
+}
+
+fn layout_subtree(request: &Request, root: &Node) -> Vec<Primitive> {
     let filtered = if request.filter.is_empty() {
         None
     } else {
@@ -778,6 +900,96 @@ fn layout_request(request: &Request) -> Vec<Primitive> {
             ..Default::default()
         },
     )
+}
+
+fn resolve_child<'a>(parent: &'a Node, id: &str, index_hint: usize) -> Option<(usize, &'a Node)> {
+    if let Some(child) = parent.children.get(index_hint)
+        && child.id == id
+    {
+        return Some((index_hint, child));
+    }
+    parent
+        .children
+        .iter()
+        .enumerate()
+        .find(|(_, child)| child.id == id)
+}
+
+fn walk_path<'a>(root: &'a Node, path: &[NavCrumb]) -> &'a Node {
+    let mut current = root;
+    for crumb in path {
+        let Some((_, child)) = resolve_child(current, &crumb.id, crumb.index) else {
+            break;
+        };
+        current = child;
+    }
+    current
+}
+
+fn reconcile_path<'a>(root: &'a Node, path: &[NavCrumb]) -> (Vec<NavCrumb>, &'a Node) {
+    let mut current = root;
+    let mut resolved = Vec::with_capacity(path.len());
+    for crumb in path {
+        let Some((index, child)) = resolve_child(current, &crumb.id, crumb.index) else {
+            break;
+        };
+        resolved.push(NavCrumb {
+            id: child.id.clone(),
+            label: child.label.clone(),
+            index,
+        });
+        current = child;
+    }
+    (resolved, current)
+}
+
+fn primitive_ancestor_chain<'a>(
+    primitives: &'a [Primitive],
+    start_index: usize,
+    origin_id: &str,
+    target_id: &'a str,
+) -> Option<Vec<&'a str>> {
+    let mut chain = vec![target_id];
+    let mut parent = primitives.get(start_index)?.parent_id.as_deref()?;
+    let mut limit = start_index;
+    while parent != origin_id {
+        let (index, block) = primitives[..limit]
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, item)| item.id.as_deref() == Some(parent))?;
+        chain.push(parent);
+        parent = block.parent_id.as_deref()?;
+        limit = index;
+    }
+    chain.reverse();
+    Some(chain)
+}
+
+fn find_nav_path(origin: &Node, id: &str) -> Option<(Vec<NavCrumb>, bool)> {
+    fn walk(node: &Node, id: &str, reversed: &mut Vec<NavCrumb>) -> Option<bool> {
+        if node.id == id {
+            return Some(!node.children.is_empty());
+        }
+        for (index, child) in node.children.iter().enumerate() {
+            if let Some(has_children) = walk(child, id, reversed) {
+                if has_children {
+                    reversed.push(NavCrumb {
+                        id: child.id.clone(),
+                        label: child.label.clone(),
+                        index,
+                    });
+                }
+                return Some(has_children);
+            }
+        }
+        None
+    }
+
+    let mut path = Vec::new();
+    let has_children = walk(origin, id, &mut path)?;
+    path.reverse();
+    Some((path, has_children))
 }
 
 fn find<'a>(node: &'a Node, id: &str) -> Option<&'a Node> {
@@ -846,19 +1058,6 @@ pub(crate) fn disk_color(extension: &str, palette: &[String]) -> [u8; 3] {
         .and_then(|color| u32::from_str_radix(color.trim_start_matches('#'), 16).ok())
         .map(|value| [(value >> 16) as u8, (value >> 8) as u8, value as u8])
         .unwrap_or([46, 94, 138])
-}
-
-fn node_path(root: &Node, id: &str) -> Option<Vec<String>> {
-    if root.id == id {
-        return Some(Vec::new());
-    }
-    for child in &root.children {
-        if let Some(mut path) = node_path(child, id) {
-            path.insert(0, child.id.clone());
-            return Some(path);
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -1097,7 +1296,10 @@ mod tests {
     fn shared_root_layout_resolves_only_the_requested_subtree() {
         let root = Arc::new(Node {
             children: vec![
-                Node { children: vec![leaf("nested", 50)], ..leaf("directory", 50) },
+                Node {
+                    children: vec![leaf("nested", 50)],
+                    ..leaf("directory", 50)
+                },
                 leaf("sibling", 50),
             ],
             ..leaf("root", 100)
@@ -1106,14 +1308,26 @@ mod tests {
             generation: 1,
             root: root.clone(),
             subpath: Some("directory".into()),
-            bounds: Rect { width: 800.0, height: 600.0, ..Default::default() },
+            bounds: Rect {
+                width: 800.0,
+                height: 600.0,
+                ..Default::default()
+            },
             depth: 3,
             filter: String::new(),
             min_area: 0.0,
         };
         let output = layout_request(&request);
-        assert!(output.iter().any(|item| item.id.as_deref() == Some("nested")));
-        assert!(!output.iter().any(|item| item.id.as_deref() == Some("sibling")));
+        assert!(
+            output
+                .iter()
+                .any(|item| item.id.as_deref() == Some("nested"))
+        );
+        assert!(
+            !output
+                .iter()
+                .any(|item| item.id.as_deref() == Some("sibling"))
+        );
         assert!(Arc::ptr_eq(&root, &request.root));
     }
 
@@ -1227,5 +1441,305 @@ mod tests {
             };
             assert_eq!(assign_hues(&[primitive])[0].unwrap().0, hue);
         }
+    }
+
+    #[test]
+    fn reordering_siblings_recovers_navigation_path_indices_and_labels() {
+        let context = egui::Context::default();
+        let mut tree = NestedTreemap::new(context.clone());
+        let (sender, requests) = mpsc::channel();
+        tree.sender = sender;
+        let (_results, receiver) = mpsc::channel();
+        tree.receiver = receiver;
+        tree.set_root(disk_root());
+        tree.navigate_to("nested");
+        tree.selected = Some("file".into());
+        assert_eq!(tree.path, ["directory", "nested"]);
+        assert_eq!(tree.path[0].index, 0);
+        assert_eq!(tree.path[1].index, 0);
+
+        let reordered = Arc::new(Node {
+            children: vec![
+                leaf("sibling", 50),
+                Node {
+                    children: vec![
+                        leaf("other", 20),
+                        Node {
+                            label: "nested-renamed".into(),
+                            children: vec![leaf("file", 50)],
+                            ..leaf("nested", 50)
+                        },
+                    ],
+                    ..leaf("directory", 70)
+                },
+            ],
+            ..leaf(r"C:\", 120)
+        });
+        tree.update_root(reordered);
+        assert_eq!(tree.path, ["directory", "nested"]);
+        assert_eq!(tree.path[0].index, 1);
+        assert_eq!(tree.path[1].index, 1);
+        assert_eq!(tree.path[1].label, "nested-renamed");
+        assert_eq!(tree.selected.as_deref(), Some("file"));
+
+        let (output, _) = draw_tree(&mut tree, &context, Vec::new());
+        assert!(output.shapes.iter().any(|clipped| matches!(
+            &clipped.shape,
+            egui::Shape::Text(text) if text.galley.text() == "nested-renamed"
+        )));
+        let Job::Layout { request, path } = requests.try_recv().expect("layout job") else {
+            panic!("expected layout job");
+        };
+        assert_eq!(path, ["directory", "nested"]);
+        let primitives = layout_request_at(&request, &path);
+        assert!(
+            primitives
+                .iter()
+                .any(|item| item.id.as_deref() == Some("file"))
+        );
+        assert!(
+            !primitives
+                .iter()
+                .any(|item| item.id.as_deref() == Some("other"))
+        );
+        assert!(
+            !primitives
+                .iter()
+                .any(|item| item.id.as_deref() == Some("sibling"))
+        );
+    }
+
+    #[test]
+    fn replacing_deleting_or_moving_nodes_never_jumps_to_wrong_branch() {
+        let mut tree = NestedTreemap::new(egui::Context::default());
+        tree.set_root(disk_root());
+        tree.navigate_to("nested");
+        tree.selected = Some("file".into());
+
+        // Replacing the child at the same index must truncate instead of entering the new node.
+        let replaced = Arc::new(Node {
+            children: vec![
+                Node {
+                    children: vec![Node {
+                        children: vec![leaf("other-file", 50)],
+                        ..leaf("replaced", 50)
+                    }],
+                    ..leaf("directory", 50)
+                },
+                leaf("sibling", 50),
+            ],
+            ..leaf(r"C:\", 100)
+        });
+        tree.update_root(replaced);
+        assert_eq!(tree.path, ["directory"]);
+        assert!(tree.selected.is_none());
+        assert!(tree.primitives.is_empty());
+
+        // Moving `nested` under `sibling` must keep the original valid ancestor, not jump branches.
+        tree.set_root(disk_root());
+        tree.navigate_to("nested");
+        tree.selected = Some("file".into());
+        let moved_under_sibling = Arc::new(Node {
+            children: vec![
+                Node {
+                    children: vec![leaf("remaining", 10)],
+                    ..leaf("directory", 10)
+                },
+                Node {
+                    children: vec![Node {
+                        children: vec![leaf("file", 50)],
+                        ..leaf("nested", 50)
+                    }],
+                    ..leaf("sibling", 50)
+                },
+            ],
+            ..leaf(r"C:\", 60)
+        });
+        tree.update_root(moved_under_sibling);
+        assert_eq!(tree.path, ["directory"]);
+        assert!(tree.selected.is_none());
+
+        // Hiding/deleting `directory` while another branch has `nested` must reset to root.
+        tree.set_root(disk_root());
+        tree.navigate_to("nested");
+        let moved_without_parent = Arc::new(Node {
+            children: vec![Node {
+                children: vec![Node {
+                    children: vec![leaf("file", 50)],
+                    ..leaf("nested", 50)
+                }],
+                ..leaf("sibling", 50)
+            }],
+            ..leaf(r"C:\", 50)
+        });
+        tree.update_root(moved_without_parent);
+        assert!(tree.path.is_empty());
+
+        // Moving or removing only the selected item clears selection while keeping the path.
+        tree.set_root(disk_root());
+        tree.navigate_to("nested");
+        tree.selected = Some("file".into());
+        let selected_moved = Arc::new(Node {
+            children: vec![
+                Node {
+                    children: vec![Node {
+                        children: vec![leaf("other", 50)],
+                        ..leaf("nested", 50)
+                    }],
+                    ..leaf("directory", 50)
+                },
+                Node {
+                    children: vec![leaf("file", 50)],
+                    ..leaf("sibling", 50)
+                },
+            ],
+            ..leaf(r"C:\", 100)
+        });
+        tree.update_root(selected_moved);
+        assert_eq!(tree.path, ["directory", "nested"]);
+        assert!(tree.selected.is_none());
+    }
+
+    #[test]
+    fn double_click_follows_primitive_parent_chain_and_ignores_leaves() {
+        let context = egui::Context::default();
+        let mut tree = NestedTreemap::new(context.clone());
+        let (sender, requests) = mpsc::channel();
+        tree.sender = sender;
+        let (_results, receiver) = mpsc::channel();
+        tree.receiver = receiver;
+        tree.set_root(disk_root());
+        let _ = draw_tree(&mut tree, &context, Vec::new());
+        while requests.try_recv().is_ok() {}
+        let position = tree.bounds.center();
+        let box_rect = Rect {
+            x: position.x - 50.0,
+            y: position.y - 50.0,
+            width: 100.0,
+            height: 100.0,
+        };
+        tree.primitives = Arc::new(vec![
+            Primitive {
+                id: Some(r"C:\".into()),
+                parent_id: None,
+                label: r"C:\".into(),
+                bytes: 100,
+                rect: box_rect,
+                depth: 0,
+                kind: PrimitiveKind::Container,
+            },
+            Primitive {
+                id: Some("directory".into()),
+                parent_id: Some(r"C:\".into()),
+                label: "directory".into(),
+                bytes: 50,
+                rect: box_rect,
+                depth: 1,
+                kind: PrimitiveKind::Container,
+            },
+            Primitive {
+                id: Some("nested".into()),
+                parent_id: Some("directory".into()),
+                label: "nested".into(),
+                bytes: 50,
+                rect: box_rect,
+                depth: 2,
+                kind: PrimitiveKind::Container,
+            },
+        ]);
+        for pressed in [true, false, true, false] {
+            let _ = draw_tree(
+                &mut tree,
+                &context,
+                vec![
+                    egui::Event::PointerMoved(position),
+                    egui::Event::PointerButton {
+                        pos: position,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert_eq!(tree.path, ["directory", "nested"]);
+        let _ = draw_tree(&mut tree, &context, Vec::new());
+        let Job::Layout { request, path } = requests.try_recv().expect("drilled layout job") else {
+            panic!("expected layout job");
+        };
+        assert_eq!(path, ["directory", "nested"]);
+        assert_eq!(request.subpath.as_deref(), Some("nested"));
+
+        // Double-clicking a leaf primitive does not change the current path.
+        let leaf_context = egui::Context::default();
+        let _ = draw_tree(&mut tree, &leaf_context, Vec::new());
+        let leaf_pos = tree.bounds.center();
+        let leaf_rect = Rect {
+            x: leaf_pos.x - 50.0,
+            y: leaf_pos.y - 50.0,
+            width: 100.0,
+            height: 100.0,
+        };
+        tree.primitives = Arc::new(vec![
+            Primitive {
+                id: Some("nested".into()),
+                parent_id: None,
+                label: "nested".into(),
+                bytes: 50,
+                rect: leaf_rect,
+                depth: 0,
+                kind: PrimitiveKind::Container,
+            },
+            Primitive {
+                id: Some("file".into()),
+                parent_id: Some("nested".into()),
+                label: "file".into(),
+                bytes: 50,
+                rect: leaf_rect,
+                depth: 1,
+                kind: PrimitiveKind::Leaf,
+            },
+        ]);
+        let mut leaf_events = Vec::new();
+        for pressed in [true, false, true, false] {
+            let (_, emitted) = draw_tree(
+                &mut tree,
+                &leaf_context,
+                vec![
+                    egui::Event::PointerMoved(leaf_pos),
+                    egui::Event::PointerButton {
+                        pos: leaf_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            leaf_events.extend(emitted);
+        }
+        assert!(
+            leaf_events
+                .iter()
+                .any(|event| matches!(event, TreemapEvent::Drill(id) if id == "file"))
+        );
+        assert_eq!(tree.path, ["directory", "nested"]);
+    }
+
+    #[test]
+    fn replaced_disk_roots_retire_without_losing_the_next_layout() {
+        let context = egui::Context::default();
+        let mut tree = NestedTreemap::new(context.clone());
+        tree.configure_disk(&Default::default());
+        let first = disk_root();
+        let weak = Arc::downgrade(&first);
+        tree.set_root(first);
+        tree.set_root(disk_root());
+        let _ = draw_tree(&mut tree, &context, Vec::new());
+        let (_, blocks) = tree
+            .receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert!(!blocks.is_empty());
+        assert!(weak.upgrade().is_none());
     }
 }

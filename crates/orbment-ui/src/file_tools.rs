@@ -15,11 +15,13 @@ use orbment_core::{config::DiskAnalyzerConfig, i18n::tr};
 use std::{
     rc::Rc,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 #[derive(Clone, Debug)]
 pub enum FileToolsAction {
     Analyze { target: String, filter: String },
+    FilterDisk { target: String, filter: String },
     Duplicates,
     QueryLocks { path: String },
     TerminateLock { lock: FileLock },
@@ -85,6 +87,14 @@ fn emit(events: &mut Vec<SettingsEvent>, action: FileToolsAction) {
     events.push(SettingsEvent::FileTools(action));
 }
 
+const DISK_FILTER_DEBOUNCE: Duration = Duration::from_millis(120);
+
+struct PendingDiskFilter {
+    target: String,
+    filter: String,
+    due_at: f64,
+}
+
 pub(crate) struct DiskPanel {
     pub page: String,
     state: SharedFileToolsState,
@@ -94,6 +104,7 @@ pub(crate) struct DiskPanel {
     last_target: String,
     selected_file: Option<String>,
     filter: String,
+    pending_filter: Option<PendingDiskFilter>,
     lock_path: String,
     confirmation: Option<FileToolsAction>,
     config: DiskAnalyzerConfig,
@@ -116,6 +127,7 @@ impl DiskPanel {
             last_target: String::new(),
             selected_file: None,
             filter: String::new(),
+            pending_filter: None,
             lock_path: String::new(),
             confirmation: None,
             config,
@@ -133,8 +145,42 @@ impl DiskPanel {
             self.tree.set_root(report.treemap.clone());
             self.last_target = report.target.clone();
             self.selected_file = None;
+            self.pending_filter = None;
         } else {
             self.tree.update_root(report.treemap.clone());
+        }
+    }
+    fn flush_pending_filter(
+        &mut self,
+        ui: &egui::Ui,
+        report: Option<&SharedDiskReport>,
+        immediate: bool,
+        events: &mut Vec<SettingsEvent>,
+    ) {
+        let Some(report) = report else {
+            self.pending_filter = None;
+            return;
+        };
+        let Some(pending) = self.pending_filter.take() else {
+            return;
+        };
+        if pending.target != report.target {
+            return;
+        }
+        let now = ui.input(|input| input.time);
+        if immediate || now >= pending.due_at {
+            emit(
+                events,
+                FileToolsAction::FilterDisk {
+                    target: pending.target,
+                    filter: pending.filter,
+                },
+            );
+        } else {
+            let remaining = (pending.due_at - now).clamp(0.0, DISK_FILTER_DEBOUNCE.as_secs_f64());
+            self.pending_filter = Some(pending);
+            ui.ctx()
+                .request_repaint_after(Duration::from_secs_f64(remaining));
         }
     }
     pub fn sync_config(&mut self, config: DiskAnalyzerConfig) {
@@ -159,6 +205,8 @@ impl DiskPanel {
         if self.revision != Some(state.disk_revision) {
             if let Some(report) = &state.disk {
                 self.update_report(report);
+            } else {
+                self.pending_filter = None;
             }
             self.revision = Some(state.disk_revision);
         }
@@ -168,12 +216,14 @@ impl DiskPanel {
             });
         }
         if let Some(action) = self.confirmation.clone() {
+            self.flush_pending_filter(ui, state.disk.as_ref(), true, events);
             theme::page_content_frame().show(ui, |ui| {
                 confirm(ui, &action, &mut self.confirmation, events);
             });
             return;
         }
         if self.page == "file_unlock" {
+            self.flush_pending_filter(ui, state.disk.as_ref(), true, events);
             theme::page_content_frame().show(ui, |ui| {
                 lock_toolbar(ui, &mut self.lock_path, state.busy, events);
             });
@@ -207,6 +257,7 @@ impl DiskPanel {
                             )
                             .clicked()
                         {
+                            self.pending_filter = None;
                             emit(
                                 events,
                                 FileToolsAction::Analyze {
@@ -238,6 +289,7 @@ impl DiskPanel {
         });
         ui.add_space(2.0);
         let Some(report) = &state.disk else {
+            self.pending_filter = None;
             theme::page_content_frame().show(ui, |ui| {
                 theme::callout(ui, Tone::Info, tr("file_tools.scan_hint"));
             });
@@ -253,13 +305,12 @@ impl DiskPanel {
                     match event {
                         TreemapEvent::Filter(filter) => {
                             self.filter = filter;
-                            emit(
-                                events,
-                                FileToolsAction::Analyze {
-                                    target: report.target.clone(),
-                                    filter: self.filter.clone(),
-                                },
-                            );
+                            self.pending_filter = Some(PendingDiskFilter {
+                                target: report.target.clone(),
+                                filter: self.filter.clone(),
+                                due_at: ui.input(|input| input.time)
+                                    + DISK_FILTER_DEBOUNCE.as_secs_f64(),
+                            });
                         }
                         TreemapEvent::FileAction(action) => self.dispatch(action, events),
                         _ => {}
@@ -429,6 +480,7 @@ impl DiskPanel {
                     });
             }
         }
+        self.flush_pending_filter(ui, Some(report), self.page != "disk_analysis", events);
     }
     fn size(&self, value: u64) -> String {
         crate::treemap::display_bytes(value, &self.config.display_unit)
@@ -2491,5 +2543,266 @@ mod tests {
             &"İstanbul_report.txt"[unicode_spans[0].0..unicode_spans[0].1],
             "report"
         );
+    }
+
+    fn sample_disk_report(target: &str) -> SharedDiskReport {
+        SharedDiskReport {
+            target: target.into(),
+            treemap: Arc::new(Node {
+                id: target.into(),
+                label: target.into(),
+                bytes: 4096,
+                children: Vec::new(),
+            }),
+            top_files: Vec::new(),
+            extensions: Vec::new(),
+            logical_size: 4096,
+            allocated_size: 4096,
+            file_count: 1,
+            directory_count: 1,
+        }
+    }
+
+    fn run_disk_frame(
+        context: &egui::Context,
+        panel: &mut DiskPanel,
+        time: f64,
+        input_events: Vec<egui::Event>,
+    ) -> (Vec<SettingsEvent>, egui::FullOutput) {
+        let mut events = Vec::new();
+        let output = context.run(
+            egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 680.0),
+                )),
+                events: input_events,
+                ..Default::default()
+            },
+            |context| {
+                egui::CentralPanel::default().show(context, |ui| {
+                    panel.draw(ui, &mut events);
+                });
+            },
+        );
+        (events, output)
+    }
+
+    fn text_center(output: &egui::FullOutput, needle: &str) -> egui::Pos2 {
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| {
+                let egui::Shape::Text(text) = &clipped.shape else {
+                    return None;
+                };
+                (text.galley.text() == needle)
+                    .then(|| egui::Rect::from_min_size(text.pos, text.galley.size()).center())
+            })
+            .unwrap_or_else(|| panic!("expected UI text {needle:?}"))
+    }
+
+    fn click_point(
+        context: &egui::Context,
+        panel: &mut DiskPanel,
+        time: f64,
+        position: egui::Pos2,
+    ) -> Vec<SettingsEvent> {
+        let mut events = Vec::new();
+        for (step, pressed) in [true, false].into_iter().enumerate() {
+            let (frame_events, _) = run_disk_frame(
+                context,
+                panel,
+                time + step as f64 * 0.005,
+                vec![
+                    egui::Event::PointerMoved(position),
+                    egui::Event::PointerButton {
+                        pos: position,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            events.extend(frame_events);
+        }
+        events
+    }
+
+    #[test]
+    fn rapid_disk_filter_typing_coalesces_requests_and_wakes_for_last_character() {
+        let state = Arc::new(Mutex::new(FileToolsState {
+            disk: Some(sample_disk_report(r"C:\work")),
+            disk_revision: 1,
+            ..Default::default()
+        }));
+        let context = egui::Context::default();
+        let mut panel = DiskPanel::new("disk_analysis", state, Default::default(), context.clone());
+
+        let (events, initial) = run_disk_frame(&context, &mut panel, 0.0, Vec::new());
+        assert!(events.is_empty());
+        let filter_pos = text_center(&initial, &tr("file_tools.filter"));
+        assert!(click_point(&context, &mut panel, 0.01, filter_pos).is_empty());
+
+        for (time, ch) in [(0.02, "m"), (0.08, "p"), (0.13, "4")] {
+            let (events, output) = run_disk_frame(
+                &context,
+                &mut panel,
+                time,
+                vec![egui::Event::Text(ch.into())],
+            );
+            assert!(events.is_empty());
+            let delay = output
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .unwrap()
+                .repaint_delay;
+            assert!(delay <= DISK_FILTER_DEBOUNCE);
+        }
+
+        // An intermediate repaint before the deadline must re-arm the remaining wakeup delay.
+        let (events, mid_output) = run_disk_frame(&context, &mut panel, 0.19, Vec::new());
+        assert!(events.is_empty());
+        let remaining = mid_output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .unwrap()
+            .repaint_delay;
+        assert!(remaining <= Duration::from_millis(65));
+
+        let (events, _) = run_disk_frame(&context, &mut panel, 0.26, Vec::new());
+        assert!(matches!(
+            events.as_slice(),
+            [SettingsEvent::FileTools(FileToolsAction::FilterDisk { target, filter })]
+                if target == r"C:\work" && filter == "mp4"
+        ));
+
+        let (after, _) = run_disk_frame(&context, &mut panel, 0.40, Vec::new());
+        assert!(after.is_empty());
+    }
+
+    #[test]
+    fn switching_disk_pages_flushes_pending_filter_immediately() {
+        let state = Arc::new(Mutex::new(FileToolsState {
+            disk: Some(sample_disk_report(r"C:\work")),
+            disk_revision: 1,
+            ..Default::default()
+        }));
+        let context = egui::Context::default();
+        let mut panel = DiskPanel::new("disk_analysis", state, Default::default(), context.clone());
+
+        let (_, initial) = run_disk_frame(&context, &mut panel, 0.0, Vec::new());
+        let filter_pos = text_center(&initial, &tr("file_tools.filter"));
+        click_point(&context, &mut panel, 0.01, filter_pos);
+
+        let (events, _) = run_disk_frame(
+            &context,
+            &mut panel,
+            0.02,
+            vec![egui::Event::Text("log".into())],
+        );
+        assert!(events.is_empty());
+        assert!(panel.pending_filter.is_some());
+
+        panel.set_page("disk_top_files");
+        let (events, _) = run_disk_frame(&context, &mut panel, 0.05, Vec::new());
+        assert!(matches!(
+            events.as_slice(),
+            [SettingsEvent::FileTools(FileToolsAction::FilterDisk { target, filter })]
+                if target == r"C:\work" && filter == "log"
+        ));
+        assert!(panel.pending_filter.is_none());
+
+        let unlock_state = Arc::new(Mutex::new(FileToolsState {
+            disk: Some(sample_disk_report(r"C:\work")),
+            disk_revision: 1,
+            ..Default::default()
+        }));
+        let unlock_context = egui::Context::default();
+        let mut unlock_panel = DiskPanel::new(
+            "disk_analysis",
+            unlock_state,
+            Default::default(),
+            unlock_context.clone(),
+        );
+        let (_, unlock_initial) =
+            run_disk_frame(&unlock_context, &mut unlock_panel, 0.0, Vec::new());
+        let unlock_filter_pos = text_center(&unlock_initial, &tr("file_tools.filter"));
+        click_point(&unlock_context, &mut unlock_panel, 0.01, unlock_filter_pos);
+        let (events, _) = run_disk_frame(
+            &unlock_context,
+            &mut unlock_panel,
+            0.02,
+            vec![egui::Event::Text("tmp".into())],
+        );
+        assert!(events.is_empty());
+        unlock_panel.set_page("file_unlock");
+        let (events, _) = run_disk_frame(&unlock_context, &mut unlock_panel, 0.05, Vec::new());
+        assert!(matches!(
+            events.as_slice(),
+            [SettingsEvent::FileTools(FileToolsAction::FilterDisk { target, filter })]
+                if target == r"C:\work" && filter == "tmp"
+        ));
+    }
+
+    #[test]
+    fn manual_scan_emits_analyze_and_cancels_pending_debounced_filter() {
+        let state = Arc::new(Mutex::new(FileToolsState {
+            disk: Some(sample_disk_report(r"C:\work")),
+            disk_revision: 1,
+            ..Default::default()
+        }));
+        let context = egui::Context::default();
+        let mut panel = DiskPanel::new(
+            "disk_analysis",
+            state.clone(),
+            Default::default(),
+            context.clone(),
+        );
+
+        let (_, initial) = run_disk_frame(&context, &mut panel, 0.0, Vec::new());
+        let filter_pos = text_center(&initial, &tr("file_tools.filter"));
+        let scan_pos = text_center(&initial, &tr("file_tools.start_scan"));
+        click_point(&context, &mut panel, 0.01, filter_pos);
+
+        let (events, _) = run_disk_frame(
+            &context,
+            &mut panel,
+            0.02,
+            vec![egui::Event::Text("rs".into())],
+        );
+        assert!(events.is_empty());
+        assert!(panel.pending_filter.is_some());
+
+        let events = click_point(&context, &mut panel, 0.05, scan_pos);
+        assert!(matches!(
+            events.as_slice(),
+            [SettingsEvent::FileTools(FileToolsAction::Analyze { target, filter })]
+                if target == r"C:\work" && filter == "rs"
+        ));
+        assert!(panel.pending_filter.is_none());
+
+        let (later, _) = run_disk_frame(&context, &mut panel, 0.30, Vec::new());
+        assert!(later.is_empty());
+
+        // Switching the active report to a new target drops any pending filter for the old one.
+        click_point(&context, &mut panel, 0.31, filter_pos);
+        let (events, _) = run_disk_frame(
+            &context,
+            &mut panel,
+            0.32,
+            vec![egui::Event::Text("x".into())],
+        );
+        assert!(events.is_empty());
+        assert!(panel.pending_filter.is_some());
+        {
+            let mut guard = state.lock().unwrap();
+            guard.disk = Some(sample_disk_report(r"D:\other"));
+            guard.disk_revision += 1;
+        }
+        let (events, _) = run_disk_frame(&context, &mut panel, 0.50, Vec::new());
+        assert!(events.is_empty());
+        assert!(panel.pending_filter.is_none());
     }
 }

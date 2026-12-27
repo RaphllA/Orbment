@@ -13,7 +13,7 @@ use orbment_ui::{FileToolsAction, FileToolsState, SharedFileToolsState, wake};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -65,12 +65,20 @@ enum Work {
     Shutdown,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiskQueueEvent {
+    Filter,
+    Supersede,
+    Barrier,
+}
+
 #[derive(Default)]
 struct QueueState {
     accepting: bool,
     queued: usize,
     idle: bool,
     search_events: usize,
+    disk_events: VecDeque<DiskQueueEvent>,
 }
 
 fn supersedes_search(action: &FileToolsAction) -> bool {
@@ -80,6 +88,27 @@ fn supersedes_search(action: &FileToolsAction) -> bool {
             | FileToolsAction::SearchOpened
             | FileToolsAction::SearchClosed
     )
+}
+
+fn disk_queue_event(action: &FileToolsAction) -> Option<DiskQueueEvent> {
+    match action {
+        FileToolsAction::FilterDisk { .. } => Some(DiskQueueEvent::Filter),
+        FileToolsAction::Analyze { .. }
+        | FileToolsAction::DiskOpened
+        | FileToolsAction::DiskClosed => Some(DiskQueueEvent::Supersede),
+        FileToolsAction::Duplicates => Some(DiskQueueEvent::Barrier),
+        _ => None,
+    }
+}
+
+fn normalized_disk_target(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('/', "\\");
+    let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    text.trim_end_matches('\\').to_lowercase()
+}
+
+fn same_disk_target(left: &Path, right: &Path) -> bool {
+    normalized_disk_target(left) == normalized_disk_target(right)
 }
 
 pub fn is_request(action: &str) -> bool {
@@ -206,7 +235,12 @@ impl FileTools {
                                 Work::Configure(_, _) | Work::Shutdown => {}
                             }
                         }
-                        worker.queue.lock().unwrap().queued = 0;
+                        {
+                            let mut queue = worker.queue.lock().unwrap();
+                            queue.queued = 0;
+                            queue.search_events = 0;
+                            queue.disk_events.clear();
+                        }
                         if accepting {
                             worker.publish_status(Some(format!("{error:#}")));
                             worker.finish(Err(anyhow!("{error:#}")));
@@ -263,12 +297,19 @@ impl FileTools {
             return Err(Box::new(work));
         }
         let search_event = matches!(&work, Work::Ui(action) if supersedes_search(action));
+        let disk_event = match &work {
+            Work::Ui(action) => disk_queue_event(action),
+            _ => None,
+        };
         self.sender
             .as_ref()
             .unwrap()
             .send(work)
             .map_err(|error| Box::new(error.0))?;
         queue.search_events += usize::from(search_event);
+        if let Some(event) = disk_event {
+            queue.disk_events.push_back(event);
+        }
         queue.queued += 1;
         queue.idle = false;
         Ok(())
@@ -653,15 +694,7 @@ impl Worker {
                     }
                     self.publish_status(None);
                 }
-                Work::Ui(action) => {
-                    if supersedes_search(&action) {
-                        self.queue.lock().unwrap().search_events -= 1;
-                    }
-                    let result = self.ui(&database, action);
-                    self.pending.fetch_sub(1, Ordering::AcqRel);
-                    self.publish_status(None);
-                    self.finish(result);
-                }
+                Work::Ui(action) => self.process_ui(&database, action),
             }
             {
                 let mut queue = self.queue.lock().unwrap();
@@ -684,8 +717,31 @@ impl Worker {
         Ok(())
     }
 
+    fn process_ui(&mut self, database: &rusqlite::Connection, action: FileToolsAction) {
+        let search_event = supersedes_search(&action);
+        let disk_event = disk_queue_event(&action);
+        if search_event || disk_event.is_some() {
+            let mut queue = self.queue.lock().unwrap();
+            if search_event {
+                queue.search_events -= 1;
+            }
+            if disk_event.is_some() {
+                let popped = queue.disk_events.pop_front();
+                debug_assert_eq!(popped, disk_event);
+            }
+        }
+        let result = self.ui(database, action);
+        self.pending.fetch_sub(1, Ordering::AcqRel);
+        self.publish_status(None);
+        self.finish(result);
+    }
+
     fn refresh_analysis(&mut self) -> Option<Result<()>> {
-        if !self.disk_open || !self.disk.enabled || !self.analysis_config_dirty {
+        if !self.disk_open
+            || !self.disk.enabled
+            || !self.analysis_config_dirty
+            || self.disk_filter_superseded()
+        {
             return None;
         }
         let (target, filter) = self.analysis.clone()?;
@@ -746,6 +802,13 @@ impl Worker {
 
     fn has_pending_search_events(&self) -> bool {
         self.queue.lock().unwrap().search_events != 0
+    }
+
+    fn disk_filter_superseded(&self) -> bool {
+        matches!(
+            self.queue.lock().unwrap().disk_events.front(),
+            Some(DiskQueueEvent::Filter | DiskQueueEvent::Supersede)
+        )
     }
 
     fn search_builtin_cached(
@@ -831,18 +894,67 @@ impl Worker {
             .unwrap_or_default())
     }
 
-    fn analyze(&mut self, target: &Path, filter: &str, refresh: bool) -> Result<()> {
+    fn build_disk_report(
+        &mut self,
+        target: &Path,
+        filter: &str,
+        refresh: bool,
+    ) -> Result<disk::DiskReport> {
         ensure!(self.disk.enabled, "{}", tr("file_tools.error.disabled"));
         let config = self.disk.clone();
-        let report = self.with_tree(Some(target), refresh, |tree| {
+        self.with_tree(Some(target), refresh, |tree| {
             disk::analyze(tree, target, &config, filter).map_err(anyhow::Error::msg)
-        })?;
+        })
+    }
+
+    fn commit_disk_report(&mut self, report: disk::DiskReport, clear_error: bool) {
         self.analysis_revision = Some(self.engine.revision());
         self.analysis_config_dirty = false;
+        let report = report.into();
         let mut state = self.state.lock().unwrap();
-        state.disk = Some(report.into());
+        let old = state.disk.replace(report);
         state.disk_revision = state.disk_revision.wrapping_add(1);
+        if clear_error {
+            state.error = None;
+        }
+        // The previous tree may own millions of strings. Drop it outside the UI lock.
+        drop(state);
+        drop(old);
+    }
+
+    fn analyze(&mut self, target: &Path, filter: &str, refresh: bool) -> Result<()> {
+        let report = self.build_disk_report(target, filter, refresh)?;
+        self.commit_disk_report(report, false);
         Ok(())
+    }
+
+    fn publish_ui_disk_filter(
+        &mut self,
+        target: PathBuf,
+        filter: String,
+        report: Result<disk::DiskReport>,
+    ) -> Result<()> {
+        if self.disk_filter_superseded() {
+            return Ok(());
+        }
+        let report = report?;
+        self.analysis = Some((target, filter));
+        self.commit_disk_report(report, true);
+        Ok(())
+    }
+
+    fn filter_disk_ui(&mut self, target: String, filter: String) -> Result<()> {
+        if self.disk_filter_superseded() {
+            return Ok(());
+        }
+        let target = checked_path(&target)?;
+        if let Some((active_target, _)) = &self.analysis
+            && !same_disk_target(active_target, &target)
+        {
+            return Ok(());
+        }
+        let report = self.build_disk_report(&target, &filter, false);
+        self.publish_ui_disk_filter(target, filter, report)
     }
 
     fn execute(
@@ -968,6 +1080,7 @@ impl Worker {
                 self.sync_refs()?;
                 if self.disk.enabled
                     && self.analysis_revision.is_none()
+                    && !self.disk_filter_superseded()
                     && let Some((target, filter)) = self.analysis.clone()
                 {
                     self.analyze(&target, &filter, false)?;
@@ -975,12 +1088,12 @@ impl Worker {
             }
             FileToolsAction::DiskClosed => {
                 self.disk_open = false;
-                {
+                let old = {
                     let mut state = self.state.lock().unwrap();
-                    state.disk = None;
-                    state.duplicates = Vec::new();
                     state.disk_revision = state.disk_revision.wrapping_add(1);
-                }
+                    (state.disk.take(), std::mem::take(&mut state.duplicates))
+                };
+                drop(old);
                 self.analysis_revision = None;
                 self.sync_refs()?;
             }
@@ -990,6 +1103,9 @@ impl Worker {
                 self.analyze(&target, &filter, true)?;
                 self.analysis = Some((target, filter));
                 self.state.lock().unwrap().duplicates.clear();
+            }
+            FileToolsAction::FilterDisk { target, filter } => {
+                self.filter_disk_ui(target, filter)?;
             }
             FileToolsAction::Duplicates => {
                 ensure!(self.disk.enabled, "{}", tr("file_tools.error.disabled"));
@@ -1803,5 +1919,275 @@ mod tests {
         assert!(cache.entries.iter().all(|entry| entry.key.revision == 8));
         cache.clear();
         assert!(cache.entries.is_empty());
+    }
+
+    fn sample_report(target: &str) -> disk::DiskReport {
+        disk::DiskReport {
+            target: target.into(),
+            treemap: orbment_analyzer::treemap::Node {
+                id: target.into(),
+                label: target.into(),
+                bytes: 4096,
+                children: Vec::new(),
+            },
+            top_files: Vec::new(),
+            extensions: Vec::new(),
+            logical_size: 4096,
+            allocated_size: 4096,
+            file_count: 1,
+            directory_count: 1,
+        }
+    }
+
+    #[test]
+    fn disk_queue_classification_preserves_barriers_and_search_isolation() {
+        assert_eq!(
+            disk_queue_event(&FileToolsAction::FilterDisk {
+                target: r"C:\".into(),
+                filter: "mp4".into(),
+            }),
+            Some(DiskQueueEvent::Filter)
+        );
+        for action in [
+            FileToolsAction::Analyze {
+                target: r"C:\".into(),
+                filter: String::new(),
+            },
+            FileToolsAction::DiskOpened,
+            FileToolsAction::DiskClosed,
+        ] {
+            assert_eq!(disk_queue_event(&action), Some(DiskQueueEvent::Supersede));
+        }
+        assert_eq!(
+            disk_queue_event(&FileToolsAction::Duplicates),
+            Some(DiskQueueEvent::Barrier)
+        );
+        for action in [
+            FileToolsAction::Search {
+                query: "mp4".into(),
+            },
+            FileToolsAction::Open {
+                path: r"C:\a.txt".into(),
+            },
+            FileToolsAction::Recycle {
+                path: r"C:\a.txt".into(),
+            },
+        ] {
+            assert_eq!(disk_queue_event(&action), None);
+        }
+        assert!(!supersedes_search(&FileToolsAction::FilterDisk {
+            target: r"C:\".into(),
+            filter: "mp4".into(),
+        }));
+    }
+
+    #[test]
+    fn rapid_disk_filters_skip_superseded_reads_and_keep_queue_and_busy_accurate() {
+        let mut tools = FileTools::new(
+            PathBuf::new(),
+            FileSearchConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            DiskAnalyzerConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            HWND::default(),
+        )
+        .unwrap();
+        let (sender, receiver) = mpsc::channel();
+        tools.sender = Some(sender);
+        tools.queue.lock().unwrap().accepting = true;
+
+        let mut worker = test_worker();
+        worker.disk.enabled = false;
+        worker.state = tools.state.clone();
+        worker.pending = tools.pending.clone();
+        worker.queue = tools.queue.clone();
+        worker.analysis = Some((PathBuf::from(r"C:\work"), String::new()));
+
+        for filter in ["m", "mp", "mp4"] {
+            tools
+                .action(FileToolsAction::FilterDisk {
+                    target: r"C:\work".into(),
+                    filter: filter.into(),
+                })
+                .unwrap();
+        }
+        assert_eq!(tools.pending.load(Ordering::Acquire), 3);
+        assert_eq!(tools.queue.lock().unwrap().queued, 3);
+        assert_eq!(tools.queue.lock().unwrap().disk_events.len(), 3);
+        assert!(tools.state.lock().unwrap().busy);
+
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        for index in 0..3 {
+            let Work::Ui(action) = receiver.recv().unwrap() else {
+                panic!("expected queued UI action");
+            };
+            worker.process_ui(&db, action);
+            tools.queue.lock().unwrap().queued -= 1;
+            let state = tools.state.lock().unwrap();
+            if index < 2 {
+                assert!(state.busy);
+                assert!(state.error.is_none());
+            } else {
+                // Only the final filter executes and surfaces the disabled error.
+                assert!(!state.busy);
+                assert!(state.error.is_some());
+            }
+        }
+        assert_eq!(tools.pending.load(Ordering::Acquire), 0);
+        assert_eq!(tools.queue.lock().unwrap().queued, 0);
+        assert!(tools.queue.lock().unwrap().disk_events.is_empty());
+    }
+
+    #[test]
+    fn manual_scan_lifecycle_and_barriers_are_never_skipped_or_reordered() {
+        let mut worker = test_worker();
+        worker.disk.enabled = false;
+        worker.analysis = Some((PathBuf::from(r"C:\work"), String::new()));
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+
+        // Filter before manual scan is skipped; manual scan still runs even if a filter follows.
+        worker.queue.lock().unwrap().disk_events =
+            VecDeque::from([DiskQueueEvent::Supersede, DiskQueueEvent::Filter]);
+        assert!(
+            worker
+                .ui(
+                    &db,
+                    FileToolsAction::FilterDisk {
+                        target: r"C:\work".into(),
+                        filter: "old".into(),
+                    },
+                )
+                .is_ok()
+        );
+        worker.queue.lock().unwrap().disk_events.pop_front();
+        assert!(
+            worker
+                .ui(
+                    &db,
+                    FileToolsAction::Analyze {
+                        target: r"C:\work".into(),
+                        filter: "manual".into(),
+                    },
+                )
+                .is_err()
+        );
+
+        // A filter preceding Duplicates must not be skipped across the barrier.
+        worker.queue.lock().unwrap().disk_events =
+            VecDeque::from([DiskQueueEvent::Barrier, DiskQueueEvent::Filter]);
+        assert!(!worker.disk_filter_superseded());
+        assert!(
+            worker
+                .ui(
+                    &db,
+                    FileToolsAction::FilterDisk {
+                        target: r"C:\work".into(),
+                        filter: "before-dup".into(),
+                    },
+                )
+                .is_err()
+        );
+
+        // Two consecutive filters before Duplicates skip only the first.
+        worker.queue.lock().unwrap().disk_events =
+            VecDeque::from([DiskQueueEvent::Filter, DiskQueueEvent::Barrier]);
+        assert!(worker.disk_filter_superseded());
+
+        // Lifecycle actions always run in order; open skips auto-analyze when superseded.
+        worker.disk.enabled = true;
+        worker.state.lock().unwrap().disk = Some(sample_report(r"C:\work").into());
+        worker.queue.lock().unwrap().disk_events = VecDeque::from([DiskQueueEvent::Supersede]);
+        worker.ui(&db, FileToolsAction::DiskClosed).unwrap();
+        assert!(!worker.disk_open);
+        assert!(worker.state.lock().unwrap().disk.is_none());
+        assert!(worker.analysis_revision.is_none());
+
+        worker.queue.lock().unwrap().disk_events = VecDeque::from([DiskQueueEvent::Filter]);
+        worker.ui(&db, FileToolsAction::DiskOpened).unwrap();
+        assert!(worker.disk_open);
+        assert!(worker.state.lock().unwrap().disk.is_none());
+    }
+
+    #[test]
+    fn stale_disk_filter_results_and_target_mismatch_do_not_overwrite_newer_state() {
+        let mut worker = test_worker();
+        worker.analysis = Some((PathBuf::from(r"C:\active"), "keep".into()));
+        worker.state.lock().unwrap().disk = Some(sample_report(r"C:\active").into());
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+
+        // Queued newer disk action suppresses both stale reports and stale failures.
+        for event in [DiskQueueEvent::Filter, DiskQueueEvent::Supersede] {
+            worker.queue.lock().unwrap().disk_events = VecDeque::from([event]);
+            worker
+                .publish_ui_disk_filter(
+                    PathBuf::from(r"C:\active"),
+                    "stale".into(),
+                    Ok(sample_report(r"C:\stale")),
+                )
+                .unwrap();
+            worker
+                .publish_ui_disk_filter(
+                    PathBuf::from(r"C:\active"),
+                    "stale".into(),
+                    Err(anyhow!("stale failure")),
+                )
+                .unwrap();
+            assert_eq!(worker.analysis.as_ref().unwrap().1, "keep");
+            let state = worker.state.lock().unwrap();
+            assert_eq!(state.disk.as_ref().unwrap().target, r"C:\active");
+            assert_eq!(state.disk_revision, 42);
+            assert!(state.error.is_none());
+        }
+
+        // A filter targeting a previous scan target is ignored after target switching.
+        worker.queue.lock().unwrap().disk_events.clear();
+        worker
+            .ui(
+                &db,
+                FileToolsAction::FilterDisk {
+                    target: r"D:\previous".into(),
+                    filter: "old".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            worker.analysis.as_ref().unwrap().0,
+            PathBuf::from(r"C:\active")
+        );
+        assert_eq!(worker.state.lock().unwrap().disk_revision, 42);
+
+        // Unsuperseded updates commit (with path normalization) and real errors still surface.
+        assert!(same_disk_target(
+            Path::new(r"C:\Active\"),
+            Path::new(r"\\?\c:/active")
+        ));
+        worker.state.lock().unwrap().error = Some("previous error".into());
+        worker
+            .publish_ui_disk_filter(
+                PathBuf::from(r"C:\active"),
+                "final".into(),
+                Ok(sample_report(r"C:\active")),
+            )
+            .unwrap();
+        assert_eq!(worker.analysis.as_ref().unwrap().1, "final");
+        {
+            let state = worker.state.lock().unwrap();
+            assert_eq!(state.disk_revision, 43);
+            assert!(state.error.is_none());
+        }
+        assert!(
+            worker
+                .publish_ui_disk_filter(
+                    PathBuf::from(r"C:\active"),
+                    "bad".into(),
+                    Err(anyhow!("invalid filter")),
+                )
+                .is_err()
+        );
+        assert_eq!(worker.analysis.as_ref().unwrap().1, "final");
     }
 }

@@ -163,6 +163,7 @@ impl Query {
         Ok(Self(terms))
     }
 
+    #[cfg(test)]
     pub(crate) fn score(
         &self,
         name: &str,
@@ -180,6 +181,7 @@ impl Query {
         )
     }
 
+    #[cfg(test)]
     fn score_normalized(
         &self,
         name: &str,
@@ -412,6 +414,7 @@ fn parse_time(input: &str) -> Result<Bounds, String> {
     })
 }
 
+#[cfg(test)]
 fn wildcard(pattern: &str, value: &str) -> bool {
     let pattern: Vec<_> = pattern.chars().collect();
     let value: Vec<_> = value.chars().collect();
@@ -876,6 +879,59 @@ fn dir_child_prefix(raw_path: &str) -> String {
         raw_path.to_owned()
     } else {
         format!("{raw_path}\\")
+    }
+}
+
+/// Use the same compiled predicates for the disk view and the search window.
+/// Keep normalization buffers between files and only construct a path when needed.
+pub(crate) struct DiskQuery {
+    query: CompiledQuery,
+    lower: String,
+    chars: Vec<char>,
+}
+
+impl DiskQuery {
+    pub(crate) fn parse(filter: &str) -> Result<Self, String> {
+        Ok(Self {
+            query: CompiledQuery::compile(Query::parse(filter)?, 0, 0),
+            lower: String::new(),
+            chars: Vec::new(),
+        })
+    }
+    pub(crate) fn is_empty(&self) -> bool {
+        self.query.meta_terms.is_empty()
+            && self.query.name_terms.is_empty()
+            && self.query.ext_terms.is_empty()
+            && !self.needs_path()
+    }
+    pub(crate) fn needs_path(&self) -> bool {
+        !self.query.path_terms.is_empty()
+    }
+    pub(crate) fn matches_disk_without_path(
+        &mut self,
+        name: &str,
+        size: u64,
+        modified: i64,
+        directory: bool,
+    ) -> bool {
+        let mut ready = false;
+        self.query.matches_meta(size, modified, directory)
+            && self
+                .query
+                .score_name_and_ext(
+                    name.as_bytes(),
+                    directory,
+                    &mut self.lower,
+                    &mut ready,
+                    &mut self.chars,
+                )
+                .is_some()
+    }
+    pub(crate) fn matches_disk_path_terms(&mut self, path: &str) -> bool {
+        normalize_path_into(path, &mut self.lower);
+        self.query
+            .score_path(&self.lower, &mut self.chars)
+            .is_some()
     }
 }
 
@@ -2846,6 +2902,57 @@ mod tests {
                 .unwrap();
             assert!(interrupted.is_none(), "query={query:?} must stop on cancel");
             assert_eq!(checks, 2, "query={query:?}");
+        }
+    }
+    #[test]
+    fn disk_filters_match_reference_for_paths_ext_and_unicode() {
+        let queries = [
+            "",
+            "ext:rs",
+            "ext:ks",
+            "!ext:rs",
+            "report",
+            "*orb*.rs",
+            "size:>=100 file:",
+            "folder:",
+            r"C:\Docs ext:rs;txt !temp",
+            r"\\server\share *报?.pdf",
+            "οδυσσευς",
+            "i\u{0307}ndex",
+        ];
+        let samples = [
+            ("Report.RS", r"C:\Docs\Report.RS", 256u64, 10i64, false),
+            ("Docs", r"C:\Docs", 0, 10, true),
+            ("temp.rs", r"C:\Docs\temp.rs", 512, 10, false),
+            (".RS", r"C:\Docs\.RS", 16, 10, false),
+            ("temp.\u{212A}s", "C:\\Docs\\temp.\u{212A}s", 200, 10, false),
+            ("ΟΔΥΣΣΕΥΣ.txt", r"C:\Docs\ΟΔΥΣΣΕΥΣ.txt", 64, 10, false),
+            ("\u{0130}ndex.rs", r"C:\Docs\İndex.rs", 128, 10, false),
+            (
+                "年报告.PDF",
+                r"\\?\UNC\Server\Share\年报告.PDF",
+                1024,
+                10,
+                false,
+            ),
+            ("my-orb-file.rs", "C:/docs/my-orb-file.rs", 100, 10, false),
+        ];
+
+        for text in queries {
+            let reference = Query::parse(text).unwrap();
+            let mut query = DiskQuery::parse(text).unwrap();
+            for &(name, path, size, modified, directory) in &samples {
+                let expected = reference
+                    .score(name, path, size, modified, directory)
+                    .is_some();
+                let actual = if query.is_empty() {
+                    true
+                } else {
+                    query.matches_disk_without_path(name, size, modified, directory)
+                        && (!query.needs_path() || query.matches_disk_path_terms(path))
+                };
+                assert_eq!(actual, expected, "query={text:?} path={path:?}");
+            }
         }
     }
 }
