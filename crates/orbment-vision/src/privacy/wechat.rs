@@ -358,7 +358,11 @@ fn is_colon_glyph(
                 }
             }
         }
-        (n > 0).then(|| sx as f64 / n as f64)
+        if n == 0 {
+            None
+        } else {
+            Some(sx as f64 / n as f64)
+        }
     };
     let (Some(cx1), Some(cx2)) = (center_x(t0, t1), center_x(b0, b1)) else {
         return false;
