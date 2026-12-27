@@ -13,6 +13,7 @@ use windows::{
             },
             ProcessStatus::{
                 GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+                PROCESS_MEMORY_COUNTERS_EX2,
             },
             Threading::{
                 GetProcessTimes, IsProcessCritical, OpenProcess, PROCESS_ACCESS_RIGHTS,
@@ -63,6 +64,9 @@ pub struct ProcessInfo {
     pub path: Option<String>,
     pub command_line: Option<String>,
     pub working_set: u64,
+    /// Resident pages unique to this process. Keep the existing IPC shape.
+    #[serde(skip)]
+    pub private_working_set: Option<u64>,
     pub private_bytes: u64,
     pub accessible: bool,
 }
@@ -129,6 +133,28 @@ pub fn kill(identity: ProcessIdentity) -> Result<()> {
     unsafe { TerminateProcess(handle.0, 1) }.context(tr("memory-process-kill"))
 }
 
+fn memory_counters(handle: HANDLE) -> Option<(u64, u64, Option<u64>)> {
+    // EX2 extends EX. Older Windows versions may only fill the EX prefix.
+    // A sentinel distinguishes missing data from a genuine zero-page process.
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX2 {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
+        PrivateWorkingSetSize: usize::MAX,
+        ..Default::default()
+    };
+    let buffer = std::ptr::from_mut(&mut counters).cast::<PROCESS_MEMORY_COUNTERS>();
+    if unsafe { GetProcessMemoryInfo(handle, buffer, counters.cb) }.is_err() {
+        counters.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        unsafe { GetProcessMemoryInfo(handle, buffer, counters.cb) }.ok()?;
+        counters.PrivateWorkingSetSize = usize::MAX;
+    }
+    Some((
+        counters.WorkingSetSize as u64,
+        counters.PrivateUsage as u64,
+        (counters.PrivateWorkingSetSize != usize::MAX)
+            .then_some(counters.PrivateWorkingSetSize as u64),
+    ))
+}
+
 pub fn snapshot() -> Result<Vec<ProcessInfo>> {
     snapshot_with_details(true)
 }
@@ -191,22 +217,10 @@ fn snapshot_with_details(details: bool) -> Result<Vec<ProcessInfo>> {
                 if process.path.is_none() {
                     process.identity = None;
                 }
-                let mut counters = PROCESS_MEMORY_COUNTERS_EX {
-                    cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
-                    ..Default::default()
-                };
-                if unsafe {
-                    GetProcessMemoryInfo(
-                        raw,
-                        (&mut counters as *mut PROCESS_MEMORY_COUNTERS_EX)
-                            .cast::<PROCESS_MEMORY_COUNTERS>(),
-                        size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
-                    )
-                }
-                .is_ok()
-                {
-                    process.working_set = counters.WorkingSetSize as u64;
-                    process.private_bytes = counters.PrivateUsage as u64;
+                if let Some((working, commit, private)) = memory_counters(raw) {
+                    process.working_set = working;
+                    process.private_bytes = commit;
+                    process.private_working_set = private;
                     process.accessible = process.identity.is_some();
                 }
             }

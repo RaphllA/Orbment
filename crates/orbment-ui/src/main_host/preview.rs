@@ -241,7 +241,13 @@ impl SettingsSample {
             }
             Self::Memory | Self::Ports => {
                 let snapshot = memory::snapshot().ok();
-                let residuals = reaper::preview(&MemoryConfig::default().reaper).ok();
+                let residuals = snapshot.as_ref().map(|state| {
+                    reaper::preview_from_processes(
+                        &MemoryConfig::default().reaper,
+                        &state.processes,
+                        std::process::id(),
+                    )
+                });
                 let ports = if matches!(self, Self::Ports) {
                     sample_ports()
                 } else {

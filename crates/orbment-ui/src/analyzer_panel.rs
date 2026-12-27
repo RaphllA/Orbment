@@ -19,7 +19,7 @@ use orbment_core::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     rc::Rc,
     sync::{
         Arc,
@@ -31,6 +31,7 @@ use std::{
 
 enum Job {
     Overview(ReaperConfig),
+    AppIcons(Vec<String>),
     Virtual(ProcessIdentity),
     Ports(Option<u16>, Option<String>),
     Preview(ReaperConfig),
@@ -38,7 +39,8 @@ enum Job {
     Kill(ProcessIdentity),
 }
 enum Reply {
-    Overview(MemorySnapshot, Option<ReapPreview>, Option<String>),
+    Overview(MemorySnapshot, ReapPreview),
+    AppIcons(Vec<(String, Vec<u32>)>),
     Virtual(Node),
     Ports(Vec<PortEntry>),
     Preview(ReapPreview),
@@ -54,7 +56,10 @@ pub(crate) struct AnalyzerPanel {
     config: MemoryConfig,
     tree: NestedTreemap,
     overview: Option<MemorySnapshot>,
-    /// True while the treemap shows one process's virtual memory instead of the system view.
+    // Switching views uses the current snapshot. The grouping is display-only.
+    applications: bool,
+    elevated: bool,
+    /// Keep the source view when opening one process's virtual memory.
     drilled: bool,
     preview: Option<ReapPreview>,
     ports: Vec<PortEntry>,
@@ -90,15 +95,9 @@ impl AnalyzerPanel {
         ports: Vec<PortEntry>,
     ) -> Self {
         let mut panel = Self::spawn(page, config, context);
-        if let Some(snapshot) = &overview {
-            let mut root = memory::memory_tree(snapshot);
-            if let Some(preview) = &preview {
-                mark_residuals(&mut root, preview);
-            }
-            panel.tree.set_root(root);
-        }
         panel.overview = overview;
         panel.preview = preview;
+        panel.show_overview();
         panel.ports = ports;
         panel
     }
@@ -135,6 +134,8 @@ impl AnalyzerPanel {
             page: page.into(),
             config,
             tree: NestedTreemap::new(context),
+            applications: true,
+            elevated: orbment_core::single_instance::is_elevated().unwrap_or(false),
             drilled: false,
             overview: None,
             preview: None,
@@ -190,22 +191,53 @@ impl AnalyzerPanel {
             _ => self.submit(Job::Overview(self.config.reaper.clone())),
         }
     }
+    fn show_overview(&mut self) {
+        let Some(snapshot) = self.overview.as_ref() else {
+            return;
+        };
+        let mut root = if self.applications {
+            orbment_analyzer::memory_treemap::application_tree(snapshot)
+        } else {
+            memory::memory_tree(snapshot)
+        };
+        if self.applications {
+            // Bound shell lookups and only request new paths after a refresh.
+            let processes = process::by_pid(&snapshot.processes);
+            let paths = root
+                .children
+                .iter()
+                .take(64)
+                .filter_map(|app| {
+                    let pid = process_pid(app.id.strip_prefix("family:")?)?;
+                    Some((app.id.clone(), processes.get(&pid)?.path.clone()?))
+                })
+                .collect::<HashMap<_, _>>();
+            let pending = self.tree.app_icon_paths(paths);
+            if !pending.is_empty() {
+                let _ = self.sender.send(Job::AppIcons(pending));
+            }
+        }
+        if self.config.reaper.show_in_treemap
+            && let Some(preview) = &self.preview
+        {
+            mark_residuals(&mut root, preview);
+        }
+        self.tree.set_root(root);
+        self.drilled = false;
+    }
+
     fn receive(&mut self) {
         while let Ok(reply) = self.receiver.try_recv() {
-            self.busy = false;
+            // Icon results do not complete an outstanding refresh or process action.
+            if !matches!(reply, Ok(Reply::AppIcons(_))) {
+                self.busy = false;
+            }
             match reply {
-                Ok(Reply::Overview(snapshot, preview, warning)) => {
-                    let mut root = memory::memory_tree(&snapshot);
-                    if self.config.reaper.show_in_treemap
-                        && let Some(preview) = &preview
-                    {
-                        mark_residuals(&mut root, preview);
-                    }
-                    self.tree.set_root(root);
-                    self.drilled = false;
+                Ok(Reply::AppIcons(images)) => self.tree.accept_app_icons(images),
+                Ok(Reply::Overview(snapshot, preview)) => {
                     self.overview = Some(snapshot);
-                    self.preview = preview;
-                    self.error = warning;
+                    self.preview = Some(preview);
+                    self.show_overview();
                 }
                 Ok(Reply::Virtual(root)) => {
                     self.tree.set_root(root);
@@ -285,6 +317,20 @@ impl AnalyzerPanel {
         ui.horizontal_top(|ui| {
             match &self.overview {
                 Some(snapshot) => {
+                    let (free_label, free, cache) = snapshot.memory_lists.as_ref().map_or(
+                        (
+                            "analyzer.available",
+                            snapshot.physical_available,
+                            snapshot.system_cache,
+                        ),
+                        |lists| {
+                            (
+                                "analyzer.free",
+                                lists.free_bytes,
+                                lists.standby_bytes.saturating_add(lists.modified_bytes),
+                            )
+                        },
+                    );
                     let used = snapshot
                         .physical_total
                         .saturating_sub(snapshot.physical_available);
@@ -297,8 +343,8 @@ impl AnalyzerPanel {
                             "{}% {} · {} {}",
                             snapshot.load_pct,
                             tr("analyzer.used"),
-                            tr("analyzer.available"),
-                            bytes(snapshot.physical_available)
+                            tr(free_label),
+                            bytes(free)
                         ),
                         Some(snapshot.load_pct as f32 / 100.0),
                     );
@@ -313,8 +359,8 @@ impl AnalyzerPanel {
                         ),
                         &format!(
                             "{} {} · {} {}",
-                            tr("analyzer.system_cache"),
-                            bytes(snapshot.system_cache),
+                            tr("analyzer.cache"),
+                            bytes(cache),
                             tr("analyzer.kernel"),
                             bytes(snapshot.kernel_paged + snapshot.kernel_nonpaged)
                         ),
@@ -394,39 +440,80 @@ impl AnalyzerPanel {
     fn draw_memory(&mut self, ui: &mut egui::Ui, events: &mut Vec<SettingsEvent>) {
         self.draw_stats(ui, events);
         ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            ui.label(theme::faint(tr("analyzer.approximate")));
+        ui.horizontal_wrapped(|ui| {
+            if self.drilled {
+                let back = if self.applications {
+                    "analyzer.back_apps"
+                } else {
+                    "analyzer.system_view"
+                };
+                if ui
+                    .add(theme::small_button(tr(back)).icon(IconKind::Back))
+                    .clicked()
+                {
+                    self.show_overview();
+                }
+            } else {
+                ui.add_enabled_ui(!self.busy, |ui| {
+                    if let Some(mode) = theme::segmented_tabs(
+                        ui,
+                        if self.applications { "apps" } else { "system" },
+                        &[
+                            ("apps", None, tr("analyzer.apps_view")),
+                            ("system", None, tr("analyzer.total_view")),
+                        ],
+                    ) {
+                        self.applications = mode == "apps";
+                        self.show_overview();
+                    }
+                });
+                if self.applications {
+                    if let Some(snapshot) = &self.overview {
+                        let unavailable = snapshot
+                            .processes
+                            .iter()
+                            .filter(|p| p.private_working_set.is_none())
+                            .count();
+                        if unavailable == snapshot.processes.len() {
+                            ui.label(theme::muted(tr("analyzer.unavailable")));
+                        } else {
+                            let mut hint = format!(
+                                "{} · {}",
+                                tr("analyzer.private_resident"),
+                                tr("analyzer.apps_hint")
+                            );
+                            if unavailable > 0 {
+                                hint.push_str(&format!(
+                                    " · {} {} {}",
+                                    tr("analyzer.unmeasured"),
+                                    unavailable,
+                                    tr("analyzer.process_unit")
+                                ));
+                            }
+                            ui.label(theme::faint(hint));
+                        }
+                    }
+                } else {
+                    ui.label(theme::faint(tr("analyzer.approximate")));
+                }
+            }
             if self.busy {
                 ui.spinner();
                 ui.label(theme::muted(tr("analyzer.loading")));
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if !orbment_core::single_instance::is_elevated().unwrap_or(false)
-                    && ui
+            if !self.elevated {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
                         .add(theme::small_button(tr("analyzer.elevate")).icon(IconKind::Shield))
                         .clicked()
-                {
-                    events.push(SettingsEvent::Action {
-                        action: "memory.elevate".into(),
-                        params: json!({}),
-                    });
-                }
-                if self.drilled
-                    && let Some(snapshot) = &self.overview
-                    && ui
-                        .add(theme::small_button(tr("analyzer.system_view")).icon(IconKind::Back))
-                        .clicked()
-                {
-                    let mut root = memory::memory_tree(snapshot);
-                    if self.config.reaper.show_in_treemap
-                        && let Some(preview) = &self.preview
                     {
-                        mark_residuals(&mut root, preview);
+                        events.push(SettingsEvent::Action {
+                            action: "memory.elevate".into(),
+                            params: json!({}),
+                        });
                     }
-                    self.tree.set_root(root);
-                    self.drilled = false;
-                }
-            });
+                });
+            }
         });
         for event in self.tree.draw(ui) {
             match event {
@@ -956,24 +1043,25 @@ fn run_job(job: Job, cancel: &AtomicBool) -> Result<Reply> {
     match job {
         Job::Overview(config) => {
             let snapshot = memory::snapshot()?;
-            let (preview, warning) = match reaper::preview(&config) {
-                Ok(preview) => (Some(preview), None),
-                Err(error) => (None, Some(error.to_string())),
-            };
-            Ok(Reply::Overview(snapshot, preview, warning))
+            let preview =
+                reaper::preview_from_processes(&config, &snapshot.processes, std::process::id());
+            Ok(Reply::Overview(snapshot, preview))
         }
+        Job::AppIcons(paths) => Ok(Reply::AppIcons(
+            paths
+                .into_iter()
+                .take_while(|_| !cancel.load(Ordering::Acquire))
+                .filter_map(|path| crate::tray::executable_icon(&path).map(|pixels| (path, pixels)))
+                .collect(),
+        )),
         Job::Virtual(identity) => Ok(Reply::Virtual(memory::virtual_tree(
             &memory::virtual_regions(identity)?,
         ))),
         Job::Ports(port, name) => Ok(Reply::Ports(port::lookup(port, name.as_deref())?)),
         Job::Preview(config) => Ok(Reply::Preview(reaper::preview(&config)?)),
-        Job::Reap(config, preview, identities, mode) => Ok(Reply::Reaped(reaper::execute_with_cancel(
-            &config,
-            &preview,
-            &identities,
-            mode,
-            cancel,
-        )?)),
+        Job::Reap(config, preview, identities, mode) => Ok(Reply::Reaped(
+            reaper::execute_with_cancel(&config, &preview, &identities, mode, cancel)?,
+        )),
         Job::Kill(identity) => {
             process::kill(identity)?;
             Ok(Reply::Killed)
@@ -1028,6 +1116,72 @@ mod tests {
         }));
         drop(panel);
         assert!(cancel.load(Ordering::Acquire));
-        assert!(release.send(()).is_ok(), "panel destruction waited for the worker");
+        assert!(
+            release.send(()).is_ok(),
+            "panel destruction waited for the worker"
+        );
+    }
+
+    #[test]
+    fn memory_panel_defaults_to_apps_and_switches_without_a_second_snapshot() {
+        let config = MemoryConfig::default();
+        let proc = process::ProcessInfo {
+            pid: 42,
+            name: "Example.exe".into(),
+            path: Some(r"C:\Example\Example.exe".into()),
+            identity: Some(ProcessIdentity {
+                pid: 42,
+                creation_time: 100,
+            }),
+            working_set: 60,
+            private_bytes: 120,
+            private_working_set: Some(40),
+            accessible: true,
+            ..Default::default()
+        };
+        let processes = vec![proc];
+        let snapshot = MemorySnapshot {
+            physical_total: 500,
+            physical_available: 300,
+            load_pct: 40,
+            commit_total: 240,
+            commit_limit: 750,
+            virtual_total: 700,
+            virtual_available: 400,
+            system_cache: 30,
+            kernel_paged: 20,
+            kernel_nonpaged: 30,
+            process_working_set: 60,
+            memory_lists: None,
+            approximate: true,
+            families: memory::process_families(&processes),
+            processes,
+            inaccessible_processes: 0,
+        };
+        let ctx = egui::Context::default();
+        let mut panel = AnalyzerPanel::with_data(
+            "memory_analyzer",
+            json!({"memory":config}),
+            ctx.clone(),
+            Some(snapshot),
+            None,
+            Vec::new(),
+        );
+        assert!(panel.applications);
+        assert!(!panel.drilled);
+        assert!(!panel.busy);
+        let first = panel.overview.as_ref().unwrap().processes.as_ptr();
+        for mode in [false, true] {
+            panel.applications = mode;
+            panel.show_overview();
+            assert_eq!(first, panel.overview.as_ref().unwrap().processes.as_ptr());
+            assert!(!panel.busy);
+        }
+        assert!(
+            serde_json::to_value(&panel.overview.as_ref().unwrap().processes[0])
+                .unwrap()
+                .get("private_working_set")
+                .is_none()
+        );
     }
 }

@@ -2,6 +2,7 @@ use crate::{D2dContext, main_host::CanvasPainter, theme};
 use orbment_analyzer::treemap::{self, LayoutOptions, Node, Primitive, PrimitiveKind, Rect};
 use orbment_core::i18n::tr;
 use std::{
+    cell::RefCell,
     collections::HashMap,
     rc::Rc,
     sync::{Arc, mpsc},
@@ -167,7 +168,70 @@ pub enum TreemapEvent {
     FileAction(crate::FileToolsAction),
 }
 /// The same nested canvas accepts memory, virtual-memory, or future disk trees.
+#[derive(Default)]
+struct AppIcons {
+    paths: HashMap<String, String>,
+    // An entry without pixels is pending or the executable has no usable icon.
+    pixels: HashMap<String, Option<Vec<u32>>>,
+    device: std::rc::Weak<D2dContext>,
+    bitmaps: HashMap<String, ID2D1Bitmap>,
+}
+
+impl AppIcons {
+    fn draw(
+        &mut self,
+        graphics: &Rc<D2dContext>,
+        target: &ID2D1RenderTarget,
+        id: &str,
+        bounds: D2D_RECT_F,
+    ) -> Option<()> {
+        let path = self.paths.get(id)?;
+        let pixels = self.pixels.get(path)?.as_ref()?;
+        if !self.device.ptr_eq(&Rc::downgrade(graphics)) {
+            self.bitmaps.clear();
+            self.device = Rc::downgrade(graphics);
+        }
+        let bitmap = if let Some(b) = self.bitmaps.get(path) {
+            b
+        } else {
+            use crate::tray::APP_ICON_SIZE as SIDE;
+            let props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.,
+                dpiY: 96.,
+            };
+            let b = unsafe {
+                target.CreateBitmap(
+                    D2D_SIZE_U {
+                        width: SIDE,
+                        height: SIDE,
+                    },
+                    Some(pixels.as_ptr().cast()),
+                    SIDE * 4,
+                    &props,
+                )
+            }
+            .ok()?;
+            self.bitmaps.entry(path.clone()).or_insert(b)
+        };
+        unsafe {
+            target.DrawBitmap(
+                bitmap,
+                Some(&bounds),
+                1.,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+        }
+        Some(())
+    }
+}
+
 pub struct NestedTreemap {
+    app_icons: Rc<RefCell<AppIcons>>,
     root: Option<Arc<Node>>,
     path: Vec<NavCrumb>,
     selected: Option<String>,
@@ -216,6 +280,7 @@ impl NestedTreemap {
         let error = worker.err().map(|error| error.to_string());
         Self {
             root: None,
+            app_icons: Default::default(),
             path: Vec::new(),
             selected: None,
             depth: 3,
@@ -243,13 +308,55 @@ impl NestedTreemap {
 
     pub fn set_root(&mut self, root: impl Into<Arc<Node>>) {
         self.retire_disk_root();
-        self.root = Some(root.into());
+        let root = root.into();
+        let apps = root.id == "applications";
+        if apps != self.applications() {
+            self.depth = if apps { 1 } else { 3 };
+        }
+        // A process-name filter must not hide all regions in a virtual-memory view.
+        if self.disk_config.is_none() && self.root.as_ref().is_some_and(|old| old.id != root.id) {
+            self.filter.clear();
+        }
+        self.root = Some(root);
         self.path.clear();
         self.selected = None;
         self.primitives = Arc::new(Vec::new());
         self.minimum_generation = self.generation + 1;
         self.dirty = true;
     }
+    pub(crate) fn app_icon_paths(&mut self, paths: HashMap<String, String>) -> Vec<String> {
+        let mut cache = self.app_icons.borrow_mut();
+        let keep: std::collections::HashSet<_> = paths.values().collect();
+        cache.bitmaps.retain(|key, _| keep.contains(key));
+        cache.pixels.retain(|key, _| keep.contains(key));
+        let mut missing = Vec::new();
+        for path in paths.values() {
+            if !cache.pixels.contains_key(path) {
+                cache.pixels.insert(path.clone(), None);
+                missing.push(path.clone());
+            }
+        }
+        cache.paths = paths;
+        missing
+    }
+
+    pub(crate) fn accept_app_icons(&mut self, icons: Vec<(String, Vec<u32>)>) {
+        let mut cache = self.app_icons.borrow_mut();
+        for (path, pixels) in icons {
+            if let Some(slot) = cache.pixels.get_mut(&path)
+                && pixels.len() == (crate::tray::APP_ICON_SIZE as usize).pow(2)
+            {
+                *slot = Some(pixels);
+            }
+        }
+    }
+
+    fn applications(&self) -> bool {
+        self.root
+            .as_ref()
+            .is_some_and(|node| node.id == "applications")
+    }
+
     pub fn configure_disk(&mut self, config: &orbment_core::config::DiskAnalyzerConfig) {
         if self
             .disk_config
@@ -371,6 +478,7 @@ impl NestedTreemap {
             }
         }
         let disk = self.disk_config.is_some();
+        let apps = self.applications();
         ui.horizontal_wrapped(|ui| {
             egui::Frame::new()
                 .fill(theme::CONTROL)
@@ -465,10 +573,21 @@ impl NestedTreemap {
             }
         });
         ui.horizontal(|ui| {
-            let selected = self.selected.as_ref().and_then(|selected| {
-                self.primitives
-                    .iter()
-                    .find(|block| block.id.as_ref() == Some(selected))
+            let hovered = if apps {
+                ui.input(|i| i.pointer.hover_pos()).and_then(|pos| {
+                    self.primitives.iter().rev().find(|block| {
+                        block.depth > 0 && block.id.is_some() && block.rect.contains(pos.x, pos.y)
+                    })
+                })
+            } else {
+                None
+            };
+            let selected = hovered.or_else(|| {
+                self.selected.as_ref().and_then(|selected| {
+                    self.primitives
+                        .iter()
+                        .find(|block| block.id.as_ref() == Some(selected))
+                })
             });
             if let Some(block) = selected {
                 theme::pill(ui, "●", theme::ACCENT_LIGHT, theme::ACCENT_SOFT);
@@ -482,6 +601,8 @@ impl NestedTreemap {
             } else {
                 ui.label(theme::faint(tr(if disk {
                     "file_tools.tree_help"
+                } else if apps {
+                    "analyzer.apps_help"
                 } else {
                     "analyzer.tree_help"
                 })));
@@ -614,6 +735,7 @@ impl NestedTreemap {
         if self.primitives.is_empty() || !self.bounds.is_positive() {
             return None;
         }
+        let app_icons = self.applications().then(|| self.app_icons.clone());
         let primitives = self.primitives.clone();
         let selected = self.selected.clone();
         let disk_config = self.disk_config.clone();
@@ -643,6 +765,11 @@ impl NestedTreemap {
                 let title_font = format(9.0, true)?;
                 let name_font = format(9.0, true)?;
                 let size_font = format(8.25, false)?;
+                let big_labels = if app_icons.is_some() {
+                    Some((format(12., true)?, format(10., false)?))
+                } else {
+                    None
+                };
                 let unit = disk_config
                     .as_ref()
                     .map_or("Dynamic", |config| config.display_unit.as_str());
@@ -827,30 +954,99 @@ impl NestedTreemap {
                             if highlight { 2.0 } else { 1.0 },
                             None,
                         );
+                        let mut left = r.x + 7.;
+                        let app = app_icons.is_some()
+                            && primitive
+                                .id
+                                .as_deref()
+                                .is_some_and(|id| id.starts_with("family:"));
+                        let large = app && r.height >= 50. && r.width >= 130.;
+                        if app && r.width >= 24.0 && r.height >= 24.0 {
+                            let text_room = r.width >= 78.;
+                            let side = if large {
+                                28.
+                            } else if text_room && r.height >= 46. && r.width >= 114. {
+                                24.
+                            } else {
+                                16.
+                            };
+                            let x = if text_room {
+                                r.x + 6.
+                            } else {
+                                r.x + (r.width - side) / 2.
+                            };
+                            let y = if text_room {
+                                r.y + if side > 16. { 8. } else { 4. }
+                            } else {
+                                r.y + (r.height - side) / 2.
+                            };
+                            if let (Some(icons), Some(id)) = (&app_icons, &primitive.id)
+                                && icons
+                                    .borrow_mut()
+                                    .draw(
+                                        &graphics,
+                                        target,
+                                        id,
+                                        D2D_RECT_F {
+                                            left: x,
+                                            top: y,
+                                            right: x + side,
+                                            bottom: y + side,
+                                        },
+                                    )
+                                    .is_some()
+                            {
+                                if !text_room {
+                                    continue;
+                                }
+                                left = x + side + 5.;
+                            }
+                        }
+                        if app && r.width < 52. && r.width >= 22. && r.height >= 23. {
+                            if let Some(character) = primitive.label.chars().next() {
+                                draw_label(
+                                    target,
+                                    &character.to_string(),
+                                    &name_font,
+                                    &text,
+                                    D2D_RECT_F {
+                                        left: r.x + (r.width - 10.) / 2.,
+                                        top: r.y + (r.height - 15.) / 2.,
+                                        right: rect.right,
+                                        bottom: rect.bottom,
+                                    },
+                                );
+                            }
+                            continue;
+                        }
                         if r.width >= 52.0 && r.height >= 22.0 {
+                            let (label_format, value_format, split) = match &big_labels {
+                                Some((big, small)) if large => (big, small, r.y + 25.),
+                                _ => (&name_font, &size_font, r.y + 20.),
+                            };
                             draw_label(
                                 target,
                                 &primitive.label,
-                                &name_font,
+                                label_format,
                                 &text,
                                 D2D_RECT_F {
-                                    left: r.x + 7.0,
+                                    left,
                                     top: r.y + 4.0,
                                     right: rect.right - 5.0,
-                                    bottom: (r.y + 20.0).min(rect.bottom),
+                                    bottom: split.min(rect.bottom),
                                 },
                             );
                             if r.height >= 38.0 {
                                 draw_label(
                                     target,
                                     &display_bytes(primitive.bytes, unit),
-                                    &size_font,
+                                    value_format,
                                     &muted,
                                     D2D_RECT_F {
-                                        left: r.x + 7.0,
-                                        top: r.y + 20.0,
+                                        left,
+                                        top: split,
                                         right: rect.right - 5.0,
-                                        bottom: (r.y + 36.0).min(rect.bottom),
+                                        bottom: (split + 18.0).min(rect.bottom),
                                     },
                                 );
                             }
@@ -1741,5 +1937,50 @@ mod tests {
             .unwrap();
         assert!(!blocks.is_empty());
         assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn application_view_starts_collapsed_and_keeps_drilldown() {
+        let mut tree = NestedTreemap::new(egui::Context::default());
+        let mut root = Node {
+            children: vec![Node {
+                children: vec![leaf("process:24", 120), leaf("process:57", 80)],
+                ..leaf("family:process:24", 200)
+            }],
+            ..leaf("applications", 200)
+        };
+        root.children[0].label = "Example".into();
+        tree.set_root(root);
+        assert_eq!(tree.depth, 1);
+        assert!(tree.applications());
+        tree.filter = "Example".into();
+        tree.navigate_to("family:process:24");
+        assert_eq!(tree.path, ["family:process:24"]);
+        tree.navigate_back(0);
+        assert!(tree.path.is_empty());
+        tree.set_root(leaf("memory", 500));
+        assert_eq!(tree.depth, 3);
+        assert!(!tree.applications());
+        assert!(tree.filter.is_empty());
+    }
+
+    #[test]
+    fn app_icon_cache_deduplicates_and_ignores_stale_results() {
+        let mut tree = NestedTreemap::new(egui::Context::default());
+        let groups = HashMap::from([
+            ("a".into(), "one.exe".into()),
+            ("b".into(), "one.exe".into()),
+        ]);
+        assert_eq!(tree.app_icon_paths(groups.clone()), ["one.exe"]);
+        assert!(tree.app_icon_paths(groups).is_empty());
+        tree.app_icon_paths(HashMap::from([("a".into(), "two.exe".into())]));
+        let data = vec![u32::MAX; (crate::tray::APP_ICON_SIZE as usize).pow(2)];
+        tree.accept_app_icons(vec![
+            ("one.exe".into(), data.clone()),
+            ("two.exe".into(), data),
+        ]);
+        let icons = tree.app_icons.borrow();
+        assert!(!icons.pixels.contains_key("one.exe"));
+        assert!(icons.pixels["two.exe"].is_some());
     }
 }

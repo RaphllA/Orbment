@@ -313,6 +313,40 @@ impl Drop for IconBitmap {
     }
 }
 
+pub(crate) const APP_ICON_SIZE: u32 = 32;
+
+/// Called only on the analyzer worker. Do not contact network shares for icons.
+pub(crate) fn executable_icon(path: &str) -> Option<Vec<u32>> {
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    let bytes = path.as_bytes();
+    if bytes.len() < 4 || !bytes[0].is_ascii_alphabetic() || &bytes[1..3] != b":\\" {
+        return None;
+    }
+    let root = [bytes[0] as u16, b':' as u16, b'\\' as u16, 0];
+    let side = APP_ICON_SIZE as i32;
+    unsafe {
+        // DRIVE_FIXED
+        if GetDriveTypeW(PCWSTR(root.as_ptr())) != 3 {
+            return None;
+        }
+        let bitmap = IconBitmap::new(side, side).ok()?;
+        let mut icon = HICON::default();
+        let path: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
+        ExtractIconExW(PCWSTR(path.as_ptr()), 0, Some(&mut icon), None, 1);
+        if icon.is_invalid() {
+            return None;
+        }
+        let drawn = DrawIconEx(bitmap.dc, 0, 0, icon, side, side, 0, None, DI_NORMAL);
+        let _ = DestroyIcon(icon);
+        drawn.ok()?;
+        if !GdiFlush().as_bool() {
+            return None;
+        }
+        let pixels = std::slice::from_raw_parts(bitmap.pixels, (side * side) as usize);
+        pixels.iter().any(|p| p >> 24 != 0).then(|| pixels.to_vec())
+    }
+}
+
 fn render_memory_icon(percent: u32, config: &MemoryTrayIconConfig) -> Result<HICON> {
     unsafe {
         let width = GetSystemMetrics(SM_CXSMICON).max(16);
