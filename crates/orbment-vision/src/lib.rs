@@ -9,6 +9,7 @@ pub mod long_shot;
 pub mod ocr_onnx;
 pub mod pin_text_select;
 pub mod pin_window;
+mod privacy;
 pub mod recorder;
 pub mod save_template;
 pub mod shell_menu;
@@ -26,6 +27,7 @@ use pin_window::{PinEvent, PinManager};
 use std::{
     path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
 };
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -137,6 +139,7 @@ impl VisionService {
             capture.set_shape(SelectionShape::Polygon(Vec::new()));
         }
         capture.configure(config);
+        capture.configure_mark(&self.config.mark);
         self.capture = Some(capture);
         Ok(())
     }
@@ -530,5 +533,641 @@ pub fn save_image_dialog(
         let path = PathBuf::from(decoded?);
         image.save_png(&path)?;
         Ok(Some(path))
+    }
+}
+
+const PRIVACY_MOSAIC_STRENGTH: f64 = 12.0;
+use orbment_core::config::VisionPrivacyMaskConfig;
+pub(crate) use privacy::PrivacyRegion as PrivacyMaskRegion;
+pub(crate) const PRIVACY_NOTICE_DURATION_MS: u32 = 2500;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrivacyNotice {
+    Detecting,
+    Empty,
+    Failed,
+}
+
+impl PrivacyNotice {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Detecting => "正在识别隐私…",
+            Self::Empty => "没有找到候选位置，请检查后手动补遮",
+            Self::Failed => "本地识别失败，请手动遮挡",
+        }
+    }
+}
+
+pub(crate) struct PrivacyResult {
+    id: u64,
+    outcome: Result<Vec<PrivacyMaskRegion>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrivacyApply {
+    Ignored,
+    Stale,
+    Applied(usize),
+    Empty,
+    Failed,
+}
+
+struct PrivacyInFlight<S> {
+    id: u64,
+    snapshot: S,
+    image_size: (u32, u32),
+    offset: Point,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+}
+
+pub(crate) struct PrivacySession<S> {
+    styles: VisionPrivacyMaskConfig,
+    next_id: u64,
+    in_flight: Option<PrivacyInFlight<S>>,
+    tx: std::sync::mpsc::Sender<PrivacyResult>,
+    rx: std::sync::mpsc::Receiver<PrivacyResult>,
+    notice: Option<PrivacyNotice>,
+}
+
+impl<S> Default for PrivacySession<S> {
+    fn default() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        Self {
+            styles: VisionPrivacyMaskConfig::default(),
+            next_id: 0,
+            in_flight: None,
+            tx,
+            rx,
+            notice: None,
+        }
+    }
+}
+
+impl<S> Drop for PrivacySession<S> {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+impl<S> PrivacySession<S> {
+    pub(crate) fn is_in_flight(&self) -> bool {
+        self.in_flight.is_some()
+    }
+
+    pub(crate) fn set_notice(&mut self, notice: Option<PrivacyNotice>) {
+        self.notice = notice;
+    }
+
+    pub(crate) fn clear_transient_notice(&mut self) -> bool {
+        if matches!(
+            self.notice,
+            Some(PrivacyNotice::Empty | PrivacyNotice::Failed)
+        ) {
+            self.notice = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn cancel(&mut self) {
+        if let Some(job) = self.in_flight.take() {
+            job.cancelled
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        if self.notice == Some(PrivacyNotice::Detecting) {
+            self.notice = None;
+        }
+        while self.rx.try_recv().is_ok() {}
+    }
+
+    pub(crate) fn drain(&mut self) -> Vec<PrivacyResult> {
+        let mut results = Vec::new();
+        while let Ok(item) = self.rx.try_recv() {
+            results.push(item);
+        }
+        results
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_synthetic_result(&self, id: u64, outcome: Result<Vec<PrivacyMaskRegion>>) {
+        let _ = self.tx.send(PrivacyResult { id, outcome });
+    }
+}
+
+impl<S: PartialEq> PrivacySession<S> {
+    pub(crate) fn is_active_for(&self, snapshot: &S) -> bool {
+        self.in_flight
+            .as_ref()
+            .is_some_and(|job| &job.snapshot == snapshot)
+    }
+
+    pub(crate) fn notice_for(&self, current: Option<&S>) -> Option<PrivacyNotice> {
+        if self.notice == Some(PrivacyNotice::Detecting) {
+            self.in_flight
+                .as_ref()
+                .is_some_and(|job| current == Some(&job.snapshot))
+                .then_some(PrivacyNotice::Detecting)
+        } else {
+            self.notice
+        }
+    }
+
+    fn start_job(
+        &mut self,
+        snapshot: S,
+        image_size: (u32, u32),
+        offset: Point,
+    ) -> Option<(u64, Arc<std::sync::atomic::AtomicBool>)> {
+        if self.is_active_for(&snapshot) {
+            return None;
+        }
+        self.cancel();
+        self.next_id = self.next_id.wrapping_add(1);
+        let id = self.next_id;
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.in_flight = Some(PrivacyInFlight {
+            id,
+            snapshot,
+            image_size,
+            offset,
+            cancelled: Arc::clone(&cancelled),
+        });
+        self.notice = Some(PrivacyNotice::Detecting);
+        Some((id, cancelled))
+    }
+
+    pub(crate) fn begin(
+        &mut self,
+        snapshot: S,
+        image: CapturedImage,
+        offset: Point,
+        wake_hwnd: isize,
+        message: u32,
+    ) -> Result<bool> {
+        use std::sync::atomic::Ordering;
+        use windows::Win32::{
+            Foundation::{HWND, LPARAM, WPARAM},
+            UI::WindowsAndMessaging::PostMessageW,
+        };
+
+        let Some((id, cancelled)) = self.start_job(snapshot, (image.width, image.height), offset)
+        else {
+            return Ok(false);
+        };
+        let tx = self.tx.clone();
+        let worker = std::thread::Builder::new()
+            .name("orbment-privacy".into())
+            .spawn(move || {
+                if cancelled.load(Ordering::Acquire) {
+                    return;
+                }
+                let outcome = detect_privacy_local(&image);
+                if cancelled.load(Ordering::Acquire) {
+                    return;
+                }
+                if tx.send(PrivacyResult { id, outcome }).is_ok()
+                    && !cancelled.load(Ordering::Acquire)
+                    && wake_hwnd != 0
+                {
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(wake_hwnd as *mut _)),
+                            message,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            });
+        if let Err(error) = worker {
+            self.in_flight = None;
+            self.notice = Some(PrivacyNotice::Failed);
+            return Err(error.into());
+        }
+        Ok(true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_synthetic(
+        &mut self,
+        snapshot: S,
+        image_size: (u32, u32),
+        offset: Point,
+    ) -> Option<u64> {
+        self.start_job(snapshot, image_size, offset)
+            .map(|(id, _)| id)
+    }
+
+    pub(crate) fn accept(
+        &mut self,
+        result: PrivacyResult,
+        current: Option<&S>,
+        scene: &mut canvas_mark::Scene,
+    ) -> PrivacyApply {
+        if self
+            .in_flight
+            .as_ref()
+            .is_none_or(|job| job.id != result.id)
+        {
+            return PrivacyApply::Ignored;
+        }
+        let job = self.in_flight.take().expect("privacy job present");
+        if current != Some(&job.snapshot) {
+            job.cancelled
+                .store(true, std::sync::atomic::Ordering::Release);
+            if self.notice == Some(PrivacyNotice::Detecting) {
+                self.notice = None;
+            }
+            return PrivacyApply::Stale;
+        }
+        match result.outcome {
+            Ok(regions) => {
+                let inserted = apply_privacy_regions(
+                    scene,
+                    &regions,
+                    job.image_size,
+                    job.offset,
+                    &self.styles,
+                );
+                if inserted > 0 {
+                    self.notice = None;
+                    PrivacyApply::Applied(inserted)
+                } else {
+                    self.notice = Some(PrivacyNotice::Empty);
+                    PrivacyApply::Empty
+                }
+            }
+            Err(_) => {
+                self.notice = Some(PrivacyNotice::Failed);
+                PrivacyApply::Failed
+            }
+        }
+    }
+}
+
+fn bgra_to_software_bitmap(
+    image: &CapturedImage,
+) -> Result<windows::Graphics::Imaging::SoftwareBitmap> {
+    use anyhow::Context;
+    use windows::{
+        Foundation::IClosable,
+        Graphics::Imaging::{
+            BitmapAlphaMode, BitmapBufferAccessMode, BitmapPixelFormat, SoftwareBitmap,
+        },
+        Win32::System::WinRT::IMemoryBufferByteAccess,
+        core::Interface,
+    };
+
+    image.validate()?;
+    let width = i32::try_from(image.width).context("Image width exceeds WinRT range")?;
+    let height = i32::try_from(image.height).context("Image height exceeds WinRT range")?;
+    let bitmap = SoftwareBitmap::CreateWithAlpha(
+        BitmapPixelFormat::Bgra8,
+        width,
+        height,
+        BitmapAlphaMode::Ignore,
+    )?;
+    let write_result = (|| -> Result<()> {
+        let buffer = bitmap.LockBuffer(BitmapBufferAccessMode::Write)?;
+        let plane = buffer.GetPlaneDescription(0)?;
+        let reference = buffer.CreateReference()?;
+        let access: IMemoryBufferByteAccess = reference.cast()?;
+        let mut data = std::ptr::null_mut();
+        let mut capacity = 0u32;
+        unsafe {
+            access.GetBuffer(&mut data, &mut capacity)?;
+        }
+        let copy_result = (|| -> Result<()> {
+            let row_bytes = (image.width as usize)
+                .checked_mul(4)
+                .context("Image row size overflow")?;
+            let start =
+                usize::try_from(plane.StartIndex).context("Invalid SoftwareBitmap plane start")?;
+            let stride =
+                usize::try_from(plane.Stride).context("Invalid SoftwareBitmap plane stride")?;
+            let rows = image.height as usize;
+            ensure!(
+                !data.is_null() && stride >= row_bytes,
+                "Invalid SoftwareBitmap buffer layout"
+            );
+            let required = start
+                .checked_add(
+                    rows.saturating_sub(1)
+                        .checked_mul(stride)
+                        .and_then(|v| v.checked_add(row_bytes))
+                        .context("SoftwareBitmap buffer size overflow")?,
+                )
+                .context("SoftwareBitmap buffer offset overflow")?;
+            ensure!(
+                required <= capacity as usize,
+                "SoftwareBitmap buffer smaller than image"
+            );
+            let dst = unsafe { std::slice::from_raw_parts_mut(data, capacity as usize) };
+            for (y, src_row) in image.pixels.chunks_exact(row_bytes).enumerate() {
+                let offset = start + y * stride;
+                dst[offset..offset + row_bytes].copy_from_slice(src_row);
+            }
+            Ok(())
+        })();
+        drop(access);
+        if let Ok(closable) = reference.cast::<IClosable>() {
+            let _ = closable.Close();
+        }
+        drop(reference);
+        let _ = buffer.Close();
+        copy_result
+    })();
+    if let Err(error) = write_result {
+        let _ = bitmap.Close();
+        return Err(error);
+    }
+    Ok(bitmap)
+}
+
+fn detect_privacy_local(image: &CapturedImage) -> Result<Vec<PrivacyMaskRegion>> {
+    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
+
+    struct MtaGuard;
+    impl Drop for MtaGuard {
+        fn drop(&mut self) {
+            unsafe {
+                RoUninitialize();
+            }
+        }
+    }
+    unsafe {
+        RoInitialize(RO_INIT_MULTITHREADED)?;
+    }
+    let _mta = MtaGuard;
+    let bitmap = bgra_to_software_bitmap(image)?;
+    let ocr = orbment_core::ocr::WindowsNativeOcr::default().recognize_bitmap(&bitmap);
+    let _ = bitmap.Close();
+    let ocr = ocr?;
+    Ok(crate::privacy::detect(image, &ocr))
+}
+
+fn privacy_mark(
+    region: PrivacyMaskRegion,
+    styles: &VisionPrivacyMaskConfig,
+    image_size: (u32, u32),
+    offset: Point,
+) -> Option<(canvas_mark::MarkKind, canvas_mark::MarkStyle)> {
+    if ![
+        region.bounds.x,
+        region.bounds.y,
+        region.bounds.width,
+        region.bounds.height,
+    ]
+    .iter()
+    .all(|v| v.is_finite())
+    {
+        return None;
+    }
+    let clipped = region.bounds.intersection(Rect {
+        x: 0.0,
+        y: 0.0,
+        width: f64::from(image_size.0),
+        height: f64::from(image_size.1),
+    })?;
+    if clipped.width < 1.0 || clipped.height < 1.0 {
+        return None;
+    }
+    let bounds = Rect {
+        x: clipped.x + offset.x,
+        y: clipped.y + offset.y,
+        width: clipped.width,
+        height: clipped.height,
+    };
+    let (style, color) = if region.avatar {
+        (&styles.avatar_mode, &styles.avatar_color_argb)
+    } else {
+        (&styles.identity_mode, &styles.identity_color_argb)
+    };
+    // Detection results always cover the original pixels, including transparent
+    // parts of a sticker. Only manual annotations may select a blur.
+    let mode = canvas_mark::MosaicMode::from_config_key(style)
+        .filter(|m| m.is_opaque_mask())
+        .unwrap_or(canvas_mark::MosaicMode::Solid);
+    let argb = u32::from_str_radix(color, 16).unwrap_or(0xff26594f) | 0xff00_0000;
+    Some((
+        canvas_mark::MarkKind::Mosaic {
+            bounds,
+            mode,
+            strength: PRIVACY_MOSAIC_STRENGTH,
+        },
+        canvas_mark::MarkStyle {
+            argb,
+            ..Default::default()
+        },
+    ))
+}
+
+fn apply_privacy_regions(
+    scene: &mut canvas_mark::Scene,
+    regions: &[PrivacyMaskRegion],
+    image_size: (u32, u32),
+    offset: Point,
+    styles: &VisionPrivacyMaskConfig,
+) -> usize {
+    scene.begin_edit();
+    let mut inserted = 0;
+    for &region in regions {
+        if let Some((kind, style)) = privacy_mark(region, styles, image_size, offset) {
+            scene.add(kind, style);
+            inserted += 1;
+        }
+    }
+    if inserted > 0 {
+        scene.clear_selection();
+    }
+    scene.commit_edit();
+    inserted
+}
+
+#[cfg(test)]
+mod privacy_integration_tests {
+    use super::*;
+    use crate::canvas_mark::{MarkKind, MarkStyle, MosaicMode, Scene};
+
+    #[test]
+    fn privacy_regions_insert_independent_mosaics_with_single_batch_undo() {
+        let mut scene = Scene::default();
+        let mut session = PrivacySession::default();
+        let id = session
+            .begin_synthetic(1u64, (200, 120), Point::default())
+            .expect("first job starts");
+        // Duplicate trigger for the same snapshot is ignored.
+        assert!(
+            session
+                .begin_synthetic(1u64, (200, 120), Point::default())
+                .is_none()
+        );
+        assert_eq!(
+            session.notice_for(Some(&1u64)),
+            Some(PrivacyNotice::Detecting)
+        );
+
+        session.push_synthetic_result(
+            id,
+            Ok(vec![
+                PrivacyMaskRegion {
+                    bounds: Rect {
+                        x: -4.0,
+                        y: 10.0,
+                        width: 44.0,
+                        height: 40.0,
+                    },
+                    avatar: true,
+                },
+                PrivacyMaskRegion {
+                    bounds: Rect {
+                        x: 52.0,
+                        y: 16.0,
+                        width: 90.0,
+                        height: 22.0,
+                    },
+                    avatar: false,
+                },
+                PrivacyMaskRegion {
+                    bounds: Rect {
+                        x: 300.0,
+                        y: 10.0,
+                        width: 20.0,
+                        height: 20.0,
+                    },
+                    avatar: false,
+                },
+            ]),
+        );
+        let results = session.drain();
+        assert_eq!(results.len(), 1);
+        assert_eq!(
+            session.accept(results.into_iter().next().unwrap(), Some(&1u64), &mut scene),
+            PrivacyApply::Applied(2)
+        );
+        assert_eq!(session.notice_for(Some(&1u64)), None);
+        assert_eq!(scene.marks().len(), 2);
+        assert!(scene.selected().is_none());
+        assert_eq!(
+            scene.marks()[0].kind,
+            MarkKind::Mosaic {
+                bounds: Rect {
+                    x: 0.0,
+                    y: 10.0,
+                    width: 40.0,
+                    height: 40.0,
+                },
+                mode: MosaicMode::Sticker,
+                strength: PRIVACY_MOSAIC_STRENGTH,
+            }
+        );
+        assert_eq!(
+            scene.marks()[1].kind,
+            MarkKind::Mosaic {
+                bounds: Rect {
+                    x: 52.0,
+                    y: 16.0,
+                    width: 90.0,
+                    height: 22.0,
+                },
+                mode: MosaicMode::Stripe,
+                strength: PRIVACY_MOSAIC_STRENGTH,
+            }
+        );
+
+        // One undo removes the whole batch at once; redo restores both.
+        assert!(scene.undo());
+        assert!(scene.marks().is_empty());
+        assert!(scene.redo());
+        assert_eq!(scene.marks().len(), 2);
+
+        // Each inserted box can be selected, moved, and deleted independently.
+        let avatar_id = scene.select(Point { x: 20.0, y: 25.0 }, 4.0).unwrap();
+        assert_eq!(avatar_id, scene.marks()[0].id);
+        scene.edit_selected(|mark| mark.translate(5.0, 3.0));
+        assert_eq!(
+            scene.mark(avatar_id).unwrap().bounds(),
+            Rect {
+                x: 5.0,
+                y: 13.0,
+                width: 40.0,
+                height: 40.0,
+            }
+        );
+        scene.delete_selected();
+        assert_eq!(scene.marks().len(), 1);
+
+        // Manual mosaic drawing still works normally afterwards.
+        scene.add(
+            MarkKind::Mosaic {
+                bounds: Rect {
+                    x: 10.0,
+                    y: 70.0,
+                    width: 50.0,
+                    height: 20.0,
+                },
+                mode: MosaicMode::Pixel,
+                strength: 8.0,
+            },
+            MarkStyle::default(),
+        );
+        assert_eq!(scene.marks().len(), 2);
+    }
+
+    #[test]
+    fn privacy_session_rejects_stale_results_and_surfaces_empty_and_failed_notices() {
+        let mut scene = Scene::default();
+        let mut session = PrivacySession::default();
+        let stale_id = session
+            .begin_synthetic(10u64, (100, 100), Point::default())
+            .unwrap();
+        assert_eq!(session.notice_for(Some(&11u64)), None);
+        session.push_synthetic_result(
+            stale_id,
+            Ok(vec![PrivacyMaskRegion {
+                bounds: Rect {
+                    x: 10.0,
+                    y: 10.0,
+                    width: 30.0,
+                    height: 20.0,
+                },
+                avatar: false,
+            }]),
+        );
+        let stale = session.drain().into_iter().next().unwrap();
+        assert_eq!(
+            session.accept(stale, Some(&11u64), &mut scene),
+            PrivacyApply::Stale
+        );
+        assert!(scene.marks().is_empty());
+
+        let empty_id = session
+            .begin_synthetic(11u64, (100, 100), Point::default())
+            .unwrap();
+        session.push_synthetic_result(empty_id, Ok(Vec::new()));
+        let empty = session.drain().into_iter().next().unwrap();
+        assert_eq!(
+            session.accept(empty, Some(&11u64), &mut scene),
+            PrivacyApply::Empty
+        );
+        assert_eq!(session.notice_for(Some(&11u64)), Some(PrivacyNotice::Empty));
+        assert!(session.clear_transient_notice());
+        assert_eq!(session.notice_for(Some(&11u64)), None);
+
+        let failed_id = session
+            .begin_synthetic(12u64, (100, 100), Point::default())
+            .unwrap();
+        session.push_synthetic_result(failed_id, Err(anyhow::anyhow!("ocr failed")));
+        let failed = session.drain().into_iter().next().unwrap();
+        assert_eq!(
+            session.accept(failed, Some(&12u64), &mut scene),
+            PrivacyApply::Failed
+        );
+        assert_eq!(
+            session.notice_for(Some(&12u64)),
+            Some(PrivacyNotice::Failed)
+        );
+        assert!(session.clear_transient_notice());
     }
 }

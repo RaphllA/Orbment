@@ -7,6 +7,7 @@ use orbment_core::{
     config::{
         AppSoundRule, AudioDeviceSelection, AudioProfile, MOUSE_GESTURE_ACTIONS, OrbmentConfig,
         ProcessFamily, QuickAskConfig, QuickAskPrompt, QuickAskProvider, ThinkingEffort,
+        VisionCaptureToolbarConfig,
     },
     i18n::{quick_ask_provider_label, thinking_effort_label, tr},
 };
@@ -291,9 +292,9 @@ fn form_tabs(module: &str) -> &'static [FormTab] {
                             "screenshot.ratio",
                             "screenshot.unselected_mask_color",
                             "screenshot.border_color",
-                            "screenshot.action_bar_buttons",
                         ],
                     ),
+                    ("截图工具栏", &["screenshot.toolbar"]),
                     (
                         "贴图与历史",
                         &[
@@ -346,6 +347,7 @@ fn form_tabs(module: &str) -> &'static [FormTab] {
                         &[
                             "mark.mosaic",
                             "mark.auto_mosaic",
+                            "mark.privacy_masks",
                             "mark.magnifier",
                             "mark.high_light",
                         ],
@@ -4997,6 +4999,9 @@ pub(crate) fn edit_value(ui: &mut Ui, key: &str, path: &str, value: &mut Value) 
     if path == "vision.hotkeys" {
         return edit_vision_hotkeys(ui, value);
     }
+    if path == "vision.screenshot.toolbar" {
+        return edit_vision_capture_toolbar(ui, value);
+    }
     if path.starts_with("vision.")
         && (key.ends_with("_argb") || key.ends_with("_color"))
         && let Some(text) = value.as_str()
@@ -5621,6 +5626,143 @@ fn edit_vision_hotkeys(ui: &mut Ui, value: &mut Value) -> bool {
     edit_vision_hotkeys_filtered(ui, value, &Value::Null, "", false, None)
 }
 
+fn edit_vision_capture_toolbar(ui: &mut Ui, value: &mut Value) -> bool {
+    let parsed: VisionCaptureToolbarConfig =
+        serde_json::from_value(value.clone()).unwrap_or_default();
+    let (primary_ids, more_ids) = parsed.resolved();
+    let mut primary: Vec<String> = primary_ids.into_iter().map(str::to_owned).collect();
+    let mut more: Vec<String> = more_ids.into_iter().map(str::to_owned).collect();
+    let defaults = VisionCaptureToolbarConfig::default();
+    let is_default = primary == defaults.primary && more == defaults.more;
+    let mut changed = false;
+
+    ui.add(egui::Label::new(theme::faint(tr("vision.capture_toolbar.hint"))).wrap());
+    ui.add_space(6.0);
+    theme::setting_row(
+        ui,
+        theme::row_label(format!(
+            "{} ({})",
+            tr("vision.capture_toolbar.primary"),
+            primary.len()
+        )),
+        |ui| {
+            if ui
+                .add_enabled(
+                    !is_default,
+                    theme::secondary_button(tr("vision.capture_toolbar.restore_default")),
+                )
+                .clicked()
+            {
+                primary = defaults.primary.clone();
+                more = defaults.more.clone();
+                changed = true;
+            }
+        },
+    );
+
+    let mut swap_primary = None;
+    let mut move_to_more = None;
+    for (index, id) in primary.iter().enumerate() {
+        let label_text = tr(&format!("vision.capture_toolbar.tool.{id}"));
+        let pinned = VisionCaptureToolbarConfig::is_pinned_primary(id);
+        ui.push_id(("capture_toolbar_primary", id), |ui| {
+            theme::setting_row(ui, theme::row_label(label_text), |ui| {
+                if pinned {
+                    theme::pill(
+                        ui,
+                        tr("vision.capture_toolbar.pinned"),
+                        theme::TEXT_MUTED,
+                        theme::CONTROL,
+                    );
+                } else if ui
+                    .add(theme::small_button(tr(
+                        "vision.capture_toolbar.move_to_more",
+                    )))
+                    .clicked()
+                {
+                    move_to_more = Some(index);
+                }
+                if ui
+                    .add_enabled(index + 1 < primary.len(), theme::small_button("↓"))
+                    .clicked()
+                {
+                    swap_primary = Some((index, index + 1));
+                }
+                if ui
+                    .add_enabled(index > 0, theme::small_button("↑"))
+                    .clicked()
+                {
+                    swap_primary = Some((index, index - 1));
+                }
+            });
+        });
+    }
+    if let Some((from, to)) = swap_primary {
+        primary.swap(from, to);
+        changed = true;
+    }
+    if let Some(index) = move_to_more {
+        let tool = primary.remove(index);
+        more.push(tool);
+        changed = true;
+    }
+
+    let mut swap_more = None;
+    let mut move_to_primary = None;
+    ui.add_space(8.0);
+    ui.label(theme::row_label(format!(
+        "{} ({})",
+        tr("vision.capture_toolbar.more"),
+        more.len()
+    )));
+    if more.is_empty() {
+        ui.label(theme::faint(tr("vision.capture_toolbar.more_empty")));
+    } else {
+        for (index, id) in more.iter().enumerate() {
+            let label_text = tr(&format!("vision.capture_toolbar.tool.{id}"));
+            ui.push_id(("capture_toolbar_more", id), |ui| {
+                theme::setting_row(ui, theme::row_label(label_text), |ui| {
+                    if ui
+                        .add(theme::small_button(tr(
+                            "vision.capture_toolbar.move_to_primary",
+                        )))
+                        .clicked()
+                    {
+                        move_to_primary = Some(index);
+                    }
+                    if ui
+                        .add_enabled(index + 1 < more.len(), theme::small_button("↓"))
+                        .clicked()
+                    {
+                        swap_more = Some((index, index + 1));
+                    }
+                    if ui
+                        .add_enabled(index > 0, theme::small_button("↑"))
+                        .clicked()
+                    {
+                        swap_more = Some((index, index - 1));
+                    }
+                });
+            });
+        }
+    }
+    if let Some((from, to)) = swap_more {
+        more.swap(from, to);
+        changed = true;
+    }
+    if let Some(index) = move_to_primary {
+        let tool = more.remove(index);
+        primary.push(tool);
+        changed = true;
+    }
+
+    if changed {
+        *value = serde_json::to_value(VisionCaptureToolbarConfig { primary, more })
+            .expect("VisionCaptureToolbarConfig serialization");
+    }
+    changed
+}
+
 fn edit_vision_hotkeys_filtered(
     ui: &mut Ui,
     value: &mut Value,
@@ -5802,7 +5944,12 @@ fn stage6_options(path: &str) -> Option<&'static [&'static str]> {
             &["Smart", "Rectangle", "RoundRect", "Polygon", "Freehand"]
         }
         "vision.ocr.punctuation_type" => &["Auto", "Chinese", "English"],
-        _ if path.starts_with("vision.mark.") && path.ends_with(".mode") => &["Pixel", "Blur"],
+        "vision.mark.privacy_masks.identity_mode" | "vision.mark.privacy_masks.avatar_mode" => {
+            orbment_core::config::PRIVACY_MODES
+        }
+        _ if path.starts_with("vision.mark.") && path.ends_with(".mode") => {
+            orbment_core::config::MOSAIC_MODES
+        }
         _ if path.starts_with("vision.mark.") && path.ends_with(".text_direction") => {
             &["Auto", "Follow", "Flat"]
         }
@@ -6257,6 +6404,12 @@ fn authored_object_fields(path: &str) -> &'static [&'static str] {
         ],
         "serial" => &["global_count", "start", "shape", "text"],
         "watermark" => &["text", "tiled", "spacing", "angle", "opacity_pct", "style"],
+        "privacy_masks" => &[
+            "identity_mode",
+            "identity_color_argb",
+            "avatar_mode",
+            "avatar_color_argb",
+        ],
         "mosaic" | "auto_mosaic" => &["mode", "strength"],
         "magnifier" => &["scale", "radius"],
         "high_light" => &["mask_color_argb", "border_width"],
@@ -7980,5 +8133,140 @@ mod tests {
         );
         let _ = draw_settings(&context, &mut view, Vec::new());
         assert!(context.memory(|memory| memory.focused()).is_some());
+    }
+
+    #[test]
+    fn vision_capture_toolbar_editor_reorders_swaps_and_persists_to_toml() {
+        // The common helper searches in reverse paint order (topmost modal).
+        // Here the first matching control in the list is the intended row.
+        let first_control = |output: &egui::FullOutput, label: &str| {
+            output.shapes.iter().find_map(|clipped| {
+                let egui::Shape::Text(shape) = &clipped.shape else {
+                    return None;
+                };
+                let rect = egui::Rect::from_min_size(shape.pos, shape.galley.size());
+                (shape.galley.text() == label && clipped.clip_rect.contains(rect.center()))
+                    .then_some(rect)
+            })
+        };
+        let context = Context::default();
+        let mut view = SettingsView::new(json!(OrbmentConfig::default()));
+        view.selected = "vision".into();
+        view.subpages.insert("vision".into(), 1);
+
+        let draw_page =
+            |view: &mut SettingsView, input: Vec<egui::Event>, events: &mut Vec<SettingsEvent>| {
+                context.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            vec2(1180.0, 2400.0),
+                        )),
+                        events: input,
+                        ..Default::default()
+                    },
+                    |context| view.draw(context, events),
+                )
+            };
+        let click_point =
+            |view: &mut SettingsView, pos: egui::Pos2, events: &mut Vec<SettingsEvent>| {
+                for pressed in [true, false] {
+                    let _ = draw_page(
+                        view,
+                        vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                        events,
+                    );
+                }
+            };
+
+        let mut events = Vec::new();
+        let _ = draw_page(&mut view, Vec::new(), &mut events);
+        let output = draw_page(&mut view, Vec::new(), &mut events);
+        assert!(visible_text(&output, "截图工具栏").is_some());
+        assert!(visible_text(&output, &tr("vision.capture_toolbar.tool.privacy")).is_some());
+        assert!(visible_text(&output, &tr("vision.capture_toolbar.tool.record")).is_some());
+        assert!(visible_text(&output, &tr("vision.capture_toolbar.pinned")).is_some());
+
+        // Move the first primary tool (rectangle) down one slot.
+        let move_down = first_control(&output, "↓").expect("move down button");
+        click_point(&mut view, move_down.center(), &mut events);
+        assert_eq!(
+            view.config["vision"]["screenshot"]["toolbar"]["primary"][0],
+            json!("pen")
+        );
+        assert_eq!(
+            view.config["vision"]["screenshot"]["toolbar"]["primary"][1],
+            json!("rectangle")
+        );
+
+        // Move the first non-pinned tool (pen) into More.
+        let output = draw_page(&mut view, Vec::new(), &mut events);
+        let move_to_more = first_control(&output, &tr("vision.capture_toolbar.move_to_more"))
+            .expect("move to more button");
+        click_point(&mut view, move_to_more.center(), &mut events);
+        assert!(
+            view.config["vision"]["screenshot"]["toolbar"]["more"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item.as_str() == Some("pen"))
+        );
+        let emitted = events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                SettingsEvent::ConfigChanged { path, value } if path == "vision.screenshot" => {
+                    Some(value.clone())
+                }
+                _ => None,
+            })
+            .expect("vision.screenshot config change");
+
+        // Verify the emitted JSON round-trips through ConfigStore TOML serialization.
+        let dir =
+            std::env::temp_dir().join(format!("orbment-ui-capture-toolbar-{}", std::process::id()));
+        let mut store = orbment_core::config::ConfigStore::load(&dir).unwrap();
+        store.set_json("vision.screenshot", emitted).unwrap();
+        let reloaded = orbment_core::config::ConfigStore::load(&dir).unwrap();
+        assert!(
+            reloaded
+                .config
+                .vision
+                .screenshot
+                .toolbar
+                .more
+                .contains(&"pen".to_owned())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Move the first More tool back to primary, then restore defaults.
+        let output = draw_page(&mut view, Vec::new(), &mut events);
+        let move_to_primary = first_control(&output, &tr("vision.capture_toolbar.move_to_primary"))
+            .expect("move to primary button");
+        click_point(&mut view, move_to_primary.center(), &mut events);
+        assert!(
+            view.config["vision"]["screenshot"]["toolbar"]["primary"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item.as_str() == Some("circle"))
+        );
+
+        let output = draw_page(&mut view, Vec::new(), &mut events);
+        let restore = visible_text(&output, &tr("vision.capture_toolbar.restore_default"))
+            .expect("restore default button");
+        click_point(&mut view, restore.center(), &mut events);
+        assert_eq!(
+            view.config["vision"]["screenshot"]["toolbar"],
+            json!(VisionCaptureToolbarConfig::default())
+        );
     }
 }

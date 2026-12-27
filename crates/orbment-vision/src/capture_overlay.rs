@@ -1,10 +1,10 @@
-use crate::{CapturedImage, Point, Rect};
+use crate::{CapturedImage, Point, PrivacyApply, PrivacyNotice, PrivacySession, Rect};
 use crate::{
     arrow_comment::{ArrowComment, ArrowCommentEditor, EditResult, placement},
     canvas_mark::{
-        Mark, MarkKind, MarkStyle, MosaicMode, Scene, arrow_head_points, draw_mark_preview_bgra,
-        draw_mark_preview_with_overlays_bgra, draw_overlay_marks_bgra, mark_label_bgra,
-        render_ui_text, resolve_mark,
+        Mark, MarkKind, MarkStyle, MosaicMode, MosaicSettings, Scene, arrow_head_points,
+        draw_mark_preview_bgra, draw_mark_preview_with_overlays_bgra, draw_overlay_marks_bgra,
+        mark_label_bgra, render_ui_text, resize_rect_by_handle, resolve_mark,
     },
 };
 use anyhow::{Context, Result, anyhow, ensure};
@@ -56,6 +56,8 @@ use windows::{
 
 pub(crate) const FRAME_MESSAGE: u32 = WM_APP + 161;
 const PROBE_MESSAGE: u32 = WM_APP + 162;
+const PRIVACY_READY_MESSAGE: u32 = WM_APP + 164;
+const PRIVACY_NOTICE_TIMER_ID: usize = 2;
 
 pub(crate) fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(Some(0)).collect()
@@ -1402,26 +1404,110 @@ impl ProbeHealth {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum NodeKind {
+    #[default]
+    Other,
+    Structural,
+    ListItem,
+    TextFragment,
+    MediaOrButton,
+}
+
+fn node_kind_from_uia(kind: UIA_CONTROLTYPE_ID) -> NodeKind {
+    if kind == UIA_PaneControlTypeId || kind == UIA_GroupControlTypeId {
+        NodeKind::Structural
+    } else if kind == UIA_ListItemControlTypeId || kind == UIA_DataItemControlTypeId {
+        NodeKind::ListItem
+    } else if kind == UIA_TextControlTypeId
+        || kind == UIA_HyperlinkControlTypeId
+        || kind == UIA_DocumentControlTypeId
+        || kind == UIA_CustomControlTypeId
+        || kind == UIA_EditControlTypeId
+    {
+        NodeKind::TextFragment
+    } else if kind == UIA_ImageControlTypeId || kind == UIA_ButtonControlTypeId {
+        NodeKind::MediaOrButton
+    } else {
+        NodeKind::Other
+    }
+}
+
+fn is_reliable_list_item_container(container: Rect, window_bounds: Rect) -> bool {
+    let container_area = container.width * container.height;
+    let window_area = window_bounds.width * window_bounds.height;
+    container != window_bounds
+        && container.width >= 16.
+        && container.height >= 16.
+        && (window_area <= 0. || container_area < window_area * 0.85)
+}
+
+fn should_promote_to_list_item(
+    leaf_kind: NodeKind,
+    leaf: Rect,
+    container: Rect,
+    window_bounds: Rect,
+) -> bool {
+    if !is_reliable_list_item_container(container, window_bounds) {
+        return false;
+    }
+    let container_area = container.width * container.height;
+    let leaf_area = leaf.width * leaf.height;
+    if container_area <= leaf_area
+        || !container
+            .intersection(leaf)
+            .is_some_and(|overlap| overlap.width * overlap.height >= leaf_area * 0.5)
+    {
+        return false;
+    }
+    match leaf_kind {
+        NodeKind::TextFragment | NodeKind::Structural => true,
+        NodeKind::MediaOrButton => {
+            (leaf.width <= 80. && leaf.height <= 80.) || leaf_area <= container_area * 0.25
+        }
+        NodeKind::ListItem | NodeKind::Other => false,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct QueryHit {
+    rectangles: Vec<Rect>,
+    default_level: usize,
+    complete: bool,
+    hit_list_item: bool,
+}
+
 struct CachedNode<Element = IUIAutomationElement> {
     element: Element,
     bounds: Rect,
     parent: Option<usize>,
-    structural: bool,
+    kind: NodeKind,
     children: Option<Vec<usize>>,
 }
 
 struct WindowTree<Element = IUIAutomationElement> {
     nodes: Vec<CachedNode<Element>>,
+    revision: u64,
 }
 
 impl<Element> WindowTree<Element> {
+    #[cfg(test)]
     fn query(
         &mut self,
         point: Point,
-        mut load_children: impl FnMut(&mut Self, usize) -> bool,
+        load_children: impl FnMut(&mut Self, usize) -> bool,
     ) -> Vec<Rect> {
+        self.query_with_default(point, load_children).rectangles
+    }
+
+    fn query_with_default(
+        &mut self,
+        point: Point,
+        mut load_children: impl FnMut(&mut Self, usize) -> bool,
+    ) -> QueryHit {
         const MAX_STEPS: usize = 80;
         let mut current = 0;
+        let mut complete = false;
         for _ in 0..MAX_STEPS {
             if !load_children(self, current) {
                 break;
@@ -1431,10 +1517,48 @@ impl<Element> WindowTree<Element> {
             } else if let Some(alternative) = self.structural_alternative(current, point) {
                 current = alternative;
             } else {
+                complete = true;
                 break;
             }
         }
-        self.path(current)
+        self.path_hit(current, complete)
+    }
+
+    fn query_cached(&self, point: Point) -> QueryHit {
+        const MAX_STEPS: usize = 80;
+        let mut current = 0;
+        let mut complete = false;
+        for _ in 0..MAX_STEPS {
+            if self.nodes[current].children.is_none() {
+                break;
+            }
+            if let Some(child) = self.hit_before(current, point, usize::MAX) {
+                current = child;
+            } else if let Some(alternative) = self.structural_alternative(current, point) {
+                current = alternative;
+            } else {
+                complete = true;
+                break;
+            }
+        }
+        self.path_hit(current, complete)
+    }
+
+    fn geometry_snapshot(&self) -> WindowTree<()> {
+        WindowTree {
+            nodes: self
+                .nodes
+                .iter()
+                .map(|node| CachedNode {
+                    element: (),
+                    bounds: node.bounds,
+                    parent: node.parent,
+                    kind: node.kind,
+                    children: node.children.clone(),
+                })
+                .collect(),
+            revision: self.revision,
+        }
     }
 
     fn hit_before(&self, parent: usize, point: Point, before: usize) -> Option<usize> {
@@ -1453,7 +1577,7 @@ impl<Element> WindowTree<Element> {
     fn structural_alternative(&self, mut current: usize, point: Point) -> Option<usize> {
         while let Some(parent) = self.nodes[current].parent {
             // Only a full-size layout layer may expose an earlier sibling branch.
-            if !self.nodes[current].structural
+            if self.nodes[current].kind != NodeKind::Structural
                 || self.nodes[current].bounds != self.nodes[parent].bounds
             {
                 return None;
@@ -1466,17 +1590,23 @@ impl<Element> WindowTree<Element> {
         None
     }
 
-    fn path(&self, mut current: usize) -> Vec<Rect> {
+    fn path_hit(&self, mut current: usize, complete: bool) -> QueryHit {
         let bounds = self.nodes[0].bounds;
         let mut path = Vec::new();
+        let mut kinds = Vec::new();
         loop {
             let node = &self.nodes[current];
-            if node.bounds != bounds
-                && node.bounds.width >= 16.
-                && node.bounds.height >= 16.
-                && path.last() != Some(&node.bounds)
-            {
-                path.push(node.bounds);
+            if node.bounds != bounds && node.bounds.width >= 16. && node.bounds.height >= 16. {
+                if path.last() == Some(&node.bounds) {
+                    if node.kind == NodeKind::ListItem
+                        && let Some(last_kind) = kinds.last_mut()
+                    {
+                        *last_kind = NodeKind::ListItem;
+                    }
+                } else {
+                    path.push(node.bounds);
+                    kinds.push(node.kind);
+                }
             }
             let Some(parent) = node.parent else {
                 break;
@@ -1484,7 +1614,31 @@ impl<Element> WindowTree<Element> {
             current = parent;
         }
         path.push(bounds);
-        path
+        kinds.push(self.nodes[0].kind);
+        let default_level = if path.len() > 2 {
+            let leaf = path[0];
+            let leaf_kind = kinds[0];
+            (1..path.len() - 1)
+                .find(|&index| {
+                    kinds[index] == NodeKind::ListItem
+                        && should_promote_to_list_item(leaf_kind, leaf, path[index], bounds)
+                })
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let hit_list_item = kinds
+            .get(default_level)
+            .is_some_and(|&kind| kind == NodeKind::ListItem)
+            && path
+                .get(default_level)
+                .is_some_and(|&rect| is_reliable_list_item_container(rect, bounds));
+        QueryHit {
+            rectangles: path,
+            default_level,
+            complete,
+            hit_list_item,
+        }
     }
 }
 
@@ -1543,21 +1697,22 @@ impl WindowTree {
                     let Some(rect) = rectangle(rect).intersection(bounds) else {
                         continue;
                     };
-                    let structural = child.CachedControlType().is_ok_and(|kind| {
-                        kind == UIA_PaneControlTypeId || kind == UIA_GroupControlTypeId
-                    });
+                    let kind = child
+                        .CachedControlType()
+                        .map_or(NodeKind::Other, node_kind_from_uia);
                     children.push(self.nodes.len());
                     self.nodes.push(CachedNode {
                         element: child,
                         bounds: rect,
                         parent: Some(index),
-                        structural,
+                        kind,
                         children: None,
                     });
                 }
             }
         }
         self.nodes[index].children = Some(children);
+        self.revision = self.revision.wrapping_add(1);
         true
     }
 }
@@ -1575,6 +1730,8 @@ struct ProbeResult {
     generation: u64,
     valid: bool,
     rectangles: Vec<Rect>,
+    default_level: usize,
+    tree: Option<Arc<WindowTree<()>>>,
 }
 struct UiaProbe {
     request: Arc<(Mutex<Option<ProbeRequest>>, std::sync::Condvar)>,
@@ -1615,6 +1772,7 @@ impl UiaProbe {
                     });
                 let mut health = ProbeHealth::default();
                 let mut trees = HashMap::<isize, WindowTree>::new();
+                let mut published = HashMap::<isize, (u64, Arc<WindowTree<()>>)>::new();
                 loop {
                     let req = {
                         let mut guard = pending.0.lock().unwrap();
@@ -1629,8 +1787,10 @@ impl UiaProbe {
                     let hwnd = HWND(req.hwnd as *mut _);
                     let mut valid = probe_window_alive(hwnd, req.bounds);
                     let mut rectangles = Vec::new();
+                    let mut default_level = 0;
                     if !valid {
                         trees.remove(&req.hwnd);
+                        published.remove(&req.hwnd);
                     } else if let Some((automation, cache_request)) = &backend
                         && health.available(req.hwnd)
                     {
@@ -1663,20 +1823,23 @@ impl UiaProbe {
                                         element,
                                         bounds: req.bounds,
                                         parent: None,
-                                        structural: false,
+                                        kind: NodeKind::Other,
                                         children: None,
                                     }],
+                                    revision: 0,
                                 });
                             }
                         }
                         if let Some(tree) = trees.get_mut(&req.hwnd) {
                             let deadline = Instant::now() + Duration::from_millis(180);
-                            rectangles = tree.query(req.point, |tree, current| {
+                            let hit = tree.query_with_default(req.point, |tree, current| {
                                 tree.load_children(current, cache_request, deadline, &|| {
                                     quitting.load(Ordering::Acquire)
                                         || pending.0.lock().unwrap().is_some()
                                 })
                             });
+                            rectangles = hit.rectangles;
+                            default_level = hit.default_level;
                         }
                         if !health.record(
                             req.hwnd,
@@ -1684,19 +1847,48 @@ impl UiaProbe {
                             trees.contains_key(&req.hwnd),
                         ) {
                             trees.remove(&req.hwnd);
+                            published.remove(&req.hwnd);
                             rectangles.clear();
+                            default_level = 0;
                         }
                     }
                     // A provider can move or destroy its window while answering a query.
                     valid = valid && probe_window_alive(hwnd, req.bounds);
+                    let mut cached_tree = None;
                     if valid {
+                        if health.available(req.hwnd)
+                            && let Some(tree) = trees.get(&req.hwnd)
+                            && tree.nodes.len() > 1
+                        {
+                            let snapshot = match published.entry(req.hwnd) {
+                                std::collections::hash_map::Entry::Occupied(entry)
+                                    if entry.get().0 == tree.revision =>
+                                {
+                                    Arc::clone(&entry.get().1)
+                                }
+                                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                                    let snapshot = Arc::new(tree.geometry_snapshot());
+                                    *entry.get_mut() = (tree.revision, Arc::clone(&snapshot));
+                                    snapshot
+                                }
+                                std::collections::hash_map::Entry::Vacant(entry) => {
+                                    let snapshot = Arc::new(tree.geometry_snapshot());
+                                    entry.insert((tree.revision, Arc::clone(&snapshot)));
+                                    snapshot
+                                }
+                            };
+                            cached_tree = Some(snapshot);
+                        }
                         if backend.is_none() || !health.available(req.hwnd) || rectangles.len() <= 1
                         {
                             rectangles = hwnd_point_hierarchy(hwnd, req.point, req.bounds);
+                            default_level = 0;
                         }
                     } else {
                         trees.remove(&req.hwnd);
+                        published.remove(&req.hwnd);
                         rectangles.clear();
+                        default_level = 0;
                     }
                     if quitting.load(Ordering::Acquire) {
                         break;
@@ -1710,6 +1902,8 @@ impl UiaProbe {
                         generation: req.generation,
                         valid,
                         rectangles,
+                        default_level,
+                        tree: cached_tree,
                     });
                     unsafe {
                         let _ = PostMessageW(
@@ -1830,6 +2024,7 @@ pub(crate) enum ToolbarIcon {
     Text,
     Serial,
     Mosaic,
+    Privacy,
     Eraser,
     Undo,
     Longshot,
@@ -1879,6 +2074,7 @@ impl ToolbarIcon {
             Self::Text => "文字",
             Self::Serial => "序号",
             Self::Mosaic => "马赛克",
+            Self::Privacy => "隐私遮挡",
             Self::Eraser => "橡皮擦",
             Self::Undo => "撤销 (Ctrl+Z)",
             Self::Longshot => "长截图 (L)",
@@ -1892,9 +2088,49 @@ impl ToolbarIcon {
             Self::Fill => "填充",
         }
     }
+    fn from_config_id(id: &str) -> Option<Self> {
+        Some(match id {
+            "rectangle" => Self::Rectangle,
+            "circle" => Self::Circle,
+            "pen" => Self::Pen,
+            "arrow" => Self::Arrow,
+            "text" => Self::Text,
+            "serial" => Self::Serial,
+            "mosaic" => Self::Mosaic,
+            "privacy" => Self::Privacy,
+            "eraser" => Self::Eraser,
+            "undo" => Self::Undo,
+            "longshot" => Self::Longshot,
+            "record" => Self::Record,
+            "ocr" => Self::Ocr,
+            "quick_ask" => Self::QuickAsk,
+            "pin" => Self::Pin,
+            "save" => Self::Save,
+            "copy" => Self::Copy,
+            "cancel" => Self::Cancel,
+            _ => return None,
+        })
+    }
+    fn group(self) -> u8 {
+        match self {
+            Self::Rectangle
+            | Self::Rounded
+            | Self::Circle
+            | Self::Pen
+            | Self::Arrow
+            | Self::Text
+            | Self::Serial
+            | Self::Mosaic
+            | Self::Privacy
+            | Self::Eraser => 0,
+            Self::Undo => 1,
+            Self::Longshot | Self::Record | Self::Ocr | Self::QuickAsk => 2,
+            Self::Pin | Self::Save | Self::Copy | Self::Cancel | Self::Fill => 3,
+        }
+    }
 }
 #[cfg(test)]
-const CAPTURE_TOOLS: [ToolbarIcon; 17] = [
+const CAPTURE_TOOLS: [ToolbarIcon; 18] = [
     ToolbarIcon::Rectangle,
     ToolbarIcon::Circle,
     ToolbarIcon::Pen,
@@ -1902,6 +2138,7 @@ const CAPTURE_TOOLS: [ToolbarIcon; 17] = [
     ToolbarIcon::Text,
     ToolbarIcon::Serial,
     ToolbarIcon::Mosaic,
+    ToolbarIcon::Privacy,
     ToolbarIcon::Eraser,
     ToolbarIcon::Undo,
     ToolbarIcon::Longshot,
@@ -1958,6 +2195,8 @@ struct CaptureToolbarLayout {
     properties: Rect,
     style_items: Vec<(usize, Rect)>,
     style_dividers: Vec<CaptureDivider>,
+    mosaic_controls: bool,
+    mosaic_strength_rect: Option<Rect>,
 }
 
 impl CaptureToolbarLayout {
@@ -2009,44 +2248,64 @@ impl CaptureToolbarLayout {
     }
 }
 
-const CAPTURE_GROUP_DRAW: [CaptureBarItem; 6] = [
-    CaptureBarItem::Tool(ToolbarIcon::Rectangle),
-    CaptureBarItem::Tool(ToolbarIcon::Pen),
-    CaptureBarItem::Tool(ToolbarIcon::Arrow),
-    CaptureBarItem::Tool(ToolbarIcon::Text),
-    CaptureBarItem::Tool(ToolbarIcon::Mosaic),
-    CaptureBarItem::More,
-];
-const CAPTURE_GROUP_UNDO: [CaptureBarItem; 1] = [CaptureBarItem::Tool(ToolbarIcon::Undo)];
-const CAPTURE_GROUP_SMART: [CaptureBarItem; 3] = [
-    CaptureBarItem::Tool(ToolbarIcon::Longshot),
-    CaptureBarItem::Tool(ToolbarIcon::Ocr),
-    CaptureBarItem::Tool(ToolbarIcon::QuickAsk),
-];
-const CAPTURE_GROUP_FINISH: [CaptureBarItem; 4] = [
-    CaptureBarItem::Tool(ToolbarIcon::Pin),
-    CaptureBarItem::Tool(ToolbarIcon::Save),
-    CaptureBarItem::Tool(ToolbarIcon::Copy),
-    CaptureBarItem::Tool(ToolbarIcon::Cancel),
-];
-const CAPTURE_MORE_DRAW: [ToolbarIcon; 3] = [
-    ToolbarIcon::Circle,
-    ToolbarIcon::Serial,
-    ToolbarIcon::Eraser,
-];
-const CAPTURE_MORE_EXTRA: [ToolbarIcon; 1] = [ToolbarIcon::Record];
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CaptureToolbarConfig {
+    primary: Vec<ToolbarIcon>,
+    more: Vec<ToolbarIcon>,
+}
 
-fn is_more_annotation(tool: ToolbarIcon) -> bool {
-    CAPTURE_MORE_DRAW.contains(&tool)
+impl Default for CaptureToolbarConfig {
+    fn default() -> Self {
+        Self::from_config(&orbment_core::config::VisionCaptureToolbarConfig::default())
+    }
+}
+
+impl CaptureToolbarConfig {
+    fn from_config(config: &orbment_core::config::VisionCaptureToolbarConfig) -> Self {
+        let (primary_ids, more_ids) = config.resolved();
+        Self {
+            primary: primary_ids
+                .into_iter()
+                .filter_map(ToolbarIcon::from_config_id)
+                .collect(),
+            more: more_ids
+                .into_iter()
+                .filter_map(ToolbarIcon::from_config_id)
+                .collect(),
+        }
+    }
+    fn has_more(&self) -> bool {
+        !self.more.is_empty()
+    }
+    fn is_more_annotation(&self, tool: ToolbarIcon) -> bool {
+        tool.annotation()
+            && (self.more.contains(&tool)
+                || (tool == ToolbarIcon::Rounded && self.more.contains(&ToolbarIcon::Rectangle)))
+    }
 }
 
 fn more_tool_label(tool: ToolbarIcon) -> &'static str {
     match tool {
+        ToolbarIcon::Rectangle => "矩形",
+        ToolbarIcon::Rounded => "圆角矩形",
         ToolbarIcon::Circle => "椭圆",
+        ToolbarIcon::Pen => "画笔",
+        ToolbarIcon::Arrow => "箭头",
+        ToolbarIcon::Text => "文字",
         ToolbarIcon::Serial => "序号",
+        ToolbarIcon::Mosaic => "马赛克",
+        ToolbarIcon::Privacy => "隐私遮挡",
         ToolbarIcon::Eraser => "橡皮擦",
+        ToolbarIcon::Undo => "撤销",
+        ToolbarIcon::Longshot => "长截图",
         ToolbarIcon::Record => "录屏",
-        _ => tool.title(),
+        ToolbarIcon::Ocr => "文字识别",
+        ToolbarIcon::QuickAsk => "AI 提问",
+        ToolbarIcon::Pin => "贴图",
+        ToolbarIcon::Save => "保存",
+        ToolbarIcon::Cancel => "取消",
+        ToolbarIcon::Copy => "复制",
+        ToolbarIcon::Fill => "填充",
     }
 }
 
@@ -2072,29 +2331,47 @@ fn capture_bar_item_gap(prev: CaptureBarItem, next: CaptureBarItem, scale: f64) 
     }
 }
 
+fn build_bar_groups(toolbar: &CaptureToolbarConfig) -> Vec<Vec<CaptureBarItem>> {
+    let mut groups: Vec<(u8, Vec<CaptureBarItem>)> = Vec::with_capacity(4);
+    for &tool in &toolbar.primary {
+        let group = tool.group();
+        if let Some((last_group, items)) = groups.last_mut()
+            && *last_group == group
+        {
+            items.push(CaptureBarItem::Tool(tool));
+        } else {
+            groups.push((group, vec![CaptureBarItem::Tool(tool)]));
+        }
+    }
+    if toolbar.has_more() {
+        if let Some((_, items)) = groups.iter_mut().rev().find(|(group, _)| *group == 0) {
+            items.push(CaptureBarItem::More);
+        } else {
+            groups.insert(0, (0, vec![CaptureBarItem::More]));
+        }
+    }
+    groups.into_iter().map(|(_, items)| items).collect()
+}
+
 fn layout_bar_items(
+    toolbar: &CaptureToolbarConfig,
     scale: f64,
     max_width: f64,
 ) -> (f64, f64, Vec<(CaptureBarItem, Rect)>, Vec<CaptureDivider>) {
-    let groups: [&[CaptureBarItem]; 4] = [
-        &CAPTURE_GROUP_DRAW,
-        &CAPTURE_GROUP_UNDO,
-        &CAPTURE_GROUP_SMART,
-        &CAPTURE_GROUP_FINISH,
-    ];
+    let groups = build_bar_groups(toolbar);
     let pad_x = 7. * scale;
     let pad_y = 6. * scale;
     let item_h = 32. * scale;
     let row_gap = 6. * scale;
     let divider_span = 11. * scale;
-    let mut items = Vec::with_capacity(14);
-    let mut dividers = Vec::with_capacity(3);
+    let mut items = Vec::with_capacity(toolbar.primary.len() + usize::from(toolbar.has_more()));
+    let mut dividers = Vec::with_capacity(groups.len().saturating_sub(1));
     let mut row = 0usize;
     let mut cursor_x = pad_x;
     let mut row_has_items = false;
     let mut max_right = pad_x;
 
-    for group in groups {
+    for group in &groups {
         let mut group_w = 0.;
         for (idx, &item) in group.iter().enumerate() {
             if idx > 0 {
@@ -2140,10 +2417,24 @@ fn layout_bar_items(
 }
 
 fn layout_more_items(
+    more: &[ToolbarIcon],
     scale: f64,
     max_width: f64,
 ) -> (f64, f64, Vec<(ToolbarIcon, Rect)>, Vec<CaptureDivider>) {
-    let groups: [&[ToolbarIcon]; 2] = [&CAPTURE_MORE_DRAW, &CAPTURE_MORE_EXTRA];
+    if more.is_empty() {
+        return (0., 0., Vec::new(), Vec::new());
+    }
+    let mut groups: Vec<(u8, Vec<ToolbarIcon>)> = Vec::with_capacity(2);
+    for &tool in more {
+        let group = tool.group();
+        if let Some((last_group, items)) = groups.last_mut()
+            && *last_group == group
+        {
+            items.push(tool);
+        } else {
+            groups.push((group, vec![tool]));
+        }
+    }
     let pad_x = 7. * scale;
     let pad_y = 6. * scale;
     let item_h = 32. * scale;
@@ -2151,17 +2442,18 @@ fn layout_more_items(
     let row_gap = 6. * scale;
     let divider_span = 11. * scale;
     let item_width = |tool: ToolbarIcon| match tool {
-        ToolbarIcon::Eraser => 78. * scale,
+        ToolbarIcon::Privacy | ToolbarIcon::Ocr | ToolbarIcon::QuickAsk => 92. * scale,
+        ToolbarIcon::Mosaic | ToolbarIcon::Eraser | ToolbarIcon::Longshot => 78. * scale,
         _ => 68. * scale,
     };
-    let mut items = Vec::with_capacity(4);
-    let mut dividers = Vec::with_capacity(1);
+    let mut items = Vec::with_capacity(more.len());
+    let mut dividers = Vec::with_capacity(groups.len().saturating_sub(1));
     let mut row = 0usize;
     let mut cursor_x = pad_x;
     let mut row_has_items = false;
     let mut max_right = pad_x;
 
-    for group in groups {
+    for (_, group) in &groups {
         let mut group_w = 0.;
         for (idx, &tool) in group.iter().enumerate() {
             if idx > 0 {
@@ -2274,6 +2566,139 @@ fn layout_style_items(
     let width = max_right + pad_x;
     let height = pad_y * 2. + (row + 1) as f64 * item_h + row as f64 * row_gap;
     (width, height, items, dividers)
+}
+
+struct MosaicStyleBarLayout {
+    width: f64,
+    height: f64,
+    items: Vec<(usize, Rect)>,
+    dividers: Vec<CaptureDivider>,
+    strength_rect: Rect,
+}
+
+fn mosaic_mode_short_label(mode: MosaicMode) -> &'static str {
+    match mode {
+        MosaicMode::Pixel => "像素",
+        MosaicMode::Gaussian => "模糊",
+        MosaicMode::Solid => "纯色",
+        MosaicMode::Stripe => "条纹",
+        MosaicMode::Dot => "波点",
+        MosaicMode::Grid => "格纹",
+        MosaicMode::Sticker => "星星",
+    }
+}
+
+fn layout_mosaic_style_items(scale: f64, max_width: f64) -> MosaicStyleBarLayout {
+    let pad_x = 7. * scale;
+    let pad_y = 6. * scale;
+    let item_h = 28. * scale;
+    let item_gap = 2. * scale;
+    let row_gap = 6. * scale;
+    let divider_span = 9. * scale;
+    let mode_w = 38. * scale;
+    let step_w = 26. * scale;
+    let value_w = 30. * scale;
+    let color_w = 26. * scale;
+    let strength_group_w = step_w * 2. + value_w + item_gap * 2.;
+
+    let mut items = Vec::with_capacity(16);
+    let mut dividers = Vec::with_capacity(2);
+    let mut row = 0usize;
+    let mut cursor_x = pad_x;
+    let mut row_has_items = false;
+    let mut max_right = pad_x;
+
+    let place_group_break = |group_w: f64,
+                             row: &mut usize,
+                             cursor_x: &mut f64,
+                             row_has_items: &mut bool,
+                             dividers: &mut Vec<CaptureDivider>| {
+        if *row_has_items {
+            if *cursor_x + divider_span + group_w + pad_x <= max_width {
+                let row_y = pad_y + *row as f64 * (item_h + row_gap);
+                dividers.push(CaptureDivider {
+                    x: *cursor_x + divider_span / 2.,
+                    y0: row_y + 6. * scale,
+                    y1: row_y + item_h - 6. * scale,
+                });
+                *cursor_x += divider_span;
+            } else {
+                *row += 1;
+                *cursor_x = pad_x;
+                *row_has_items = false;
+            }
+        }
+    };
+
+    // Group 1: 7 mosaic modes (indices 0..=6)
+    let mut first_in_group = true;
+    for index in 0..MosaicMode::ALL.len() {
+        let mut gap = if first_in_group { 0. } else { item_gap };
+        if row_has_items && cursor_x + gap + mode_w + pad_x > max_width {
+            row += 1;
+            cursor_x = pad_x;
+            gap = 0.;
+        }
+        let row_y = pad_y + row as f64 * (item_h + row_gap);
+        items.push((index, ui_rect(cursor_x + gap, row_y, mode_w, item_h)));
+        cursor_x += gap + mode_w;
+        max_right = max_right.max(cursor_x);
+        row_has_items = true;
+        first_in_group = false;
+    }
+
+    // Group 2: strength − / value / + (indices 7 and 8)
+    place_group_break(
+        strength_group_w,
+        &mut row,
+        &mut cursor_x,
+        &mut row_has_items,
+        &mut dividers,
+    );
+    let row_y = pad_y + row as f64 * (item_h + row_gap);
+    items.push((7, ui_rect(cursor_x, row_y, step_w, item_h)));
+    cursor_x += step_w + item_gap;
+    let strength_rect = ui_rect(cursor_x, row_y, value_w, item_h);
+    cursor_x += value_w + item_gap;
+    items.push((8, ui_rect(cursor_x, row_y, step_w, item_h)));
+    cursor_x += step_w;
+    max_right = max_right.max(cursor_x);
+    row_has_items = true;
+
+    // Group 3: 7 fill colors (indices 9..=15)
+    let color_group_w = color_w * COLORS.len() as f64 + item_gap * (COLORS.len() - 1) as f64;
+    place_group_break(
+        color_group_w,
+        &mut row,
+        &mut cursor_x,
+        &mut row_has_items,
+        &mut dividers,
+    );
+    let mut first_color = true;
+    for index in 9..16 {
+        let mut gap = if first_color { 0. } else { item_gap };
+        if row_has_items && cursor_x + gap + color_w + pad_x > max_width {
+            row += 1;
+            cursor_x = pad_x;
+            gap = 0.;
+        }
+        let row_y = pad_y + row as f64 * (item_h + row_gap);
+        items.push((index, ui_rect(cursor_x + gap, row_y, color_w, item_h)));
+        cursor_x += gap + color_w;
+        max_right = max_right.max(cursor_x);
+        row_has_items = true;
+        first_color = false;
+    }
+
+    let width = max_right + pad_x;
+    let height = pad_y * 2. + (row + 1) as f64 * item_h + row as f64 * row_gap;
+    MosaicStyleBarLayout {
+        width,
+        height,
+        items,
+        dividers,
+        strength_rect,
+    }
 }
 const COLORS: [u32; 7] = [
     0xff1677ff, 0xfff5222d, 0xfffaad14, 0xff52c41a, 0xff13c2c2, 0xff262626, 0xffffffff,
@@ -2554,6 +2979,36 @@ impl UiCanvas {
                     }
                 }
             }
+            ToolbarIcon::Privacy => {
+                let mut p = tiny_skia::PathBuilder::new();
+                p.move_to((x + 12.) as f32, (y + 3.5) as f32);
+                p.line_to((x + 19.) as f32, (y + 6.2) as f32);
+                p.line_to((x + 19.) as f32, (y + 11.5) as f32);
+                p.cubic_to(
+                    (x + 19.) as f32,
+                    (y + 16.) as f32,
+                    (x + 15.8) as f32,
+                    (y + 19.) as f32,
+                    (x + 12.) as f32,
+                    (y + 20.8) as f32,
+                );
+                p.cubic_to(
+                    (x + 8.2) as f32,
+                    (y + 19.) as f32,
+                    (x + 5.) as f32,
+                    (y + 16.) as f32,
+                    (x + 5.) as f32,
+                    (y + 11.5) as f32,
+                );
+                p.line_to((x + 5.) as f32, (y + 6.2) as f32);
+                p.close();
+                if let Some(path) = p.finish() {
+                    self.path(path.clone(), (color & 0x00ffffff) | 0x18000000, None);
+                    self.path(path, color, Some(2.1));
+                }
+                self.rounded(ui_rect(x + 8.5, y + 10., 7., 2.1), 0.9, color, None);
+                self.rounded(ui_rect(x + 9.5, y + 13.5, 5., 1.8), 0.9, color, None);
+            }
             ToolbarIcon::Eraser => {
                 line(
                     self,
@@ -2747,7 +3202,7 @@ impl UiCanvas {
     }
 }
 
-fn composite_image(target: &mut CapturedImage, source: &CapturedImage, x: i32, y: i32) {
+pub(crate) fn composite_image(target: &mut CapturedImage, source: &CapturedImage, x: i32, y: i32) {
     for sy in 0.max(-y)..(source.height as i32).min(target.height as i32 - y) {
         for sx in 0.max(-x)..(source.width as i32).min(target.width as i32 - x) {
             let s = &source.pixels[(sy as usize * source.width as usize + sx as usize) * 4..][..4];
@@ -2856,14 +3311,44 @@ enum CapturePhase {
 }
 #[derive(Clone, Copy)]
 enum SelectionDrag {
-    Move { start: Point, rect: Rect },
-    Resize { handle: usize, rect: Rect },
+    Move {
+        start: Point,
+        rect: Rect,
+    },
+    Resize {
+        handle: usize,
+        active_handle: usize,
+        rect: Rect,
+    },
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum MarkDrag {
-    Move { last: Point },
-    Handle { handle: usize },
+    Move {
+        last: Point,
+    },
+    Handle {
+        handle: usize,
+        active_handle: usize,
+        origin: Point,
+        original: Box<Mark>,
+    },
+}
+
+const SMART_CLICK_WAIT: Duration = Duration::from_millis(220);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ManualSelectionLock {
+    hwnd: Option<isize>,
+    rect: Rect,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PendingSmartClick {
+    point: Point,
+    generation: u64,
+    hwnd: isize,
+    deadline: Instant,
 }
 
 struct CaptureEditor {
@@ -2871,12 +3356,17 @@ struct CaptureEditor {
     scene: Scene,
     tool: Option<ToolbarIcon>,
     style: MarkStyle,
+    mosaic: MosaicSettings,
     points: Vec<Point>,
     drag: Option<SelectionDrag>,
     mark_drag: Option<MarkDrag>,
     text: Option<ArrowCommentEditor>,
     probe_point: Option<Point>,
     probe_window: Option<isize>,
+    manual_lock: Option<ManualSelectionLock>,
+    pending_click: Option<PendingSmartClick>,
+    smart_resolved: bool,
+    selecting_dragged: bool,
     pressed_tool: Option<ToolbarIcon>,
     pressed_style: Option<usize>,
     pressed_more: bool,
@@ -2894,17 +3384,33 @@ impl Default for CaptureEditor {
                 width: 4.,
                 ..Default::default()
             },
+            mosaic: MosaicSettings::default(),
             points: Vec::new(),
             drag: None,
             mark_drag: None,
             text: None,
             probe_point: None,
             probe_window: None,
+            manual_lock: None,
+            pending_click: None,
+            smart_resolved: false,
+            selecting_dragged: false,
             pressed_tool: None,
             pressed_style: None,
             pressed_more: false,
             more_open: false,
             pressing_controls: false,
+        }
+    }
+}
+impl CaptureEditor {
+    fn sync_from_mark(&mut self, mark: &Mark) {
+        self.style = mark.style.clone();
+        if let MarkKind::Mosaic { mode, strength, .. }
+        | MarkKind::AutoMosaic { mode, strength, .. } = mark.kind
+        {
+            self.mosaic.mode = mode;
+            self.mosaic.set_strength_for(mode, strength);
         }
     }
 }
@@ -2967,6 +3473,34 @@ fn is_key_repeat(lparam: LPARAM) -> bool {
     (lparam.0 & (1 << 30)) != 0
 }
 
+#[derive(Clone, Debug, PartialEq)]
+enum PrivacyShapeKey {
+    Rectangle,
+    Rounded(f64),
+    Polygon(Vec<Point>),
+    Ratio(f64, f64),
+    Size(u32, u32),
+}
+
+impl From<&SelectionShape> for PrivacyShapeKey {
+    fn from(shape: &SelectionShape) -> Self {
+        match shape {
+            SelectionShape::Rectangle => Self::Rectangle,
+            SelectionShape::Rounded { radius } => Self::Rounded(*radius),
+            SelectionShape::Polygon(points) => Self::Polygon(points.clone()),
+            SelectionShape::Ratio { width, height } => Self::Ratio(*width, *height),
+            SelectionShape::Size { width, height } => Self::Size(*width, *height),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct CapturePrivacySnapshot {
+    selection: Rect,
+    shape: PrivacyShapeKey,
+    scene_revision: u64,
+}
+
 struct OverlayState {
     windows: Vec<isize>,
     snapshots: Vec<WindowSnapshot>,
@@ -2976,7 +3510,9 @@ struct OverlayState {
     cursor: Point,
     shape: SelectionShape,
     hierarchy: Vec<Rect>,
+    default_level: usize,
     level: usize,
+    window_trees: HashMap<isize, Arc<WindowTree<()>>>,
     generation: u64,
     probe: UiaProbe,
     events: Vec<CaptureEvent>,
@@ -2988,8 +3524,11 @@ struct OverlayState {
     mask: u32,
     color_format: usize,
     smart: bool,
+    toolbar: CaptureToolbarConfig,
+    default_mosaic: MosaicSettings,
     editing: CaptureEditor,
     preview_epoch: u64,
+    privacy: PrivacySession<CapturePrivacySnapshot>,
 }
 struct ControlSprite {
     pixels: CapturedImage,
@@ -3678,7 +4217,9 @@ impl CaptureAndPinWindows {
             cursor: Point::default(),
             shape: SelectionShape::default(),
             hierarchy: Vec::new(),
+            default_level: 0,
             level: 0,
+            window_trees: HashMap::new(),
             generation: 0,
             probe,
             events: Vec::new(),
@@ -3690,8 +4231,11 @@ impl CaptureAndPinWindows {
             mask: 0x80000000,
             color_format: 0,
             smart: true,
+            toolbar: CaptureToolbarConfig::default(),
+            default_mosaic: MosaicSettings::default(),
             editing: CaptureEditor::default(),
             preview_epoch: 0,
+            privacy: PrivacySession::default(),
         }));
         let mut result = Self {
             windows: Vec::new(),
@@ -3795,6 +4339,17 @@ impl CaptureAndPinWindows {
         let mut state = self.state.borrow_mut();
         state.mask = u32::from_str_radix(&config.unselected_mask_color, 16).unwrap_or(0x80000000);
         state.smart = config.select_mode.eq_ignore_ascii_case("Smart");
+        let toolbar = CaptureToolbarConfig::from_config(&config.toolbar);
+        if state.toolbar != toolbar {
+            state.toolbar = toolbar;
+            if !state.toolbar.has_more() {
+                state.editing.more_open = false;
+            }
+            state.preview_epoch = state.preview_epoch.wrapping_add(1);
+        }
+    }
+    pub fn configure_mark(&mut self, config: &orbment_core::config::VisionMarkConfig) {
+        self.state.borrow_mut().configure_mark(config);
     }
     pub fn set_passive(&mut self, passive: bool) -> Result<()> {
         self.state.borrow_mut().passive = passive;
@@ -3860,10 +4415,12 @@ impl Drop for CaptureAndPinWindows {
         {
             let mut state = self.state.borrow_mut();
             state.finished = true;
+            state.cancel_privacy();
             state.windows.clear();
         }
         for (hwnd, _) in &self.windows {
             unsafe {
+                let _ = KillTimer(Some(*hwnd), PRIVACY_NOTICE_TIMER_ID);
                 SetWindowLongPtrW(*hwnd, GWLP_USERDATA, 0);
                 let _ = DestroyWindow(*hwnd);
             }
@@ -3872,9 +4429,139 @@ impl Drop for CaptureAndPinWindows {
 }
 
 impl OverlayState {
+    fn configure_mark(&mut self, config: &orbment_core::config::VisionMarkConfig) {
+        self.default_mosaic.apply_config(&config.mosaic);
+        self.privacy.styles = config.privacy_masks.clone();
+        self.editing.mosaic = self.default_mosaic;
+    }
     fn redraw(&mut self) {
+        self.invalidate_stale_privacy();
         self.preview_epoch = self.preview_epoch.wrapping_add(1);
         self.invalidate_windows();
+    }
+    fn current_privacy_snapshot(&self) -> Option<CapturePrivacySnapshot> {
+        if self.finished
+            || self.passive
+            || self.editing.phase != CapturePhase::Editing
+            || self.editing.drag.is_some()
+            || self.editing.mark_drag.is_some()
+            || !self.editing.points.is_empty()
+            || self.editing.text.is_some()
+        {
+            return None;
+        }
+        let selection = self.selection?;
+        Some(CapturePrivacySnapshot {
+            selection,
+            shape: PrivacyShapeKey::from(&self.shape),
+            scene_revision: self.editing.scene.revision(),
+        })
+    }
+    fn arm_privacy_notice_timer(&self) {
+        if let Some(&hwnd) = self.windows.first() {
+            unsafe {
+                SetTimer(
+                    Some(HWND(hwnd as *mut _)),
+                    PRIVACY_NOTICE_TIMER_ID,
+                    crate::PRIVACY_NOTICE_DURATION_MS,
+                    None,
+                );
+            }
+        }
+    }
+    fn kill_privacy_notice_timer(&self) {
+        if let Some(&hwnd) = self.windows.first() {
+            unsafe {
+                let _ = KillTimer(Some(HWND(hwnd as *mut _)), PRIVACY_NOTICE_TIMER_ID);
+            }
+        }
+    }
+    fn cancel_privacy(&mut self) {
+        self.kill_privacy_notice_timer();
+        self.privacy.cancel();
+    }
+    fn invalidate_stale_privacy(&mut self) {
+        if self.privacy.is_in_flight()
+            && !self
+                .current_privacy_snapshot()
+                .is_some_and(|snapshot| self.privacy.is_active_for(&snapshot))
+        {
+            self.privacy.cancel();
+        }
+    }
+    fn privacy_notice(&self) -> Option<PrivacyNotice> {
+        if self.passive || self.editing.phase != CapturePhase::Editing {
+            return None;
+        }
+        self.privacy
+            .notice_for(self.current_privacy_snapshot().as_ref())
+    }
+    fn request_privacy(&mut self) {
+        if self.finished || self.passive || self.editing.phase != CapturePhase::Editing {
+            return;
+        }
+        self.commit_mark_drag();
+        self.commit_text();
+        self.commit_mark();
+        self.editing.more_open = false;
+        let Some(snapshot) = self.current_privacy_snapshot() else {
+            return;
+        };
+        if self.privacy.is_active_for(&snapshot) {
+            return;
+        }
+        let Ok((image, rect)) = self.selection_image(false) else {
+            self.privacy.cancel();
+            self.privacy.set_notice(Some(PrivacyNotice::Failed));
+            self.arm_privacy_notice_timer();
+            self.redraw();
+            return;
+        };
+        let offset = Point {
+            x: rect.x - snapshot.selection.x,
+            y: rect.y - snapshot.selection.y,
+        };
+        self.kill_privacy_notice_timer();
+        let wake_hwnd = self.windows.first().copied().unwrap_or(0);
+        if self
+            .privacy
+            .begin(snapshot, image, offset, wake_hwnd, PRIVACY_READY_MESSAGE)
+            .is_err()
+        {
+            self.arm_privacy_notice_timer();
+        }
+        self.redraw();
+    }
+    fn handle_privacy_ready(&mut self) {
+        let mut redraw = false;
+        for result in self.privacy.drain() {
+            let current = self.current_privacy_snapshot();
+            match self
+                .privacy
+                .accept(result, current.as_ref(), &mut self.editing.scene)
+            {
+                PrivacyApply::Ignored => {}
+                PrivacyApply::Stale | PrivacyApply::Applied(_) => {
+                    self.kill_privacy_notice_timer();
+                    redraw = true;
+                }
+                PrivacyApply::Empty | PrivacyApply::Failed => {
+                    self.arm_privacy_notice_timer();
+                    redraw = true;
+                }
+            }
+        }
+        if redraw {
+            self.redraw();
+        }
+    }
+    fn handle_privacy_notice_timer(&mut self, hwnd: HWND) {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), PRIVACY_NOTICE_TIMER_ID);
+        }
+        if self.privacy.clear_transient_notice() {
+            self.redraw();
+        }
     }
     fn invalidate_windows(&self) {
         for hwnd in &self.windows {
@@ -4007,9 +4694,11 @@ impl OverlayState {
         Ok((image, rect))
     }
     fn finish(&mut self, action: CaptureAction) -> Result<Vec<isize>> {
+        self.cancel_privacy();
         self.commit_mark_drag();
         self.commit_text();
         self.commit_mark();
+        self.editing.drag = None;
         self.editing.more_open = false;
         self.cancel_pointer();
         let (image, rect) = self.selection_image(false)?;
@@ -4029,6 +4718,7 @@ impl OverlayState {
             .find_map(|(monitor, image)| sample_color(image, monitor.bounds, self.cursor))
     }
     fn finish_text(&mut self, kind: CaptureTextKind) -> Result<Vec<isize>> {
+        self.cancel_privacy();
         let text = match kind {
             CaptureTextKind::Color => format_color(
                 self.sampled_color()
@@ -4043,12 +4733,14 @@ impl OverlayState {
         Ok(self.windows.clone())
     }
     fn cancel(&mut self) -> Vec<isize> {
+        self.cancel_privacy();
         self.cancel_pointer();
         self.finished = true;
         self.events.push(CaptureEvent::Cancelled);
         self.windows.clone()
     }
     fn enter_editing(&mut self, desktop: Rect) {
+        self.cancel_privacy();
         if let Some(rect) = self.selection.and_then(|r| r.intersection(desktop))
             && rect.width >= 1.
             && rect.height >= 1.
@@ -4060,6 +4752,9 @@ impl OverlayState {
                 rect.height.floor(),
             ));
             self.editing.phase = CapturePhase::Editing;
+            self.editing.manual_lock = None;
+            self.editing.pending_click = None;
+            self.editing.selecting_dragged = false;
             self.generation += 1;
             self.origin = None;
         }
@@ -4072,16 +4767,45 @@ impl OverlayState {
             return false;
         };
         self.editing = CaptureEditor::default();
+        self.editing.mosaic = self.default_mosaic;
         self.shape = SelectionShape::Rectangle;
         self.selection = Some(rect);
         self.hierarchy.clear();
+        self.default_level = 0;
         self.level = 0;
         self.enter_editing(desktop);
         true
     }
+    fn begin_selection_press(&mut self, hwnd: HWND, point: Point) {
+        self.cursor = point;
+        self.editing.pending_click = None;
+        self.editing.selecting_dragged = false;
+        self.smart_hover(hwnd);
+        self.origin = Some(point);
+        if let SelectionShape::Polygon(points) = &mut self.shape {
+            points.clear();
+            points.push(point);
+        }
+    }
+    fn begin_manual_drag(&mut self, origin: Point, point: Point) {
+        self.editing.selecting_dragged = true;
+        self.editing.pending_click = None;
+        self.editing.manual_lock = None;
+        self.selection = Some(self.shape.constrain(origin, point));
+        if let SelectionShape::Polygon(points) = &mut self.shape {
+            points.push(point);
+        }
+    }
     fn release_selection(&mut self, desktop: Rect) -> Option<CaptureAction> {
+        self.release_selection_at(desktop, Instant::now())
+    }
+    fn release_selection_at(&mut self, desktop: Rect, now: Instant) -> Option<CaptureAction> {
         let origin = self.origin.take()?;
-        if (origin.x - self.cursor.x).hypot(origin.y - self.cursor.y) > 3. {
+        let dragged = std::mem::take(&mut self.editing.selecting_dragged)
+            || (origin.x - self.cursor.x).hypot(origin.y - self.cursor.y) > 3.;
+        if dragged {
+            self.editing.pending_click = None;
+            self.editing.manual_lock = None;
             self.selection = Some(self.shape.constrain(origin, self.cursor));
         }
         if let SelectionShape::Polygon(points) = &self.shape
@@ -4096,10 +4820,102 @@ impl OverlayState {
                 max.y = max.y.max(p.y);
             }
             self.selection = Some(Rect::from_points(min, max));
+        } else if !dragged && self.smart {
+            let locked = self.editing.manual_lock.is_some_and(|lock| {
+                lock.hwnd == self.editing.probe_window && lock.rect.contains(origin)
+            });
+            let ready = locked
+                || (self.editing.smart_resolved
+                    && self.selection.is_some_and(|rect| rect.contains(origin)));
+            if !ready {
+                if let Some(hwnd) = self.editing.probe_window
+                    && self.editing.probe_point == Some(origin)
+                {
+                    self.editing.pending_click = Some(PendingSmartClick {
+                        point: origin,
+                        generation: self.generation,
+                        hwnd,
+                        deadline: now + SMART_CLICK_WAIT,
+                    });
+                }
+                return None;
+            }
         }
         self.enter_editing(desktop);
         (self.longshot_on_release && self.editing.phase == CapturePhase::Editing)
             .then_some(CaptureAction::Longshot)
+    }
+    fn step_hierarchy(&mut self, backwards: bool) -> bool {
+        let n = self.hierarchy.len();
+        if self.editing.phase != CapturePhase::Selecting || n == 0 || self.origin.is_some() {
+            return false;
+        }
+        self.editing.pending_click = None;
+        self.level = if backwards {
+            (self.level + n - 1) % n
+        } else {
+            (self.level + 1) % n
+        };
+        let rect = self.hierarchy[self.level];
+        self.selection = Some(rect);
+        self.editing.manual_lock = Some(ManualSelectionLock {
+            hwnd: self.editing.probe_window,
+            rect,
+        });
+        self.generation += 1;
+        true
+    }
+    fn toggle_window_hierarchy(&mut self) {
+        if self.origin.is_some() || self.hierarchy.is_empty() {
+            return;
+        }
+        self.editing.pending_click = None;
+        let last = self.hierarchy.len() - 1;
+        if self.level == self.default_level
+            && (self.level != last || self.editing.manual_lock.is_none())
+        {
+            self.level = last;
+            let rect = self.hierarchy[last];
+            self.selection = Some(rect);
+            self.editing.manual_lock = Some(ManualSelectionLock {
+                hwnd: self.editing.probe_window,
+                rect,
+            });
+            self.generation += 1;
+        } else {
+            self.editing.manual_lock = None;
+            let target = self.hierarchy[self.default_level];
+            if self.default_level == last {
+                self.editing.probe_point = None;
+            } else if target.contains(self.cursor) {
+                self.level = self.default_level;
+                self.selection = Some(target);
+            } else {
+                self.editing.probe_point = None;
+                if let Some(hwnd) = self.editing.probe_window
+                    && let Some(hit) = self.cached_smart_hit(hwnd, self.cursor)
+                {
+                    self.set_hierarchy_with_default(hit.rectangles, hit.default_level);
+                    self.editing.smart_resolved = true;
+                } else {
+                    self.selection = None;
+                    self.hierarchy.clear();
+                    self.default_level = 0;
+                    self.level = 0;
+                    self.editing.smart_resolved = false;
+                }
+            }
+        }
+    }
+    fn expire_pending_click(&mut self, now: Instant) -> bool {
+        if let Some(pending) = self.editing.pending_click
+            && now >= pending.deadline
+        {
+            self.editing.pending_click = None;
+            self.editing.probe_point = None;
+            return true;
+        }
+        false
     }
     #[cfg(test)]
     fn key_down(
@@ -4176,14 +4992,7 @@ impl OverlayState {
         }
         match key {
             key if selecting && key == VK_TAB.0 => {
-                if self.origin.is_none() && !self.hierarchy.is_empty() {
-                    self.level = if self.level == 0 {
-                        self.hierarchy.len() - 1
-                    } else {
-                        0
-                    };
-                    self.selection = Some(self.hierarchy[self.level]);
-                }
+                self.toggle_window_hierarchy();
             }
             key if !selecting && (key == VK_DELETE.0 || key == VK_BACK.0) => {
                 self.cancel_pointer();
@@ -4424,8 +5233,8 @@ impl OverlayState {
             },
             Some(ToolbarIcon::Mosaic) => MarkKind::Mosaic {
                 bounds,
-                mode: MosaicMode::Pixel,
-                strength: style.width.max(4.),
+                mode: self.editing.mosaic.mode,
+                strength: self.editing.mosaic.strength(),
             },
             Some(ToolbarIcon::Eraser) => {
                 style.width = style.width.max(12.);
@@ -4469,6 +5278,22 @@ impl OverlayState {
         if self.editing.tool == Some(ToolbarIcon::Eraser) {
             return None;
         }
+        if let Some(drag) = &self.editing.mark_drag {
+            return Some(match drag {
+                MarkDrag::Move { .. } => IDC_SIZEALL,
+                MarkDrag::Handle {
+                    active_handle,
+                    original,
+                    ..
+                } => match original.kind {
+                    MarkKind::Arrow { .. }
+                    | MarkKind::Polyline { .. }
+                    | MarkKind::Magnifier { .. }
+                    | MarkKind::Sequence { .. } => IDC_SIZEALL,
+                    _ => handle_cursor(*active_handle),
+                },
+            });
+        }
         if let Some(handle) = self.mark_handle_at(point) {
             let mark = self.editing.scene.selected_mark()?;
             return Some(match mark.kind {
@@ -4476,12 +5301,7 @@ impl OverlayState {
                 | MarkKind::Polyline { .. }
                 | MarkKind::Magnifier { .. }
                 | MarkKind::Sequence { .. } => IDC_SIZEALL,
-                _ => match handle {
-                    0 | 4 => IDC_SIZENWSE,
-                    2 | 6 => IDC_SIZENESW,
-                    1 | 5 => IDC_SIZENS,
-                    _ => IDC_SIZEWE,
-                },
+                _ => handle_cursor(handle),
             });
         }
         if self.selection.is_some_and(|rect| rect.contains(point))
@@ -4494,6 +5314,37 @@ impl OverlayState {
             Some(IDC_SIZEALL)
         } else {
             None
+        }
+    }
+    fn cursor_for(&self, point: Point) -> PCWSTR {
+        if self.editing.phase == CapturePhase::Selecting {
+            IDC_CROSS
+        } else if self.editing.mark_drag.is_some()
+            && let Some(cursor) = self.mark_cursor(point)
+        {
+            cursor
+        } else if let Some(drag) = self.editing.drag {
+            match drag {
+                SelectionDrag::Move { .. } => IDC_SIZEALL,
+                SelectionDrag::Resize { active_handle, .. } => handle_cursor(active_handle),
+            }
+        } else if self.tool_at(point).is_some()
+            || self.more_toggle_at(point)
+            || self.style_at(point).is_some()
+        {
+            IDC_HAND
+        } else if let Some(cursor) = self.mark_cursor(point) {
+            cursor
+        } else if let Some(handle) = self.handle_at(point) {
+            handle_cursor(handle)
+        } else if self.selection.is_some_and(|r| r.contains(point)) {
+            match self.editing.tool {
+                Some(ToolbarIcon::Text) => IDC_IBEAM,
+                Some(_) => IDC_CROSS,
+                None => IDC_SIZEALL,
+            }
+        } else {
+            IDC_ARROW
         }
     }
     fn begin_mark_drag(&mut self, point: Point) -> bool {
@@ -4510,13 +5361,19 @@ impl OverlayState {
             self.editing.scene.clear_selection();
             return false;
         }
-        let Some(mark) = self.editing.scene.selected_mark() else {
+        let Some(mark) = self.editing.scene.selected_mark().cloned() else {
             return false;
         };
         let handle = selected_handle.or_else(|| mark.handle_at(local, 8.));
-        self.editing.style = mark.style.clone();
+        let selected_mark = mark.clone();
+        self.editing.sync_from_mark(&selected_mark);
         self.editing.mark_drag = Some(match handle {
-            Some(handle) => MarkDrag::Handle { handle },
+            Some(handle) => MarkDrag::Handle {
+                handle,
+                active_handle: handle,
+                origin: local,
+                original: Box::new(mark),
+            },
             None => MarkDrag::Move { last: local },
         });
         self.editing.scene.begin_edit();
@@ -4524,20 +5381,80 @@ impl OverlayState {
     }
     fn drag_mark(&mut self, point: Point) {
         let local = self.mark_point(point);
-        match self.editing.mark_drag {
+        match &mut self.editing.mark_drag {
             Some(MarkDrag::Move { last }) => {
+                let (dx, dy) = (local.x - last.x, local.y - last.y);
                 self.editing
                     .scene
-                    .edit_selected(|mark| mark.translate(local.x - last.x, local.y - last.y));
-                self.editing.mark_drag = Some(MarkDrag::Move { last: local });
+                    .edit_selected(|mark| mark.translate(dx, dy));
+                *last = local;
             }
-            Some(MarkDrag::Handle { handle }) => {
-                self.editing
-                    .scene
-                    .edit_selected(|mark| mark.resize_by_handle(handle, local));
+            Some(MarkDrag::Handle {
+                handle,
+                active_handle,
+                origin,
+                original,
+            }) => {
+                let handle = *handle;
+                let origin = *origin;
+                let mut next_handle = handle;
+                self.editing.scene.edit_selected(|mark| {
+                    mark.clone_from(original);
+                    if local == origin {
+                        return;
+                    }
+                    let target = original
+                        .control_points()
+                        .get(handle)
+                        .map_or(local, |anchor| Point {
+                            x: anchor.x + local.x - origin.x,
+                            y: anchor.y + local.y - origin.y,
+                        });
+                    next_handle = mark.resize_by_handle_tracking(handle, target);
+                });
+                *active_handle = next_handle;
             }
             None => {}
         }
+    }
+    fn drag_selection(&mut self, point: Point, desktop: Rect) {
+        let Some(drag) = &mut self.editing.drag else {
+            return;
+        };
+        let next = match *drag {
+            SelectionDrag::Move { start, rect } => {
+                let x = (rect.x + point.x - start.x).clamp(
+                    desktop.x,
+                    (desktop.x + desktop.width - rect.width).max(desktop.x),
+                );
+                let y = (rect.y + point.y - start.y).clamp(
+                    desktop.y,
+                    (desktop.y + desktop.height - rect.height).max(desktop.y),
+                );
+                if let Some(previous) = self.selection
+                    && let SelectionShape::Polygon(points) = &mut self.shape
+                {
+                    for p in points {
+                        p.x += x - previous.x;
+                        p.y += y - previous.y;
+                    }
+                }
+                ui_rect(x, y, rect.width, rect.height)
+            }
+            SelectionDrag::Resize {
+                handle,
+                ref mut active_handle,
+                rect,
+            } => {
+                if matches!(self.shape, SelectionShape::Polygon(_)) {
+                    self.shape = SelectionShape::Rectangle;
+                }
+                let (next, active) = resized_selection_with_handle(rect, handle, point, desktop);
+                *active_handle = active;
+                next
+            }
+        };
+        self.selection = Some(next);
     }
     fn commit_mark_drag(&mut self) {
         if self.editing.mark_drag.take().is_some() {
@@ -4597,10 +5514,24 @@ impl OverlayState {
     fn handle_at(&self, point: Point) -> Option<usize> {
         self.handles()
             .iter()
-            .position(|p| (p.x - point.x).hypot(p.y - point.y) <= 9. * self.scale_at(*p))
+            .enumerate()
+            .map(|(index, p)| (index, (p.x - point.x).hypot(p.y - point.y), *p))
+            .filter(|(_, distance, p)| *distance <= 9. * self.scale_at(*p))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(index, _, _)| index)
     }
     fn styles_visible(&self) -> bool {
         self.editing.tool.is_some() || self.editing.scene.selected_mark().is_some()
+    }
+    fn mosaic_controls_active(&self) -> bool {
+        if let Some(mark) = self.editing.scene.selected_mark() {
+            matches!(
+                mark.kind,
+                MarkKind::Mosaic { .. } | MarkKind::AutoMosaic { .. }
+            )
+        } else {
+            self.editing.tool == Some(ToolbarIcon::Mosaic)
+        }
     }
     fn toolbar_layout(&self) -> Option<CaptureToolbarLayout> {
         if self.editing.phase != CapturePhase::Editing {
@@ -4614,7 +5545,8 @@ impl OverlayState {
         let dpi_scale = self.ui_scale();
         let mut s = dpi_scale.min((monitor.width - 8.).max(1.) / 132.).max(0.25);
         let styles_visible = self.styles_visible();
-        let more_open = self.editing.more_open;
+        let mosaic_controls = self.mosaic_controls_active();
+        let more_open = self.editing.more_open && self.toolbar.has_more();
 
         let (
             bar_w,
@@ -4629,17 +5561,32 @@ impl OverlayState {
             style_h,
             mut style_items,
             mut style_dividers,
+            mut mosaic_strength_rect,
         ) = {
             let mut attempt = 0;
             loop {
                 let max_w = (monitor.width - 8. * s).max(1.);
-                let (bar_w, bar_h, bar_items, bar_dividers) = layout_bar_items(s, max_w);
+                let (bar_w, bar_h, bar_items, bar_dividers) =
+                    layout_bar_items(&self.toolbar, s, max_w);
                 let (more_w, more_h, more_items, more_dividers) = if more_open {
-                    layout_more_items(s, max_w)
+                    layout_more_items(&self.toolbar.more, s, max_w)
                 } else {
                     (0., 0., Vec::new(), Vec::new())
                 };
-                let (style_w, style_h, style_items, style_dividers) = layout_style_items(s, max_w);
+                let (style_w, style_h, style_items, style_dividers, mosaic_strength_rect) =
+                    if mosaic_controls {
+                        let layout = layout_mosaic_style_items(s, max_w);
+                        (
+                            layout.width,
+                            layout.height,
+                            layout.items,
+                            layout.dividers,
+                            Some(layout.strength_rect),
+                        )
+                    } else {
+                        let (w, h, items, dividers) = layout_style_items(s, max_w);
+                        (w, h, items, dividers, None)
+                    };
                 let sub_gap = 6. * s;
                 let total_h = bar_h
                     + if more_open { sub_gap + more_h } else { 0. }
@@ -4662,6 +5609,7 @@ impl OverlayState {
                         style_h,
                         style_items,
                         style_dividers,
+                        mosaic_strength_rect,
                     );
                 }
                 s = (s * 0.95 * (monitor.height - 8. * s).max(1.) / total_h).max(0.25);
@@ -4822,6 +5770,10 @@ impl OverlayState {
             divider.y0 += properties.y;
             divider.y1 += properties.y;
         }
+        if let Some(value_rect) = &mut mosaic_strength_rect {
+            value_rect.x += properties.x;
+            value_rect.y += properties.y;
+        }
 
         Some(CaptureToolbarLayout {
             scale: s,
@@ -4834,6 +5786,8 @@ impl OverlayState {
             properties,
             style_items,
             style_dividers,
+            mosaic_controls,
+            mosaic_strength_rect,
         })
     }
     #[cfg(test)]
@@ -4877,10 +5831,23 @@ impl OverlayState {
     fn capture_item_tooltip(&self, item: CaptureBarItem) -> String {
         match item {
             CaptureBarItem::More => {
-                if let Some(tool) = self.editing.tool.filter(|t| is_more_annotation(*t)) {
+                if let Some(tool) = self
+                    .editing
+                    .tool
+                    .filter(|&tool| self.toolbar.is_more_annotation(tool))
+                {
                     format!("更多工具 · 当前：{}", more_tool_label(tool))
+                } else if self.toolbar.more.is_empty() {
+                    "更多工具".into()
                 } else {
-                    "更多工具 (椭圆 / 序号 / 橡皮擦 / 录屏)".into()
+                    let names = self
+                        .toolbar
+                        .more
+                        .iter()
+                        .map(|&tool| more_tool_label(tool))
+                        .collect::<Vec<_>>()
+                        .join(" / ");
+                    format!("更多工具 ({names})")
                 }
             }
             CaptureBarItem::Tool(tool) => match tool {
@@ -4891,7 +5858,62 @@ impl OverlayState {
             },
         }
     }
+    fn apply_mosaic_style(&mut self, index: usize) {
+        let mut update_kind = false;
+        let mut update_color = false;
+        match index {
+            0..=6 => {
+                self.editing.mosaic.mode = MosaicMode::ALL[index];
+                update_kind = true;
+            }
+            7 => {
+                update_kind = self.editing.mosaic.step(-1);
+            }
+            8 => {
+                update_kind = self.editing.mosaic.step(1);
+            }
+            9..=15 => {
+                self.editing.style.argb = COLORS[index - 9];
+                update_color = true;
+            }
+            _ => {}
+        }
+        if update_kind || update_color {
+            let mode = self.editing.mosaic.mode;
+            let strength = self.editing.mosaic.strength();
+            let argb = self.editing.style.argb;
+            self.editing.scene.begin_edit();
+            self.editing.scene.edit_selected(|mark| {
+                if update_color {
+                    mark.style.argb = argb;
+                }
+                if update_kind {
+                    match &mut mark.kind {
+                        MarkKind::Mosaic {
+                            mode: current_mode,
+                            strength: current_strength,
+                            ..
+                        }
+                        | MarkKind::AutoMosaic {
+                            mode: current_mode,
+                            strength: current_strength,
+                            ..
+                        } => {
+                            *current_mode = mode;
+                            *current_strength = strength;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            self.editing.scene.commit_edit();
+        }
+    }
     fn apply_style(&mut self, index: usize) {
+        if self.mosaic_controls_active() {
+            self.apply_mosaic_style(index);
+            return;
+        }
         match index {
             0..=2 => {
                 self.editing.tool = Some(
@@ -4956,10 +5978,24 @@ impl OverlayState {
         if let Some(tool) = tool.filter(|tool| self.tool_at(point) == Some(*tool)) {
             self.editing.more_open = false;
             if tool.annotation() {
-                self.editing.tool = (self.editing.tool != Some(tool)).then_some(tool);
+                let next = (self.editing.tool != Some(tool)).then_some(tool);
+                self.editing.tool = next;
+                if next == Some(ToolbarIcon::Mosaic)
+                    && !self.editing.scene.selected_mark().is_some_and(|mark| {
+                        matches!(
+                            mark.kind,
+                            MarkKind::Mosaic { .. } | MarkKind::AutoMosaic { .. }
+                        )
+                    })
+                {
+                    self.editing.scene.clear_selection();
+                }
             } else if tool == ToolbarIcon::Undo {
                 self.cancel_pointer();
                 self.editing.scene.undo();
+            } else if tool == ToolbarIcon::Privacy {
+                self.cancel_pointer();
+                self.request_privacy();
             } else {
                 return (true, Some(tool));
             }
@@ -4971,7 +6007,26 @@ impl OverlayState {
     }
     fn cancel_pointer(&mut self) {
         self.origin = None;
-        self.editing.drag = None;
+        self.editing.selecting_dragged = false;
+        self.editing.pending_click = None;
+        if let Some(drag) = self.editing.drag.take() {
+            match drag {
+                SelectionDrag::Move { rect, .. } => {
+                    if let Some(current) = self.selection
+                        && let SelectionShape::Polygon(points) = &mut self.shape
+                    {
+                        for p in points {
+                            p.x += rect.x - current.x;
+                            p.y += rect.y - current.y;
+                        }
+                    }
+                    self.selection = Some(rect);
+                }
+                SelectionDrag::Resize { rect, .. } => {
+                    self.selection = Some(rect);
+                }
+            }
+        }
         if self.editing.mark_drag.take().is_some() {
             self.editing.scene.cancel_edit();
         }
@@ -4981,9 +6036,16 @@ impl OverlayState {
         self.editing.pressed_more = false;
         self.editing.pressing_controls = false;
     }
+    fn cached_smart_hit(&self, hwnd: isize, point: Point) -> Option<QueryHit> {
+        let tree = self.window_trees.get(&hwnd)?;
+        let hit = tree.query_cached(point);
+        let usable = (hit.complete && hit.rectangles.len() > 1) || hit.hit_list_item;
+        usable.then_some(hit)
+    }
     fn smart_hover(&mut self, hwnd: HWND) -> bool {
         if !self.smart
             || self.origin.is_some()
+            || self.editing.pending_click.is_some()
             || self.editing.phase != CapturePhase::Selecting
             || self.editing.probe_point == Some(self.cursor)
         {
@@ -4991,24 +6053,60 @@ impl OverlayState {
         }
         let previous = self.selection;
         let point = self.cursor;
-        self.editing.probe_point = Some(point);
-        self.generation += 1;
-        let Some(window) = self
+        let window = self
             .snapshots
             .iter()
             .find(|w| w.bounds.contains(point))
-            .cloned()
-        else {
+            .cloned();
+        if let Some(lock) = self.editing.manual_lock {
+            if lock.hwnd == window.as_ref().map(|w| w.hwnd) && lock.rect.contains(point) {
+                self.editing.probe_point = Some(point);
+                return false;
+            }
+            self.editing.manual_lock = None;
+        }
+        self.editing.probe_point = Some(point);
+        self.generation += 1;
+        let Some(window) = window else {
             self.editing.probe_window = None;
+            self.editing.smart_resolved = false;
             self.selection = None;
             self.hierarchy.clear();
+            self.default_level = 0;
+            self.level = 0;
             return previous != self.selection;
         };
         let switched = self.editing.probe_window != Some(window.hwnd);
         self.editing.probe_window = Some(window.hwnd);
-        // Keep the last resolved element illuminated until this point's probe completes.
-        if switched || self.selection.is_none() {
+        if let Some(hit) = self.cached_smart_hit(window.hwnd, point) {
+            self.set_hierarchy_with_default(hit.rectangles, hit.default_level);
+            self.editing.smart_resolved = true;
+            if !hit.complete {
+                self.probe.submit(ProbeRequest {
+                    hwnd: window.hwnd,
+                    point,
+                    bounds: window.bounds,
+                    generation: self.generation,
+                    wake: hwnd.0 as isize,
+                });
+            }
+            return previous != self.selection;
+        }
+        if switched {
             self.set_hierarchy(vec![window.bounds]);
+            self.editing.smart_resolved = false;
+        } else if let Some(current) = self.selection {
+            if !current.contains(point) {
+                self.selection = None;
+                self.hierarchy.clear();
+                self.default_level = 0;
+                self.level = 0;
+                self.editing.smart_resolved = false;
+            } else if current == window.bounds {
+                self.editing.smart_resolved = false;
+            }
+        } else {
+            self.editing.smart_resolved = false;
         }
         self.probe.submit(ProbeRequest {
             hwnd: window.hwnd,
@@ -5019,49 +6117,123 @@ impl OverlayState {
         });
         previous != self.selection
     }
+    #[cfg(test)]
     fn apply_probe_result(&mut self, result: ProbeResult) -> bool {
-        if result.generation != self.generation
-            || result.point != self.cursor
-            || self.editing.probe_window != Some(result.hwnd)
-            || self.origin.is_some()
-            || self.editing.phase != CapturePhase::Selecting
+        self.apply_probe_result_inner(result).0
+    }
+    fn handle_probe_result(
+        &mut self,
+        result: ProbeResult,
+        desktop: Rect,
+    ) -> (bool, Option<CaptureAction>) {
+        let hwnd = result.hwnd;
+        let point = result.point;
+        let generation = result.generation;
+        self.expire_pending_click(Instant::now());
+        let (mut changed, accepted) = self.apply_probe_result_inner(result);
+        if accepted
+            && let Some(pending) = self.editing.pending_click
+            && pending.hwnd == hwnd
+            && pending.point == point
+            && pending.generation == generation
         {
-            return false;
+            self.editing.pending_click = None;
+            if self.selection.is_some_and(|rect| rect.contains(point)) {
+                self.enter_editing(desktop);
+                if self.editing.phase == CapturePhase::Editing {
+                    changed = true;
+                    if self.longshot_on_release {
+                        return (changed, Some(CaptureAction::Longshot));
+                    }
+                }
+            }
+        }
+        (changed, None)
+    }
+    fn apply_probe_result_inner(&mut self, result: ProbeResult) -> (bool, bool) {
+        if result.generation != self.generation
+            || self.editing.probe_window != Some(result.hwnd)
+            || self.editing.phase != CapturePhase::Selecting
+            || self.editing.manual_lock.is_some()
+            || self.editing.selecting_dragged
+        {
+            return (false, false);
+        }
+        let point_matches = if let Some(pending) = self.editing.pending_click {
+            pending.generation == result.generation
+                && pending.hwnd == result.hwnd
+                && pending.point == result.point
+        } else if let Some(origin) = self.origin {
+            result.point == origin
+                && (self.cursor.x - origin.x).hypot(self.cursor.y - origin.y) <= 3.
+        } else {
+            result.point == self.cursor
+        };
+        if !point_matches {
+            return (false, false);
         }
         if !result.valid {
             self.snapshots.retain(|window| window.hwnd != result.hwnd);
+            self.window_trees.remove(&result.hwnd);
             let changed = self.selection.take().is_some();
             self.hierarchy.clear();
+            self.default_level = 0;
             self.level = 0;
             self.editing.probe_point = None;
             self.editing.probe_window = None;
-            return changed;
+            self.editing.manual_lock = None;
+            self.editing.pending_click = None;
+            self.editing.smart_resolved = false;
+            return (changed, false);
         }
         if !self
             .snapshots
             .iter()
             .any(|window| window.hwnd == result.hwnd)
         {
-            return false;
+            return (false, false);
+        }
+        if let Some(tree) = result.tree {
+            self.window_trees.insert(result.hwnd, tree);
         }
         let previous = self.selection;
-        self.set_hierarchy(result.rectangles);
-        previous != self.selection
+        let saved_cursor = self.cursor;
+        self.cursor = result.point;
+        self.set_hierarchy_with_default(result.rectangles, result.default_level);
+        self.cursor = saved_cursor;
+        self.editing.smart_resolved = true;
+        (previous != self.selection, true)
     }
-    fn set_hierarchy(&mut self, mut candidates: Vec<Rect>) {
-        candidates.retain(|r| r.width >= 12. && r.height >= 12. && r.contains(self.cursor));
-        candidates.dedup();
+    fn set_hierarchy(&mut self, candidates: Vec<Rect>) {
+        self.set_hierarchy_with_default(candidates, 0);
+    }
+    fn set_hierarchy_with_default(&mut self, candidates: Vec<Rect>, preferred_level: usize) {
+        let preferred_rect = candidates.get(preferred_level).copied();
+        let mut filtered = Vec::with_capacity(candidates.len() + 1);
+        for rect in candidates {
+            if rect.width >= 12.
+                && rect.height >= 12.
+                && rect.contains(self.cursor)
+                && filtered.last() != Some(&rect)
+            {
+                filtered.push(rect);
+            }
+        }
         if let Some(window) = self
             .snapshots
             .iter()
             .find(|window| Some(window.hwnd) == self.editing.probe_window)
-            && candidates.last() != Some(&window.bounds)
+            && filtered.last() != Some(&window.bounds)
         {
-            candidates.push(window.bounds);
+            filtered.push(window.bounds);
         }
-        self.hierarchy = candidates;
-        self.level = 0;
-        self.selection = self.hierarchy.first().copied();
+        let default_level = preferred_rect
+            .and_then(|target| filtered.iter().position(|rect| *rect == target))
+            .unwrap_or(0);
+        self.hierarchy = filtered;
+        self.default_level = default_level;
+        self.level = default_level;
+        self.selection = self.hierarchy.get(default_level).copied();
     }
     fn longshot_hint_text(&self) -> Option<&'static str> {
         (!self.passive && self.editing.phase == CapturePhase::Selecting && self.longshot_on_release)
@@ -5360,7 +6532,10 @@ impl OverlayState {
                 for &divider in &layout.bar_dividers {
                     ui.capture_divider(offset_divider(divider), scale);
                 }
-                let more_tool_active = self.editing.tool.is_some_and(is_more_annotation);
+                let more_tool_active = self
+                    .editing
+                    .tool
+                    .is_some_and(|tool| self.toolbar.is_more_annotation(tool));
                 for &(item, raw_cell) in &layout.bar_items {
                     let cell = offset(raw_cell);
                     let hovered = !suppress_hover && raw_cell.contains(self.cursor);
@@ -5569,7 +6744,9 @@ impl OverlayState {
                     for &(tool, raw_cell) in &layout.more_items {
                         let cell = offset(raw_cell);
                         let hovered = !suppress_hover && raw_cell.contains(self.cursor);
-                        let selected = self.editing.tool == Some(tool);
+                        let selected = self.editing.tool == Some(tool)
+                            || (tool == ToolbarIcon::Rectangle
+                                && self.editing.tool == Some(ToolbarIcon::Rounded));
                         let pressed = self.editing.pressed_tool == Some(tool) && hovered;
                         let bg = if selected {
                             Some(if pressed {
@@ -5621,112 +6798,226 @@ impl OverlayState {
                     for &divider in &layout.style_dividers {
                         ui.capture_divider(offset_divider(divider), scale);
                     }
-                    for &(index, raw_cell) in &layout.style_items {
-                        let cell = offset(raw_cell);
-                        let hovered = !suppress_hover && raw_cell.contains(self.cursor);
-                        let pressed = self.editing.pressed_style == Some(index) && hovered;
-                        if index < 4 {
-                            let tool = [
-                                ToolbarIcon::Rectangle,
-                                ToolbarIcon::Rounded,
-                                ToolbarIcon::Circle,
-                                ToolbarIcon::Fill,
-                            ][index];
-                            let active = if index == 3 {
-                                self.editing.style.fill
-                            } else {
-                                self.editing.tool == Some(tool)
-                            };
-                            let bg = if active {
-                                Some(if pressed {
-                                    CAPTURE_SELECTED_PRESSED
+                    if layout.mosaic_controls {
+                        for &(index, raw_cell) in &layout.style_items {
+                            let cell = offset(raw_cell);
+                            let hovered = !suppress_hover && raw_cell.contains(self.cursor);
+                            let pressed = self.editing.pressed_style == Some(index) && hovered;
+                            if index < MosaicMode::ALL.len() {
+                                let mode = MosaicMode::ALL[index];
+                                let active = self.editing.mosaic.mode == mode;
+                                let bg = if active {
+                                    Some(if pressed {
+                                        CAPTURE_SELECTED_PRESSED
+                                    } else if hovered {
+                                        CAPTURE_SELECTED_HOVER
+                                    } else {
+                                        CAPTURE_SELECTED_BG
+                                    })
+                                } else if pressed {
+                                    Some(CAPTURE_PRESSED_BG)
                                 } else if hovered {
-                                    CAPTURE_SELECTED_HOVER
+                                    Some(CAPTURE_MID_BG)
                                 } else {
-                                    CAPTURE_SELECTED_BG
-                                })
-                            } else if pressed {
-                                Some(CAPTURE_PRESSED_BG)
-                            } else if hovered {
-                                Some(CAPTURE_MID_BG)
-                            } else {
-                                None
-                            };
-                            if let Some(color) = bg {
-                                ui.rounded(cell, btn_radius, color, None);
-                            }
-                            let icon_scale = 0.68 * scale;
-                            let icon_size = 24. * icon_scale;
-                            ui.icon_scaled(
-                                tool,
-                                cell.x + (cell.width - icon_size) / 2.,
-                                cell.y + (cell.height - icon_size) / 2.,
-                                icon_scale,
-                                if active {
-                                    CAPTURE_ACCENT
-                                } else {
+                                    None
+                                };
+                                if let Some(color) = bg {
+                                    ui.rounded(cell, btn_radius, color, None);
+                                }
+                                ui.centered(
+                                    &render_ui_text(
+                                        mosaic_mode_short_label(mode),
+                                        12. * scale,
+                                        true,
+                                        if active {
+                                            CAPTURE_ACCENT
+                                        } else {
+                                            CAPTURE_TEXT_PRIMARY
+                                        },
+                                    )?,
+                                    cell,
+                                );
+                            } else if index == 7 || index == 8 {
+                                let delta = if index == 7 { -1 } else { 1 };
+                                let enabled = self.editing.mosaic.can_step(delta);
+                                if enabled {
+                                    if pressed {
+                                        ui.rounded(cell, btn_radius, CAPTURE_PRESSED_BG, None);
+                                    } else if hovered {
+                                        ui.rounded(cell, btn_radius, CAPTURE_MID_BG, None);
+                                    }
+                                }
+                                let fg = if enabled {
                                     CAPTURE_TEXT_PRIMARY
-                                },
-                            );
-                        } else if index < 9 {
-                            let width = WIDTHS[index - 4];
-                            let active = width == self.editing.style.width;
-                            let bg = if active {
-                                Some(if pressed {
-                                    CAPTURE_SELECTED_PRESSED
-                                } else if hovered {
-                                    CAPTURE_SELECTED_HOVER
                                 } else {
-                                    CAPTURE_SELECTED_BG
-                                })
-                            } else if pressed {
-                                Some(CAPTURE_PRESSED_BG)
-                            } else if hovered {
-                                Some(CAPTURE_MID_BG)
+                                    CAPTURE_TEXT_SECONDARY
+                                };
+                                let cx = cell.x + cell.width / 2.;
+                                let cy = cell.y + cell.height / 2.;
+                                let half = 4.5 * scale;
+                                let stroke_w = (1.8 * scale) as f32;
+                                ui.line(&[(cx - half, cy), (cx + half, cy)], fg, stroke_w);
+                                if index == 8 {
+                                    ui.line(&[(cx, cy - half), (cx, cy + half)], fg, stroke_w);
+                                }
                             } else {
-                                None
-                            };
-                            if let Some(color) = bg {
-                                ui.rounded(cell, btn_radius, color, None);
+                                if pressed {
+                                    ui.rounded(cell, btn_radius, CAPTURE_PRESSED_BG, None);
+                                } else if hovered {
+                                    ui.rounded(cell, btn_radius, CAPTURE_MID_BG, None);
+                                }
+                                let color = COLORS[index - 9];
+                                let cx = cell.x + cell.width / 2.;
+                                let cy = cell.y + cell.height / 2.;
+                                ui.circle(cx, cy, 8.2 * scale, color, None);
+                                ui.circle(
+                                    cx,
+                                    cy,
+                                    8.2 * scale,
+                                    CAPTURE_SWATCH_BORDER,
+                                    Some((0.9 * scale) as f32),
+                                );
+                                if color == self.editing.style.argb {
+                                    ui.circle(
+                                        cx,
+                                        cy,
+                                        11. * scale,
+                                        CAPTURE_ACCENT,
+                                        Some((1.8 * scale) as f32),
+                                    );
+                                }
                             }
+                        }
+                        if let Some(raw_value_rect) = layout.mosaic_strength_rect {
+                            let value_rect = offset(raw_value_rect);
+                            ui.rounded(value_rect, 6. * scale, CAPTURE_SIDEBAR_BG, None);
+                            ui.rounded(
+                                value_rect,
+                                6. * scale,
+                                CAPTURE_BORDER,
+                                Some((0.9 * scale) as f32),
+                            );
+                            let (label, fg) = if self.editing.mosaic.mode == MosaicMode::Solid {
+                                ("—".to_string(), CAPTURE_TEXT_SECONDARY)
+                            } else {
+                                (
+                                    format!("{}", self.editing.mosaic.strength().round() as u32),
+                                    CAPTURE_TEXT_PRIMARY,
+                                )
+                            };
                             ui.centered(
-                                &render_ui_text(
-                                    &format!("{}", width as u32),
-                                    13. * scale,
-                                    true,
+                                &render_ui_text(&label, 12.5 * scale, true, fg)?,
+                                value_rect,
+                            );
+                        }
+                    } else {
+                        for &(index, raw_cell) in &layout.style_items {
+                            let cell = offset(raw_cell);
+                            let hovered = !suppress_hover && raw_cell.contains(self.cursor);
+                            let pressed = self.editing.pressed_style == Some(index) && hovered;
+                            if index < 4 {
+                                let tool = [
+                                    ToolbarIcon::Rectangle,
+                                    ToolbarIcon::Rounded,
+                                    ToolbarIcon::Circle,
+                                    ToolbarIcon::Fill,
+                                ][index];
+                                let active = if index == 3 {
+                                    self.editing.style.fill
+                                } else {
+                                    self.editing.tool == Some(tool)
+                                };
+                                let bg = if active {
+                                    Some(if pressed {
+                                        CAPTURE_SELECTED_PRESSED
+                                    } else if hovered {
+                                        CAPTURE_SELECTED_HOVER
+                                    } else {
+                                        CAPTURE_SELECTED_BG
+                                    })
+                                } else if pressed {
+                                    Some(CAPTURE_PRESSED_BG)
+                                } else if hovered {
+                                    Some(CAPTURE_MID_BG)
+                                } else {
+                                    None
+                                };
+                                if let Some(color) = bg {
+                                    ui.rounded(cell, btn_radius, color, None);
+                                }
+                                let icon_scale = 0.68 * scale;
+                                let icon_size = 24. * icon_scale;
+                                ui.icon_scaled(
+                                    tool,
+                                    cell.x + (cell.width - icon_size) / 2.,
+                                    cell.y + (cell.height - icon_size) / 2.,
+                                    icon_scale,
                                     if active {
                                         CAPTURE_ACCENT
                                     } else {
                                         CAPTURE_TEXT_PRIMARY
                                     },
-                                )?,
-                                cell,
-                            );
-                        } else {
-                            if pressed {
-                                ui.rounded(cell, btn_radius, CAPTURE_PRESSED_BG, None);
-                            } else if hovered {
-                                ui.rounded(cell, btn_radius, CAPTURE_MID_BG, None);
-                            }
-                            let color = COLORS[index - 9];
-                            let cx = cell.x + cell.width / 2.;
-                            let cy = cell.y + cell.height / 2.;
-                            ui.circle(cx, cy, 8.2 * scale, color, None);
-                            ui.circle(
-                                cx,
-                                cy,
-                                8.2 * scale,
-                                CAPTURE_SWATCH_BORDER,
-                                Some((0.9 * scale) as f32),
-                            );
-                            if color == self.editing.style.argb {
+                                );
+                            } else if index < 9 {
+                                let width = WIDTHS[index - 4];
+                                let active = width == self.editing.style.width;
+                                let bg = if active {
+                                    Some(if pressed {
+                                        CAPTURE_SELECTED_PRESSED
+                                    } else if hovered {
+                                        CAPTURE_SELECTED_HOVER
+                                    } else {
+                                        CAPTURE_SELECTED_BG
+                                    })
+                                } else if pressed {
+                                    Some(CAPTURE_PRESSED_BG)
+                                } else if hovered {
+                                    Some(CAPTURE_MID_BG)
+                                } else {
+                                    None
+                                };
+                                if let Some(color) = bg {
+                                    ui.rounded(cell, btn_radius, color, None);
+                                }
+                                ui.centered(
+                                    &render_ui_text(
+                                        &format!("{}", width as u32),
+                                        13. * scale,
+                                        true,
+                                        if active {
+                                            CAPTURE_ACCENT
+                                        } else {
+                                            CAPTURE_TEXT_PRIMARY
+                                        },
+                                    )?,
+                                    cell,
+                                );
+                            } else {
+                                if pressed {
+                                    ui.rounded(cell, btn_radius, CAPTURE_PRESSED_BG, None);
+                                } else if hovered {
+                                    ui.rounded(cell, btn_radius, CAPTURE_MID_BG, None);
+                                }
+                                let color = COLORS[index - 9];
+                                let cx = cell.x + cell.width / 2.;
+                                let cy = cell.y + cell.height / 2.;
+                                ui.circle(cx, cy, 8.2 * scale, color, None);
                                 ui.circle(
                                     cx,
                                     cy,
-                                    11. * scale,
-                                    CAPTURE_ACCENT,
-                                    Some((1.8 * scale) as f32),
+                                    8.2 * scale,
+                                    CAPTURE_SWATCH_BORDER,
+                                    Some((0.9 * scale) as f32),
                                 );
+                                if color == self.editing.style.argb {
+                                    ui.circle(
+                                        cx,
+                                        cy,
+                                        11. * scale,
+                                        CAPTURE_ACCENT,
+                                        Some((1.8 * scale) as f32),
+                                    );
+                                }
                             }
                         }
                     }
@@ -5740,10 +7031,61 @@ impl OverlayState {
                     (bounds.y - monitor.y) as i32,
                 );
             }
+            if let Some(notice) = self.privacy_notice()
+                && self.toolbar_monitor().is_some_and(|m| m.bounds == monitor)
+                && let Some((badge, x, y)) = render_privacy_notice(notice, monitor, scale)?
+            {
+                paint_sprite(badge, x, y);
+            }
         }
         self.paint_longshot_hint(image, monitor, scale)?;
         Ok(())
     }
+}
+
+fn render_privacy_notice(
+    notice: PrivacyNotice,
+    monitor: Rect,
+    scale: f64,
+) -> Result<Option<(CapturedImage, i32, i32)>> {
+    let (dot_color, border_color) = match notice {
+        PrivacyNotice::Detecting => (CAPTURE_ACCENT, CAPTURE_ACCENT),
+        PrivacyNotice::Empty => (CAPTURE_TEXT_SECONDARY, CAPTURE_BORDER),
+        PrivacyNotice::Failed => (CAPTURE_DANGER, CAPTURE_DANGER),
+    };
+    let text = render_ui_text(notice.label(), 13.5 * scale, true, CAPTURE_TEXT_PRIMARY)?;
+    let dot_area = 12. * scale;
+    let pad_x = 12. * scale;
+    let width = pad_x * 2. + dot_area + f64::from(text.width());
+    let height = (f64::from(text.height()) + 14. * scale).max(32. * scale);
+    let x = ((monitor.width - width) / 2.).clamp(
+        4. * scale,
+        (monitor.width - width - 4. * scale).max(4. * scale),
+    );
+    let y = 16. * scale;
+    let Some(bounds) = local_canvas_bounds(
+        &[ui_rect(x, y, width, height)],
+        ui_rect(0., 0., monitor.width, monitor.height),
+        4. * scale,
+    ) else {
+        return Ok(None);
+    };
+    let mut badge = UiCanvas::new(bounds.width as u32, bounds.height as u32)?;
+    let capsule = ui_rect(x - bounds.x, y - bounds.y, width, height);
+    badge.capture_badge(capsule, scale, border_color, 1.25);
+    badge.circle(
+        capsule.x + pad_x + 3. * scale,
+        capsule.y + capsule.height / 2.,
+        3. * scale,
+        dot_color,
+        None,
+    );
+    badge.pixmap(
+        &text,
+        capsule.x + pad_x + dot_area,
+        capsule.y + (capsule.height - f64::from(text.height())) / 2.,
+    );
+    Ok(Some((badge.image(), bounds.x as i32, bounds.y as i32)))
 }
 fn prepare_frame<'a>(
     scratch: &'a mut Option<CapturedImage>,
@@ -5978,24 +7320,27 @@ fn format_coordinate(point: Point) -> String {
     format!("{}, {}", point.x as i32, point.y as i32)
 }
 
+fn handle_cursor(handle: usize) -> PCWSTR {
+    match handle {
+        0 | 4 => IDC_SIZENWSE,
+        2 | 6 => IDC_SIZENESW,
+        1 | 5 => IDC_SIZENS,
+        _ => IDC_SIZEWE,
+    }
+}
+
+fn resized_selection_with_handle(
+    rect: Rect,
+    handle: usize,
+    point: Point,
+    desktop: Rect,
+) -> (Rect, usize) {
+    resize_rect_by_handle(rect, handle, point, 1., Some(desktop))
+}
+
+#[cfg(test)]
 fn resized_selection(rect: Rect, handle: usize, point: Point, desktop: Rect) -> Rect {
-    let (mut left, mut top, mut right, mut bottom) =
-        (rect.x, rect.y, rect.x + rect.width, rect.y + rect.height);
-    let x = point.x.clamp(desktop.x, desktop.x + desktop.width);
-    let y = point.y.clamp(desktop.y, desktop.y + desktop.height);
-    if matches!(handle, 0 | 6 | 7) {
-        left = x.min(right - 1.);
-    }
-    if matches!(handle, 2..=4) {
-        right = x.max(left + 1.);
-    }
-    if matches!(handle, 0..=2) {
-        top = y.min(bottom - 1.);
-    }
-    if matches!(handle, 4..=6) {
-        bottom = y.max(top + 1.);
-    }
-    ui_rect(left, top, right - left, bottom - top)
+    resized_selection_with_handle(rect, handle, point, desktop).0
 }
 
 fn screen_pointer(hwnd: HWND, lparam: LPARAM) -> Result<Point> {
@@ -6086,40 +7431,24 @@ unsafe extern "system" fn overlay_proc(
             }
             match message {
                 WM_TIMER if wparam.0 == 1 => {
-                    if state.editing.phase == CapturePhase::Selecting
-                        && state.origin.is_none()
-                        && state.editing.probe_point != Some(state.cursor)
-                        && state.smart_hover(hwnd)
-                    {
-                        state.redraw();
+                    if state.editing.phase == CapturePhase::Selecting {
+                        let mut changed = state.expire_pending_click(Instant::now());
+                        if state.origin.is_none()
+                            && state.editing.pending_click.is_none()
+                            && state.editing.probe_point != Some(state.cursor)
+                        {
+                            changed |= state.smart_hover(hwnd);
+                        }
+                        if changed {
+                            state.redraw();
+                        }
                     }
                 }
+                WM_TIMER if wparam.0 == PRIVACY_NOTICE_TIMER_ID => {
+                    state.handle_privacy_notice_timer(hwnd);
+                }
                 WM_SETCURSOR => {
-                    let cursor = if state.editing.phase == CapturePhase::Selecting {
-                        IDC_CROSS
-                    } else if state.tool_at(state.cursor).is_some()
-                        || state.more_toggle_at(state.cursor)
-                        || state.style_at(state.cursor).is_some()
-                    {
-                        IDC_HAND
-                    } else if let Some(cursor) = state.mark_cursor(state.cursor) {
-                        cursor
-                    } else if let Some(handle) = state.handle_at(state.cursor) {
-                        match handle {
-                            0 | 4 => IDC_SIZENWSE,
-                            2 | 6 => IDC_SIZENESW,
-                            1 | 5 => IDC_SIZENS,
-                            _ => IDC_SIZEWE,
-                        }
-                    } else if state.selection.is_some_and(|r| r.contains(state.cursor)) {
-                        match state.editing.tool {
-                            Some(ToolbarIcon::Text) => IDC_IBEAM,
-                            Some(_) => IDC_CROSS,
-                            None => IDC_SIZEALL,
-                        }
-                    } else {
-                        IDC_ARROW
-                    };
+                    let cursor = state.cursor_for(state.cursor);
                     SetCursor(Some(LoadCursorW(None, cursor)?));
                 }
                 WM_MOUSEMOVE => {
@@ -6135,45 +7464,23 @@ unsafe extern "system" fn overlay_proc(
                     let previous = state.cursor;
                     state.cursor = point;
                     if state.editing.phase == CapturePhase::Selecting {
-                        if let Some(origin) = state.origin
-                            && (point.x - origin.x).hypot(point.y - origin.y) > 3.
-                        {
-                            state.selection = Some(state.shape.constrain(origin, point));
-                            if let SelectionShape::Polygon(points) = &mut state.shape {
-                                points.push(point);
+                        if let Some(origin) = state.origin {
+                            if state.editing.selecting_dragged
+                                || (point.x - origin.x).hypot(point.y - origin.y) > 3.
+                            {
+                                state.begin_manual_drag(origin, point);
                             }
+                        } else if let Some(pending) = state.editing.pending_click
+                            && (point.x - pending.point.x).hypot(point.y - pending.point.y) > 3.
+                        {
+                            state.editing.pending_click = None;
                         }
                     } else if state.editing.mark_drag.is_some() {
                         state.drag_mark(point);
-                    } else if let Some(drag) = state.editing.drag {
-                        let desktop = virtual_desktop();
-                        state.selection = Some(match drag {
-                            SelectionDrag::Move { start, rect } => {
-                                let x = (rect.x + point.x - start.x).clamp(
-                                    desktop.x,
-                                    (desktop.x + desktop.width - rect.width).max(desktop.x),
-                                );
-                                let y = (rect.y + point.y - start.y).clamp(
-                                    desktop.y,
-                                    (desktop.y + desktop.height - rect.height).max(desktop.y),
-                                );
-                                if let Some(previous) = state.selection
-                                    && let SelectionShape::Polygon(points) = &mut state.shape
-                                {
-                                    for p in points {
-                                        p.x += x - previous.x;
-                                        p.y += y - previous.y;
-                                    }
-                                }
-                                ui_rect(x, y, rect.width, rect.height)
-                            }
-                            SelectionDrag::Resize { handle, rect } => {
-                                if matches!(state.shape, SelectionShape::Polygon(_)) {
-                                    state.shape = SelectionShape::Rectangle;
-                                }
-                                resized_selection(rect, handle, point, desktop)
-                            }
-                        });
+                        SetCursor(Some(LoadCursorW(None, state.cursor_for(point))?));
+                    } else if state.editing.drag.is_some() {
+                        state.drag_selection(point, virtual_desktop());
+                        SetCursor(Some(LoadCursorW(None, state.cursor_for(point))?));
                     } else if !state.editing.points.is_empty() {
                         state.annotation_point(point);
                     } else {
@@ -6193,12 +7500,21 @@ unsafe extern "system" fn overlay_proc(
                 }
                 PROBE_MESSAGE => {
                     let mut changed = false;
+                    let desktop = virtual_desktop();
                     while let Ok(result) = state.probe.results.try_recv() {
-                        changed |= state.apply_probe_result(result);
+                        let (updated, action) = state.handle_probe_result(result, desktop);
+                        changed |= updated;
+                        if let Some(action) = action {
+                            complete = Some(action);
+                            break;
+                        }
                     }
                     if changed {
                         state.redraw();
                     }
+                }
+                PRIVACY_READY_MESSAGE => {
+                    state.handle_privacy_ready();
                 }
                 WM_LBUTTONDOWN => {
                     state.cursor = screen_pointer(hwnd, lparam)?;
@@ -6206,12 +7522,7 @@ unsafe extern "system" fn overlay_proc(
                     let _ = SetForegroundWindow(hwnd);
                     let _ = SetFocus(Some(hwnd));
                     if state.editing.phase == CapturePhase::Selecting {
-                        state.smart_hover(hwnd);
-                        state.origin = Some(point);
-                        if let SelectionShape::Polygon(points) = &mut state.shape {
-                            points.clear();
-                            points.push(point);
-                        }
+                        state.begin_selection_press(hwnd, point);
                         SetCapture(hwnd);
                     } else {
                         state.commit_text();
@@ -6219,7 +7530,11 @@ unsafe extern "system" fn overlay_proc(
                             SetCapture(hwnd);
                         } else if let Some(rect) = state.selection {
                             if let Some(handle) = state.handle_at(point) {
-                                state.editing.drag = Some(SelectionDrag::Resize { handle, rect });
+                                state.editing.drag = Some(SelectionDrag::Resize {
+                                    handle,
+                                    active_handle: handle,
+                                    rect,
+                                });
                                 SetCapture(hwnd);
                             } else if rect.contains(point) {
                                 let local = state.local_point(point);
@@ -6331,15 +7646,8 @@ unsafe extern "system" fn overlay_proc(
                     }
                 }
                 WM_MOUSEWHEEL if state.editing.phase == CapturePhase::Selecting => {
-                    let n = state.hierarchy.len();
-                    if n > 0 && state.origin.is_none() {
-                        let backwards = ((wparam.0 >> 16) as u16 as i16) < 0;
-                        state.level = if backwards {
-                            (state.level + n - 1) % n
-                        } else {
-                            (state.level + 1) % n
-                        };
-                        state.selection = Some(state.hierarchy[state.level]);
+                    let backwards = ((wparam.0 >> 16) as u16 as i16) < 0;
+                    if state.step_hierarchy(backwards) {
                         state.redraw();
                     }
                 }
@@ -6372,7 +7680,11 @@ unsafe extern "system" fn overlay_proc(
                     }
                 }
                 WM_RBUTTONUP => {
-                    if state.editing.phase == CapturePhase::Selecting
+                    if state.editing.drag.is_some() || state.editing.mark_drag.is_some() {
+                        state.cancel_pointer();
+                        release_capture = true;
+                        state.redraw();
+                    } else if state.editing.phase == CapturePhase::Selecting
                         || !state.selection.is_some_and(|r| r.contains(state.cursor))
                     {
                         cancel = true;
@@ -7751,7 +9063,9 @@ mod tests {
             cursor: Point::default(),
             shape: SelectionShape::default(),
             hierarchy: Vec::new(),
+            default_level: 0,
             level: 0,
+            window_trees: HashMap::new(),
             generation: 0,
             probe: UiaProbe {
                 request: Arc::new((Mutex::new(None), std::sync::Condvar::new())),
@@ -7767,8 +9081,11 @@ mod tests {
             mask: 0,
             color_format: 0,
             smart: false,
+            toolbar: CaptureToolbarConfig::default(),
+            default_mosaic: MosaicSettings::default(),
             editing: CaptureEditor::default(),
             preview_epoch: 0,
+            privacy: PrivacySession::default(),
         }
     }
 
@@ -8205,16 +9522,16 @@ mod tests {
         assert!(!state.edit_text_at(Point { x: 180., y: 180. }));
     }
 
-    fn test_tree(nodes: &[(Rect, Option<usize>, bool)]) -> WindowTree<()> {
+    fn test_typed_tree(nodes: &[(Rect, Option<usize>, NodeKind)]) -> WindowTree<()> {
         WindowTree {
             nodes: nodes
                 .iter()
                 .enumerate()
-                .map(|(index, &(bounds, parent, structural))| CachedNode {
+                .map(|(index, &(bounds, parent, kind))| CachedNode {
                     element: (),
                     bounds,
                     parent,
-                    structural,
+                    kind,
                     children: Some(
                         nodes
                             .iter()
@@ -8226,7 +9543,26 @@ mod tests {
                     ),
                 })
                 .collect(),
+            revision: 0,
         }
+    }
+
+    fn test_tree(nodes: &[(Rect, Option<usize>, bool)]) -> WindowTree<()> {
+        let typed: Vec<_> = nodes
+            .iter()
+            .map(|&(bounds, parent, structural)| {
+                (
+                    bounds,
+                    parent,
+                    if structural {
+                        NodeKind::Structural
+                    } else {
+                        NodeKind::Other
+                    },
+                )
+            })
+            .collect();
+        test_typed_tree(&typed)
     }
 
     #[test]
@@ -8461,6 +9797,8 @@ mod tests {
             generation: state.generation,
             valid: false,
             rectangles: vec![bounds],
+            default_level: 0,
+            tree: None,
         }));
         assert!(state.snapshots.is_empty());
         assert!(state.hierarchy.is_empty());
@@ -9065,6 +10403,8 @@ mod tests {
             generation: state.generation,
             valid: true,
             rectangles: vec![first],
+            default_level: 0,
+            tree: None,
         }));
         let previous_point = state.cursor;
         state.cursor.x += 10.;
@@ -9075,6 +10415,8 @@ mod tests {
             generation: state.generation,
             valid: true,
             rectangles: vec![bounds],
+            default_level: 0,
+            tree: None,
         }));
         assert!(!state.smart_hover(HWND::default()));
         assert_eq!(state.selection, Some(first));
@@ -9085,6 +10427,8 @@ mod tests {
             generation: state.generation,
             valid: true,
             rectangles: vec![current],
+            default_level: 0,
+            tree: None,
         }));
         assert_eq!(state.selection, Some(current));
         assert!(!state.hierarchy.contains(&first));
@@ -9094,6 +10438,8 @@ mod tests {
             generation: state.generation,
             valid: true,
             rectangles: vec![current],
+            default_level: 0,
+            tree: None,
         }));
         assert!(!state.apply_probe_result(ProbeResult {
             hwnd: 7,
@@ -9101,8 +10447,442 @@ mod tests {
             generation: state.generation - 1,
             valid: true,
             rectangles: vec![first],
+            default_level: 0,
+            tree: None,
         }));
         assert_eq!(state.selection, Some(current));
+    }
+
+    #[test]
+    fn smart_fast_click_between_same_window_messages_uses_cache_without_submitting_old_box() {
+        let desktop = ui_rect(-1920., -200., 1920., 1080.);
+        let window = ui_rect(-1600., -100., 900., 700.);
+        let list = ui_rect(-1560., -40., 560., 600.);
+        let sidebar = ui_rect(-980., -40., 260., 600.);
+        let msg_a = ui_rect(-1540., -20., 500., 90.);
+        let text_a = ui_rect(-1460., 0., 260., 36.);
+        let msg_b = ui_rect(-1540., 90., 500., 90.);
+
+        // Same-window cache has msg_a expanded and sibling msg_b unexpanded (children = None).
+        let mut cached = test_typed_tree(&[
+            (window, None, NodeKind::Other),
+            (list, Some(0), NodeKind::Other),
+            (sidebar, Some(0), NodeKind::Structural),
+            (msg_a, Some(1), NodeKind::ListItem),
+            (msg_b, Some(1), NodeKind::ListItem),
+            (text_a, Some(3), NodeKind::TextFragment),
+        ]);
+        cached.nodes[2].children = None;
+        cached.nodes[4].children = None;
+
+        let mut state = test_state(desktop);
+        state.smart = true;
+        state.selection = None;
+        state.snapshots = vec![WindowSnapshot {
+            hwnd: 7,
+            bounds: window,
+        }];
+        let point_a = center(text_a);
+        state.cursor = point_a;
+        assert!(state.smart_hover(HWND::default()));
+        assert!(state.apply_probe_result(ProbeResult {
+            hwnd: 7,
+            point: point_a,
+            generation: state.generation,
+            valid: true,
+            rectangles: vec![text_a, msg_a, list, window],
+            default_level: 1,
+            tree: Some(Arc::new(cached)),
+        }));
+        assert_eq!(state.selection, Some(msg_a));
+
+        // Rapid jump from A to sibling message B hits the same-window cache immediately.
+        let point_b = center(msg_b);
+        state.begin_selection_press(HWND::default(), point_b);
+        assert_eq!(state.selection, Some(msg_b));
+        assert_eq!(state.release_selection(desktop), None);
+        assert_eq!(state.editing.phase, CapturePhase::Editing);
+        assert_eq!(state.selection, Some(msg_b));
+
+        // Jumping to an unexpanded non-ListItem pane must never keep A or expand to full window.
+        state.editing = CaptureEditor::default();
+        state.selection = Some(msg_a);
+        state.editing.probe_window = Some(7);
+        state.editing.probe_point = Some(point_a);
+        state.editing.smart_resolved = true;
+        let item_s = ui_rect(-960., 20., 220., 48.);
+        let point_s = center(item_s);
+        state.begin_selection_press(HWND::default(), point_s);
+        assert_eq!(state.selection, None);
+        // Probe arriving while the button is still held (before drag) updates selection cleanly.
+        assert!(state.apply_probe_result(ProbeResult {
+            hwnd: 7,
+            point: point_s,
+            generation: state.generation,
+            valid: true,
+            rectangles: vec![item_s, sidebar, window],
+            default_level: 0,
+            tree: None,
+        }));
+        assert_eq!(state.selection, Some(item_s));
+        assert_eq!(state.release_selection(desktop), None);
+        assert_eq!(state.editing.phase, CapturePhase::Editing);
+        assert_eq!(state.selection, Some(item_s));
+    }
+
+    #[test]
+    fn smart_unknown_region_click_waits_for_matching_probe_and_ignores_stale_or_expired() {
+        let desktop = ui_rect(0., 0., 1000., 700.);
+        let window = ui_rect(50., 50., 800., 600.);
+        let msg_a = ui_rect(100., 100., 360., 70.);
+        let msg_b = ui_rect(100., 260., 360., 70.);
+        let text_b = ui_rect(150., 280., 200., 24.);
+        let mut state = test_state(desktop);
+        state.smart = true;
+        state.selection = None;
+        state.snapshots = vec![WindowSnapshot {
+            hwnd: 7,
+            bounds: window,
+        }];
+        let point_a = center(msg_a);
+        state.cursor = point_a;
+        assert!(state.smart_hover(HWND::default()));
+        let gen_a = state.generation;
+        assert!(state.apply_probe_result(ProbeResult {
+            hwnd: 7,
+            point: point_a,
+            generation: gen_a,
+            valid: true,
+            rectangles: vec![msg_a, window],
+            default_level: 0,
+            tree: None,
+        }));
+        assert_eq!(state.selection, Some(msg_a));
+
+        // Fast press+release on unknown point B must not submit old box A or full window.
+        let point_b = center(text_b);
+        let t0 = Instant::now();
+        state.begin_selection_press(HWND::default(), point_b);
+        assert_eq!(state.selection, None);
+        assert_eq!(state.release_selection_at(desktop, t0), None);
+        assert_eq!(state.editing.phase, CapturePhase::Selecting);
+        assert!(state.editing.pending_click.is_some());
+
+        // Stale reply for A or wrong generation cannot alter selection or confirm.
+        assert_eq!(
+            state.handle_probe_result(
+                ProbeResult {
+                    hwnd: 7,
+                    point: point_a,
+                    generation: gen_a,
+                    valid: true,
+                    rectangles: vec![msg_a, window],
+                    default_level: 0,
+                    tree: None,
+                },
+                desktop,
+            ),
+            (false, None),
+        );
+        assert_eq!(
+            state.handle_probe_result(
+                ProbeResult {
+                    hwnd: 7,
+                    point: point_b,
+                    generation: state.generation - 1,
+                    valid: true,
+                    rectangles: vec![window],
+                    default_level: 0,
+                    tree: None,
+                },
+                desktop,
+            ),
+            (false, None),
+        );
+        assert_eq!(state.editing.phase, CapturePhase::Selecting);
+        assert_eq!(state.selection, None);
+
+        // Matching reply confirms the pending click (and preserves longshot_on_release).
+        state.longshot_on_release = true;
+        assert_eq!(
+            state.handle_probe_result(
+                ProbeResult {
+                    hwnd: 7,
+                    point: point_b,
+                    generation: state.generation,
+                    valid: true,
+                    rectangles: vec![text_b, msg_b, window],
+                    default_level: 1,
+                    tree: None,
+                },
+                desktop,
+            ),
+            (true, Some(CaptureAction::Longshot)),
+        );
+        assert_eq!(state.editing.phase, CapturePhase::Editing);
+        assert_eq!(state.selection, Some(msg_b));
+        assert!(state.editing.pending_click.is_none());
+
+        // Timeout clears pending click without submitting stale box or expanding to window.
+        let mut timed = test_state(desktop);
+        timed.smart = true;
+        timed.selection = None;
+        timed.snapshots = vec![WindowSnapshot {
+            hwnd: 7,
+            bounds: window,
+        }];
+        timed.cursor = point_a;
+        timed.smart_hover(HWND::default());
+        timed.apply_probe_result(ProbeResult {
+            hwnd: 7,
+            point: point_a,
+            generation: timed.generation,
+            valid: true,
+            rectangles: vec![msg_a, window],
+            default_level: 0,
+            tree: None,
+        });
+        timed.begin_selection_press(HWND::default(), point_b);
+        assert_eq!(timed.release_selection_at(desktop, t0), None);
+        assert!(!timed.expire_pending_click(t0 + Duration::from_millis(100)));
+        assert!(timed.expire_pending_click(t0 + SMART_CLICK_WAIT));
+        assert!(timed.editing.pending_click.is_none());
+        assert_eq!(timed.editing.phase, CapturePhase::Selecting);
+        assert_eq!(timed.selection, None);
+    }
+
+    #[test]
+    fn smart_manual_drag_from_unknown_area_ignores_inflight_probe_and_commits_drag() {
+        let desktop = ui_rect(0., 0., 1000., 700.);
+        let window = ui_rect(50., 50., 800., 600.);
+        let msg_a = ui_rect(100., 100., 300., 60.);
+        let mut state = test_state(desktop);
+        state.smart = true;
+        state.selection = None;
+        state.snapshots = vec![WindowSnapshot {
+            hwnd: 7,
+            bounds: window,
+        }];
+        let point_a = center(msg_a);
+        state.cursor = point_a;
+        state.smart_hover(HWND::default());
+        state.apply_probe_result(ProbeResult {
+            hwnd: 7,
+            point: point_a,
+            generation: state.generation,
+            valid: true,
+            rectangles: vec![msg_a, window],
+            default_level: 0,
+            tree: None,
+        });
+
+        let drag_start = Point { x: 520., y: 240. };
+        let drag_end = Point { x: 740., y: 410. };
+        state.begin_selection_press(HWND::default(), drag_start);
+        assert_eq!(state.selection, None);
+        let inflight_gen = state.generation;
+        state.cursor = drag_end;
+        state.begin_manual_drag(drag_start, drag_end);
+        let dragged = Rect::from_points(drag_start, drag_end);
+        assert_eq!(state.selection, Some(dragged));
+
+        // Arriving probe for drag_start must not overwrite the manual drag box.
+        assert!(!state.apply_probe_result(ProbeResult {
+            hwnd: 7,
+            point: drag_start,
+            generation: inflight_gen,
+            valid: true,
+            rectangles: vec![ui_rect(500., 220., 120., 40.), window],
+            default_level: 0,
+            tree: None,
+        }));
+        assert_eq!(state.selection, Some(dragged));
+        assert_eq!(state.release_selection(desktop), None);
+        assert_eq!(state.editing.phase, CapturePhase::Editing);
+        assert_eq!(state.selection, Some(dragged));
+    }
+
+    #[test]
+    fn smart_manual_lock_preserves_wheel_and_tab_on_small_move_and_releases_on_exit_or_window_switch()
+     {
+        let desktop = ui_rect(0., 0., 1200., 700.);
+        let win_a = ui_rect(0., 0., 600., 700.);
+        let win_b = ui_rect(500., 0., 700., 700.);
+        let list = ui_rect(40., 40., 440., 560.);
+        let msg = ui_rect(60., 80., 380., 90.);
+        let text = ui_rect(120., 100., 200., 30.);
+        let history = SelectionHistory::default();
+
+        let mut state = test_state(desktop);
+        state.smart = true;
+        state.selection = None;
+        // Put win_b first so overlapping strip [500..600] belongs to win_b (topmost).
+        state.snapshots = vec![
+            WindowSnapshot {
+                hwnd: 8,
+                bounds: win_b,
+            },
+            WindowSnapshot {
+                hwnd: 7,
+                bounds: win_a,
+            },
+        ];
+        let start = center(text);
+        state.cursor = start;
+        state.smart_hover(HWND::default());
+        assert!(state.apply_probe_result(ProbeResult {
+            hwnd: 7,
+            point: start,
+            generation: state.generation,
+            valid: true,
+            rectangles: vec![text, msg, list, win_a],
+            default_level: 1,
+            tree: None,
+        }));
+        assert_eq!(state.selection, Some(msg));
+
+        // Wheel up to parent list: moving 1px inside list must stay on list.
+        assert!(state.step_hierarchy(false));
+        assert_eq!(state.selection, Some(list));
+        state.cursor = Point {
+            x: start.x + 1.,
+            y: start.y,
+        };
+        assert!(!state.smart_hover(HWND::default()));
+        assert_eq!(state.selection, Some(list));
+        assert!(!state.apply_probe_result(ProbeResult {
+            hwnd: 7,
+            point: state.cursor,
+            generation: state.generation,
+            valid: true,
+            rectangles: vec![text, msg, list, win_a],
+            default_level: 1,
+            tree: None,
+        }));
+
+        // Wheel down twice reaches text fragment; 1px move inside text stays on text.
+        assert!(state.step_hierarchy(true));
+        assert_eq!(state.selection, Some(msg));
+        assert!(state.step_hierarchy(true));
+        assert_eq!(state.selection, Some(text));
+        state.cursor = Point {
+            x: start.x + 2.,
+            y: start.y,
+        };
+        assert!(!state.smart_hover(HWND::default()));
+        assert_eq!(state.selection, Some(text));
+
+        // Moving outside locked text releases lock.
+        state.cursor = Point { x: 70., y: 200. };
+        assert!(state.smart_hover(HWND::default()));
+        assert!(state.editing.manual_lock.is_none());
+        assert_eq!(state.selection, None);
+
+        // Tab selects whole window and holds on 1px move; second Tab returns to message.
+        state.cursor = start;
+        state.smart_hover(HWND::default());
+        state.apply_probe_result(ProbeResult {
+            hwnd: 7,
+            point: start,
+            generation: state.generation,
+            valid: true,
+            rectangles: vec![text, msg, list, win_a],
+            default_level: 1,
+            tree: None,
+        });
+        assert_eq!(
+            state.key_down(VK_TAB.0, false, false, desktop, &history),
+            Some(CaptureKey::Handled),
+        );
+        assert_eq!(state.selection, Some(win_a));
+        state.cursor = Point {
+            x: start.x + 1.,
+            y: start.y + 1.,
+        };
+        assert!(!state.smart_hover(HWND::default()));
+        assert_eq!(state.selection, Some(win_a));
+        assert_eq!(
+            state.key_down(VK_TAB.0, false, false, desktop, &history),
+            Some(CaptureKey::Handled),
+        );
+        assert_eq!(state.selection, Some(msg));
+        assert!(state.editing.manual_lock.is_none());
+
+        // Tab to whole window again, then move into overlapping window 8 -> lock releases.
+        state.key_down(VK_TAB.0, false, false, desktop, &history);
+        assert_eq!(state.selection, Some(win_a));
+        state.cursor = Point { x: 550., y: 120. };
+        assert!(state.smart_hover(HWND::default()));
+        assert!(state.editing.manual_lock.is_none());
+        assert_eq!(state.editing.probe_window, Some(8));
+        assert_eq!(state.selection, Some(win_b));
+    }
+
+    #[test]
+    fn smart_default_hit_prefers_reliable_list_item_while_keeping_children_for_wheel() {
+        let window = ui_rect(0., 0., 800., 600.);
+        let list = ui_rect(20., 20., 460., 560.);
+        let msg = ui_rect(30., 30., 420., 100.);
+        let bubble = ui_rect(90., 40., 280., 64.);
+        let text = ui_rect(104., 52., 240., 24.);
+        let avatar = ui_rect(38., 40., 40., 40.);
+        let action_btn = ui_rect(384., 44., 28., 28.);
+
+        let photo_msg = ui_rect(30., 150., 420., 220.);
+        let big_photo = ui_rect(90., 164., 260., 180.);
+
+        let plain_pane = ui_rect(500., 20., 280., 300.);
+        let plain_text = ui_rect(520., 60., 200., 24.);
+
+        let tree = test_typed_tree(&[
+            (window, None, NodeKind::Other),
+            (list, Some(0), NodeKind::Other),
+            (msg, Some(1), NodeKind::ListItem),
+            (bubble, Some(2), NodeKind::Structural),
+            (text, Some(3), NodeKind::TextFragment),
+            (avatar, Some(2), NodeKind::MediaOrButton),
+            (action_btn, Some(2), NodeKind::MediaOrButton),
+            (photo_msg, Some(1), NodeKind::ListItem),
+            (big_photo, Some(7), NodeKind::MediaOrButton),
+            (plain_pane, Some(0), NodeKind::Structural),
+            (plain_text, Some(9), NodeKind::TextFragment),
+        ]);
+
+        // Text fragment, bubble, avatar, and small button all default to the full message,
+        // while keeping the child at index 0 so wheel can step back to it.
+        for (point, child_rect) in [
+            (center(text), text),
+            (center(avatar), avatar),
+            (center(action_btn), action_btn),
+        ] {
+            let hit = tree.query_cached(point);
+            assert!(hit.complete);
+            assert_eq!(hit.rectangles[0], child_rect);
+            assert_eq!(hit.rectangles[hit.default_level], msg);
+        }
+
+        // Large standalone media image inside a ListItem stays directly targeted.
+        let photo_hit = tree.query_cached(center(big_photo));
+        assert_eq!(photo_hit.default_level, 0);
+        assert_eq!(photo_hit.rectangles[0], big_photo);
+        assert_eq!(photo_hit.rectangles[1], photo_msg);
+
+        // Plain structural container without a ListItem keeps original deepest hit.
+        let plain_hit = tree.query_cached(center(plain_text));
+        assert_eq!(plain_hit.default_level, 0);
+        assert_eq!(plain_hit.rectangles[0], plain_text);
+
+        // Near-fullscreen unreliable ListItem never promotes over its child text.
+        let huge_item = ui_rect(4., 4., 792., 592.);
+        let inner_text = ui_rect(60., 60., 180., 24.);
+        let unreliable = test_typed_tree(&[
+            (window, None, NodeKind::Other),
+            (huge_item, Some(0), NodeKind::ListItem),
+            (inner_text, Some(1), NodeKind::TextFragment),
+        ]);
+        let unreliable_hit = unreliable.query_cached(center(inner_text));
+        assert_eq!(unreliable_hit.default_level, 0);
+        assert_eq!(unreliable_hit.rectangles[0], inner_text);
     }
 
     #[test]
@@ -9263,12 +11043,223 @@ mod tests {
             ui_rect(-500., -180., 400., 230.)
         );
         assert_eq!(
-            resized_selection(rect, 3, Point { x: -400., y: 100. }, desktop).width,
-            1.
+            resized_selection_with_handle(rect, 3, Point { x: -400., y: 100. }, desktop),
+            (ui_rect(-400., -100., 100., 150.), 7)
+        );
+        assert_eq!(
+            resized_selection_with_handle(rect, 3, Point { x: -300.5, y: 100. }, desktop),
+            (ui_rect(-301., -100., 1., 150.), 7)
+        );
+        assert_eq!(
+            resized_selection_with_handle(rect, 3, Point { x: -300., y: 100. }, desktop),
+            (ui_rect(-300., -100., 1., 150.), 3)
+        );
+        assert_eq!(
+            resized_selection_with_handle(rect, 3, Point { x: -299.5, y: 100. }, desktop),
+            (ui_rect(-300., -100., 1., 150.), 3)
         );
         let clipped = resized_selection(rect, 4, Point { x: 9000., y: 9000. }, desktop);
         assert_eq!(clipped.x + clipped.width, 1920.);
         assert_eq!(clipped.y + clipped.height, 1080.);
+    }
+
+    #[test]
+    fn selection_and_mark_handles_flip_repeatedly_update_cursors_and_cancel_cleanly() {
+        let desktop = ui_rect(-200., -100., 600., 500.);
+        let initial = ui_rect(0., 50., 120., 80.); // x: [0, 120], y: [50, 130]
+        let mut state = test_state(desktop);
+        state.selection = Some(initial);
+        state.enter_editing(desktop);
+
+        // Selection handle 6 (bottom-left) keeps top-right (120, 50) fixed across quadrants.
+        state.editing.drag = Some(SelectionDrag::Resize {
+            handle: 6,
+            active_handle: 6,
+            rect: initial,
+        });
+        for (target, expected_rect, expected_cursor) in [
+            (
+                Point { x: 180., y: 110. },
+                ui_rect(120., 50., 60., 60.),
+                IDC_SIZENWSE,
+            ),
+            (
+                Point { x: 180., y: 10. },
+                ui_rect(120., 10., 60., 40.),
+                IDC_SIZENESW,
+            ),
+            (
+                Point { x: 40., y: 10. },
+                ui_rect(40., 10., 80., 40.),
+                IDC_SIZENWSE,
+            ),
+            (
+                Point { x: 120.4, y: 50.4 },
+                ui_rect(120., 50., 1., 1.),
+                IDC_SIZENWSE,
+            ),
+            (
+                Point { x: 119.6, y: 49.6 },
+                ui_rect(119., 49., 1., 1.),
+                IDC_SIZENWSE,
+            ),
+            (
+                Point { x: 120., y: 50. },
+                ui_rect(119., 50., 1., 1.),
+                IDC_SIZENESW,
+            ),
+            (Point { x: 0., y: 130. }, initial, IDC_SIZENESW),
+            (
+                Point { x: 160., y: 20. },
+                ui_rect(120., 20., 40., 30.),
+                IDC_SIZENESW,
+            ),
+        ] {
+            state.drag_selection(target, desktop);
+            assert_eq!(state.selection, Some(expected_rect));
+            assert_eq!(state.cursor_for(target), expected_cursor);
+        }
+        // Cancelling restores the original selection rectangle.
+        state.cancel_pointer();
+        assert!(state.editing.drag.is_none());
+        assert_eq!(state.selection, Some(initial));
+
+        // All 8 selection handles flip repeatedly with edge handles changing only one axis.
+        for handle in 0..8 {
+            state.editing.drag = Some(SelectionDrag::Resize {
+                handle,
+                active_handle: handle,
+                rect: initial,
+            });
+            let (anchor_x, anchor_y) = (
+                if matches!(handle, 0 | 6 | 7) {
+                    Some(120.)
+                } else if matches!(handle, 2..=4) {
+                    Some(0.)
+                } else {
+                    None
+                },
+                if matches!(handle, 0..=2) {
+                    Some(130.)
+                } else if matches!(handle, 4..=6) {
+                    Some(50.)
+                } else {
+                    None
+                },
+            );
+            for (dx, dy) in [
+                (-50., -40.),
+                (-0.4, -0.4),
+                (0., 0.),
+                (0.4, 0.4),
+                (50., 40.),
+                (-30., 30.),
+            ] {
+                let pt = Point {
+                    x: anchor_x.map_or(dx * 5., |ax| ax + dx),
+                    y: anchor_y.map_or(dy * 5., |ay| ay + dy),
+                };
+                state.drag_selection(pt, desktop);
+                let r = state.selection.unwrap();
+                assert!(r.width >= 1. && r.height >= 1.);
+                if let Some(ax) = anchor_x {
+                    assert!(r.x == ax || r.x + r.width == ax);
+                } else {
+                    assert_eq!((r.x, r.width), (0., 120.));
+                    assert_eq!(state.cursor_for(pt), IDC_SIZENS);
+                }
+                if let Some(ay) = anchor_y {
+                    assert!(r.y == ay || r.y + r.height == ay);
+                } else {
+                    assert_eq!((r.y, r.height), (50., 80.));
+                    assert_eq!(state.cursor_for(pt), IDC_SIZEWE);
+                }
+            }
+            state.cancel_pointer();
+            assert_eq!(state.selection, Some(initial));
+        }
+
+        // Area marks in capture overlay flip across handles with cursor updates, 1 undo, and cancel restore.
+        let mark_bounds = ui_rect(20., 15., 40., 30.); // local x: [20, 60], y: [15, 45]
+        for kind in [
+            MarkKind::Rectangle {
+                bounds: mark_bounds,
+            },
+            MarkKind::RoundedRectangle {
+                bounds: mark_bounds,
+                radius: 8.,
+            },
+            MarkKind::Ellipse {
+                bounds: mark_bounds,
+            },
+            MarkKind::Mosaic {
+                bounds: mark_bounds,
+                mode: MosaicMode::Pixel,
+                strength: 6.,
+            },
+        ] {
+            state.editing.scene = Scene::default();
+            let id = state.editing.scene.add(kind.clone(), MarkStyle::default());
+            // Grab handle 6 (bottom-left) in desktop space: (20, 95)
+            let sw = Point { x: 20., y: 95. };
+            assert_eq!(state.mark_cursor(sw), Some(IDC_SIZENESW));
+            assert!(state.begin_mark_drag(sw));
+            // Pull across right edge -> handle 4 (NWSE), then across top edge -> handle 2 (NESW).
+            state.drag_mark(Point { x: 90., y: 90. });
+            assert_eq!(
+                state.editing.scene.mark(id).unwrap().bounds(),
+                ui_rect(60., 15., 30., 25.)
+            );
+            assert_eq!(
+                state.mark_cursor(Point { x: 90., y: 90. }),
+                Some(IDC_SIZENWSE)
+            );
+            assert_eq!(state.cursor_for(Point { x: 90., y: 90. }), IDC_SIZENWSE);
+            state.drag_mark(Point { x: 90., y: 55. });
+            assert_eq!(
+                state.editing.scene.mark(id).unwrap().bounds(),
+                ui_rect(60., 5., 30., 10.)
+            );
+            assert_eq!(
+                state.mark_cursor(Point { x: 90., y: 55. }),
+                Some(IDC_SIZENESW)
+            );
+            // Cancel restores original bounds without creating an undo entry.
+            state.cancel_pointer();
+            assert_eq!(state.editing.scene.mark(id).unwrap().bounds(), mark_bounds);
+            assert!(state.editing.scene.undo());
+            assert!(state.editing.scene.marks().is_empty());
+
+            // Repeat and commit: single undo step restores original bounds, and post-flip hit-test works.
+            let id = state.editing.scene.add(kind, MarkStyle::default());
+            assert!(state.begin_mark_drag(sw));
+            state.drag_mark(Point { x: 60.5, y: 65.5 });
+            assert_eq!(
+                state.editing.scene.mark(id).unwrap().bounds(),
+                ui_rect(60., 15., 2., 2.)
+            );
+            state.drag_mark(Point { x: 59.5, y: 64.5 });
+            assert_eq!(
+                state.editing.scene.mark(id).unwrap().bounds(),
+                ui_rect(58., 13., 2., 2.)
+            );
+            state.drag_mark(Point { x: 95., y: 55. });
+            state.commit_mark_drag();
+            assert_eq!(
+                state.editing.scene.mark(id).unwrap().bounds(),
+                ui_rect(60., 5., 35., 10.)
+            );
+            assert_eq!(state.mark_handle_at(Point { x: 95., y: 55. }), Some(2));
+            assert_eq!(
+                state
+                    .editing
+                    .scene
+                    .hit_test_or_selected(Point { x: 75., y: 10. }, 8.),
+                Some(id)
+            );
+            assert!(state.editing.scene.undo());
+            assert_eq!(state.editing.scene.mark(id).unwrap().bounds(), mark_bounds);
+        }
     }
 
     #[test]
@@ -9490,8 +11481,33 @@ mod tests {
 
         let layout = state.toolbar_layout().unwrap();
         assert_eq!(layout.bar_dividers.len(), 3);
-        assert!(layout.bar.width / layout.scale < 620.);
+        assert!(layout.bar.width / layout.scale < 700.);
         assert!(layout.bar.intersection(state.selection.unwrap()).is_none());
+
+        let bar_tools: Vec<ToolbarIcon> = layout
+            .bar_items
+            .iter()
+            .filter_map(|&(item, _)| match item {
+                CaptureBarItem::Tool(tool) => Some(tool),
+                CaptureBarItem::More => None,
+            })
+            .collect();
+        let mosaic_idx = bar_tools
+            .iter()
+            .position(|&tool| tool == ToolbarIcon::Mosaic)
+            .unwrap();
+        assert_eq!(bar_tools.get(mosaic_idx + 1), Some(&ToolbarIcon::Privacy));
+        let longshot_idx = bar_tools
+            .iter()
+            .position(|&tool| tool == ToolbarIcon::Longshot)
+            .unwrap();
+        assert_eq!(bar_tools.get(longshot_idx + 1), Some(&ToolbarIcon::Record));
+        assert_eq!(ToolbarIcon::Privacy.title(), "隐私遮挡");
+        assert_eq!(ToolbarIcon::Privacy.action(), None);
+        assert_eq!(
+            state.capture_item_tooltip(CaptureBarItem::Tool(ToolbarIcon::Privacy)),
+            "隐私遮挡"
+        );
 
         let pen_rect = layout.tool_rect(ToolbarIcon::Pen).unwrap();
         let longshot_rect = layout.tool_rect(ToolbarIcon::Longshot).unwrap();
@@ -9536,9 +11552,15 @@ mod tests {
 
         let opened = state.toolbar_layout().unwrap();
         let more_panel = opened.more.unwrap();
-        assert_eq!(opened.more_dividers.len(), 1);
+        assert_eq!(opened.more_dividers.len(), 0);
         assert!(more_panel.intersection(opened.bar).is_none());
         assert!(more_panel.intersection(state.selection.unwrap()).is_none());
+        assert!(
+            opened
+                .more_items
+                .iter()
+                .all(|&(tool, _)| tool != ToolbarIcon::Record)
+        );
         for (index, &(tool, rect)) in opened.more_items.iter().enumerate() {
             assert_eq!(more_panel.intersection(rect), Some(rect));
             assert_eq!(state.tool_at(center(rect)), Some(tool));
@@ -9565,22 +11587,128 @@ mod tests {
                 .contains("橡皮擦")
         );
 
-        assert!(state.press_control(more_btn));
-        assert_eq!(state.release_control(more_btn), (true, None));
-        assert!(state.editing.more_open);
         let record_pt = center(state.tool_rect_for(ToolbarIcon::Record).unwrap());
         assert!(state.press_control(record_pt));
         assert_eq!(
             state.release_control(record_pt),
             (true, Some(ToolbarIcon::Record))
         );
-        assert!(!state.editing.more_open);
 
         assert!(state.press_control(more_btn));
         assert_eq!(state.release_control(more_btn), (true, None));
         assert!(state.editing.more_open);
         assert!(!state.press_control(Point { x: 10., y: 10. }));
         assert!(!state.editing.more_open);
+    }
+
+    #[test]
+    fn capture_toolbar_customization_privacy_and_hidden_shortcuts_work() -> Result<()> {
+        let monitor = ui_rect(-1280., -80., 1280., 720.);
+        let mut state = test_state(monitor);
+        state.monitors[0].0.dpi = 144;
+        state.selection = Some(ui_rect(-1040., 80., 520., 240.));
+        state.enter_editing(monitor);
+
+        // Move Record to the front, move Eraser to primary, move Privacy and Longshot to More,
+        // and verify pinned tools (Record/Copy/Cancel) cannot be hidden in More.
+        state.toolbar =
+            CaptureToolbarConfig::from_config(&orbment_core::config::VisionCaptureToolbarConfig {
+                primary: vec![
+                    "record".into(),
+                    "eraser".into(),
+                    "rectangle".into(),
+                    "pen".into(),
+                    "arrow".into(),
+                    "text".into(),
+                    "mosaic".into(),
+                    "undo".into(),
+                    "ocr".into(),
+                    "quick_ask".into(),
+                    "pin".into(),
+                    "save".into(),
+                ],
+                more: vec![
+                    "privacy".into(),
+                    "longshot".into(),
+                    "circle".into(),
+                    "serial".into(),
+                    "copy".into(),
+                    "cancel".into(),
+                ],
+            });
+        let layout = state.toolbar_layout().unwrap();
+        assert_eq!(
+            layout.bar_items[0].0,
+            CaptureBarItem::Tool(ToolbarIcon::Record)
+        );
+        assert!(layout.tool_rect(ToolbarIcon::Copy).is_some());
+        assert!(layout.tool_rect(ToolbarIcon::Cancel).is_some());
+        assert!(layout.tool_rect(ToolbarIcon::Eraser).is_some());
+        assert!(layout.tool_rect(ToolbarIcon::Privacy).is_none());
+        assert!(layout.tool_rect(ToolbarIcon::Longshot).is_none());
+
+        // Hidden Longshot remains triggered by shortcut L.
+        let history = SelectionHistory::default();
+        assert_eq!(
+            state.key_down(0x4c, false, false, monitor, &history),
+            Some(CaptureKey::Image(CaptureAction::Longshot))
+        );
+
+        // Privacy in More supports hover, tooltip, pressed and cancel-on-leave without finishing.
+        state.editing.more_open = true;
+        let opened = state.toolbar_layout().unwrap();
+        let privacy_rect = opened.tool_rect(ToolbarIcon::Privacy).unwrap();
+        let privacy_pt = center(privacy_rect);
+        assert_eq!(state.tool_at(privacy_pt), Some(ToolbarIcon::Privacy));
+        assert_eq!(
+            opened.hovered_item(privacy_pt),
+            Some((CaptureBarItem::Tool(ToolbarIcon::Privacy), privacy_rect))
+        );
+        assert_eq!(
+            state.capture_item_tooltip(CaptureBarItem::Tool(ToolbarIcon::Privacy)),
+            "隐私遮挡"
+        );
+        assert!(state.press_control(privacy_pt));
+        assert_eq!(state.editing.pressed_tool, Some(ToolbarIcon::Privacy));
+        assert_eq!(
+            state.release_control(Point { x: -1270., y: -70. }),
+            (true, None)
+        );
+        assert_eq!(state.editing.pressed_tool, None);
+        assert!(!state.finished);
+        assert!(state.events.is_empty());
+
+        // Privacy shield icon renders visible pixels in warm-white toolbar theme.
+        let mut icon_canvas = UiCanvas::new(32, 32)?;
+        icon_canvas.icon(ToolbarIcon::Privacy, 4., 4., CAPTURE_TEXT_PRIMARY);
+        assert!(
+            icon_canvas
+                .image()
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[3] > 200)
+        );
+
+        // Moving all tools into primary hides the More button and keeps layout inside narrow monitors.
+        state.toolbar =
+            CaptureToolbarConfig::from_config(&orbment_core::config::VisionCaptureToolbarConfig {
+                primary: orbment_core::config::CAPTURE_TOOLBAR_DEFAULT_PRIMARY
+                    .iter()
+                    .chain(orbment_core::config::CAPTURE_TOOLBAR_DEFAULT_MORE.iter())
+                    .map(|&id| id.to_owned())
+                    .collect(),
+                more: Vec::new(),
+            });
+        let all_primary = state.toolbar_layout().unwrap();
+        assert!(all_primary.more_toggle_rect().is_none());
+        assert!(all_primary.more.is_none());
+        assert_eq!(monitor.intersection(all_primary.bar), Some(all_primary.bar));
+        for tool in CAPTURE_TOOLS {
+            assert!(all_primary.tool_rect(tool).is_some(), "Missing {tool:?}");
+        }
+        Ok(())
     }
 
     #[test]
@@ -10296,20 +12424,23 @@ mod tests {
             }
 
             // Resize via handle while keeping the same non-top z-order and cached backdrop.
-            let handle = state
-                .editing
-                .scene
-                .mark(target_id)
-                .unwrap()
-                .control_points()
-                .len()
-                .saturating_sub(1)
-                .min(4);
-            state.editing.mark_drag = Some(MarkDrag::Handle { handle });
+            let original = state.editing.scene.mark(target_id).unwrap().clone();
+            let handle = original.control_points().len().saturating_sub(1).min(4);
+            let origin = original.control_points()[handle];
+            state.editing.mark_drag = Some(MarkDrag::Handle {
+                handle,
+                active_handle: handle,
+                origin,
+                original: Box::new(original),
+            });
             for (step, point) in [
                 Point {
                     x: selection.x + 360.,
                     y: selection.y + 245.,
+                },
+                Point {
+                    x: selection.x + 20.,
+                    y: selection.y + 18.,
                 },
                 Point {
                     x: selection.x + 195.,
@@ -10631,6 +12762,358 @@ mod tests {
         state.shape = SelectionShape::Rectangle;
         state.selection = Some(ui_rect(200., 20., 300., 200.));
         assert!(state.mark_preview(&monitor)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn mosaic_toolbar_uses_independent_strengths_warm_white_style_and_shared_defaults() -> Result<()>
+    {
+        let monitor = ui_rect(0., 0., 1920., 1080.);
+        let mut state = test_state(monitor);
+        state.monitors[0].0.dpi = 144;
+        let mark_cfg = orbment_core::config::VisionMarkConfig {
+            mosaic: orbment_core::config::VisionMosaicConfig {
+                mode: "Blur".into(),
+                strength: 18.0,
+            },
+            ..Default::default()
+        };
+        state.configure_mark(&mark_cfg);
+        assert_eq!(state.editing.mosaic.mode, MosaicMode::Gaussian);
+        assert_eq!(state.editing.mosaic.blur_strength, 18.0);
+        assert_eq!(state.editing.mosaic.pixel_strength, 16.0);
+
+        state.selection = Some(ui_rect(240., 180., 680., 360.));
+        state.enter_editing(monitor);
+        let initial_stroke_width = state.editing.style.width;
+        let mosaic_btn = center(state.tool_rect_for(ToolbarIcon::Mosaic).unwrap());
+        assert!(state.press_control(mosaic_btn));
+        assert_eq!(state.release_control(mosaic_btn), (true, None));
+        assert_eq!(state.editing.tool, Some(ToolbarIcon::Mosaic));
+
+        let layout = state.toolbar_layout().unwrap();
+        assert!(layout.mosaic_controls);
+        assert!(layout.mosaic_strength_rect.is_some());
+        assert!(layout.properties.intersection(layout.bar).is_none());
+        assert!(
+            layout
+                .properties
+                .intersection(state.selection.unwrap())
+                .is_none()
+        );
+        for &(index, rect) in &layout.style_items {
+            assert_eq!(state.style_at(center(rect)), Some(index));
+        }
+
+        // Adjust Gaussian strength (+2) without altering brush width or Pixel strength.
+        let plus = center(state.style_rect(layout.properties, 8));
+        assert!(state.press_control(plus));
+        assert_eq!(state.release_control(plus), (true, None));
+        assert_eq!(state.editing.mosaic.blur_strength, 20.0);
+        assert_eq!(state.editing.mosaic.pixel_strength, 16.0);
+        assert_eq!(state.editing.style.width, initial_stroke_width);
+
+        // Switch to Pixel (index 0), step strength (-4), then switch back to Gaussian (index 1).
+        let pixel_btn = center(state.style_rect(layout.properties, 0));
+        assert!(state.press_control(pixel_btn));
+        assert_eq!(state.release_control(pixel_btn), (true, None));
+        assert_eq!(state.editing.mosaic.mode, MosaicMode::Pixel);
+        let minus = center(state.style_rect(layout.properties, 7));
+        assert!(state.press_control(minus));
+        assert_eq!(state.release_control(minus), (true, None));
+        assert_eq!(state.editing.mosaic.pixel_strength, 12.0);
+        assert_eq!(state.editing.mosaic.blur_strength, 20.0);
+        assert_eq!(state.editing.style.width, initial_stroke_width);
+
+        let blur_btn = center(state.style_rect(layout.properties, 1));
+        assert!(state.press_control(blur_btn));
+        assert_eq!(state.release_control(blur_btn), (true, None));
+        assert_eq!(state.editing.mosaic.strength(), 20.0);
+
+        // Switch to Sticker (index 6) and draw a mark, then clear tool and keep selection.
+        let sticker_btn = center(state.style_rect(layout.properties, 6));
+        assert!(state.press_control(sticker_btn));
+        assert_eq!(state.release_control(sticker_btn), (true, None));
+        let color_btn = center(state.style_rect(layout.properties, 10));
+        assert!(state.press_control(color_btn));
+        assert_eq!(state.release_control(color_btn), (true, None));
+        state.editing.points = vec![Point { x: 20., y: 20. }, Point { x: 140., y: 100. }];
+        state.commit_mark();
+        state.editing.tool = None;
+        let selected_layout = state.toolbar_layout().unwrap();
+        assert!(selected_layout.mosaic_controls);
+        let mark = state.editing.scene.selected_mark().unwrap();
+        assert!(matches!(
+            mark.kind,
+            MarkKind::Mosaic {
+                mode: MosaicMode::Sticker,
+                ..
+            }
+        ));
+        assert_eq!(mark.style.argb, COLORS[1]);
+
+        // Editing selected opaque mosaic via controls is undoable.
+        state.apply_style(2); // Solid
+        assert!(matches!(
+            state.editing.scene.selected_mark().unwrap().kind,
+            MarkKind::Mosaic {
+                mode: MosaicMode::Solid,
+                ..
+            }
+        ));
+        assert!(state.editing.scene.undo());
+        assert!(matches!(
+            state.editing.scene.marks()[0].kind,
+            MarkKind::Mosaic {
+                mode: MosaicMode::Sticker,
+                ..
+            }
+        ));
+
+        // Render mosaic properties panel with warm-white panel and selected-pill colors.
+        let mut frame = CapturedImage {
+            width: monitor.width as u32,
+            height: monitor.height as u32,
+            pixels: vec![0; (monitor.width * monitor.height) as usize * 4],
+        };
+        state.editing.tool = Some(ToolbarIcon::Mosaic);
+        state.paint_controls(&mut frame, monitor)?;
+        let expected_panel = CAPTURE_PANEL_BG.to_le_bytes();
+        let expected_selected = CAPTURE_SELECTED_BG.to_le_bytes();
+        assert!(
+            frame
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[0..3] == expected_panel[0..3] && p[3] >= 245)
+        );
+        assert!(
+            frame
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[0..3] == expected_selected[0..3] && p[3] >= 245)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_preview_matches_export_for_all_mosaic_modes() -> Result<()> {
+        let screen = ui_rect(0., 0., 480., 360.);
+        let mut state = test_state(screen);
+        let source = Arc::get_mut(&mut state.monitors[0].1).unwrap();
+        for (i, pixel) in source.pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            pixel.copy_from_slice(&[(i * 7) as u8, (i * 11 + 17) as u8, (i * 5 + 89) as u8, 255]);
+        }
+        state.selection = Some(ui_rect(40., 30., 360., 260.));
+        state.enter_editing(screen);
+        state.editing.tool = Some(ToolbarIcon::Mosaic);
+        state.editing.style.argb = 0xff13c2c2;
+        state.cursor = Point { x: -100., y: -100. };
+        let (monitor, source) = (state.monitors[0].0.clone(), state.monitors[0].1.clone());
+
+        for mode in MosaicMode::ALL {
+            state.editing.mosaic.mode = mode;
+            state.editing.points = vec![Point { x: 24., y: 20. }, Point { x: 210., y: 170. }];
+            let preview = state.mark_preview(&monitor)?.unwrap();
+            let mut scratch = source.as_ref().clone();
+            let (clean, overlays) = preview.prepare(&source, &mut scratch)?;
+            let mut controls = Vec::new();
+            state.paint_controls_cached(&mut scratch, screen, Some(&mut controls))?;
+            let background = scratch.clone();
+            let regions = preview.regions();
+            preview.paint(&clean, &overlays, &mut scratch, &regions)?;
+            state.paint_controls_cached(&mut scratch, screen, Some(&mut controls))?;
+
+            let mut displayed = background;
+            for area in &regions {
+                for row in area.top..area.bottom {
+                    let start = ((row * source.width + area.left) * 4) as usize;
+                    let end = ((row * source.width + area.right) * 4) as usize;
+                    let local = preview.offset(area.left, row);
+                    displayed.pixels[start..end]
+                        .copy_from_slice(&scratch.pixels[local..local + end - start]);
+                }
+            }
+            let mut expected = source.as_ref().clone();
+            let (kind, style) = state.pending_mark().unwrap();
+            let mark = state.editing.scene.pending_mark(kind, style);
+            let layer = state.editing.scene.render_scene(
+                &source.crop(preview.clip)?,
+                None,
+                Some(&mark),
+                Some(mark.id),
+            )?;
+            blit_opaque(
+                &mut expected,
+                &layer,
+                preview.clip.x as usize,
+                preview.clip.y as usize,
+            );
+            state.paint_controls(&mut expected, screen)?;
+            assert_eq!(displayed.pixels, expected.pixels, "mode={mode:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn privacy_mask_in_overlay_applies_independent_mosaics_guards_stale_and_keeps_capture_clean()
+    -> Result<()> {
+        let desktop = ui_rect(0., 0., 600., 400.);
+        let mut state = test_state(desktop);
+        // Selecting / passive / finished states ignore privacy requests.
+        state.request_privacy();
+        assert!(!state.privacy.is_in_flight());
+        assert_eq!(state.privacy_notice(), None);
+
+        state.selection = Some(ui_rect(40., 30., 300., 200.));
+        state.enter_editing(desktop);
+        let snapshot = state.current_privacy_snapshot().unwrap();
+        let job_id = state
+            .privacy
+            .begin_synthetic(snapshot.clone(), (300, 200), Point::default())
+            .unwrap();
+        // Repeat request for unchanged selection is ignored.
+        assert!(
+            state
+                .privacy
+                .begin_synthetic(snapshot, (300, 200), Point::default())
+                .is_none()
+        );
+        assert_eq!(state.privacy_notice(), Some(PrivacyNotice::Detecting));
+
+        state.privacy.push_synthetic_result(
+            job_id,
+            Ok(vec![
+                crate::PrivacyMaskRegion {
+                    bounds: ui_rect(12., 18., 36., 36.),
+                    avatar: true,
+                },
+                crate::PrivacyMaskRegion {
+                    bounds: ui_rect(56., 22., 110., 20.),
+                    avatar: false,
+                },
+            ]),
+        );
+        state.handle_privacy_ready();
+        assert_eq!(state.privacy_notice(), None);
+        assert_eq!(state.editing.scene.marks().len(), 2);
+        assert!(matches!(
+            state.editing.scene.marks()[0].kind,
+            MarkKind::Mosaic {
+                mode: MosaicMode::Sticker,
+                ..
+            }
+        ));
+        assert!(matches!(
+            state.editing.scene.marks()[1].kind,
+            MarkKind::Mosaic {
+                mode: MosaicMode::Stripe,
+                ..
+            }
+        ));
+
+        // Individual move/delete and one-step batch undo both work.
+        assert!(state.begin_mark_drag(Point { x: 60., y: 60. }));
+        state.drag_mark(Point { x: 70., y: 65. });
+        state.commit_mark_drag();
+        assert_eq!(
+            state.editing.scene.marks()[0].bounds(),
+            ui_rect(22., 23., 36., 36.)
+        );
+        assert!(state.editing.scene.undo());
+        assert_eq!(
+            state.editing.scene.marks()[0].bounds(),
+            ui_rect(12., 18., 36., 36.)
+        );
+        assert!(state.editing.scene.undo());
+        assert!(state.editing.scene.marks().is_empty());
+
+        // Manual mosaic drawing remains intact after privacy masking.
+        state.editing.tool = Some(ToolbarIcon::Mosaic);
+        state.editing.points = vec![Point { x: 10., y: 10. }, Point { x: 80., y: 40. }];
+        state.commit_mark();
+        assert_eq!(state.editing.scene.marks().len(), 1);
+
+        // Moving selection or editing annotations invalidates an in-flight privacy result.
+        let before_count = state.editing.scene.marks().len();
+        let stale_snapshot = state.current_privacy_snapshot().unwrap();
+        let stale_id = state
+            .privacy
+            .begin_synthetic(stale_snapshot, (300, 200), Point::default())
+            .unwrap();
+        state.selection = Some(ui_rect(60., 30., 300., 200.));
+        assert_eq!(state.privacy_notice(), None);
+        state.privacy.push_synthetic_result(
+            stale_id,
+            Ok(vec![crate::PrivacyMaskRegion {
+                bounds: ui_rect(10., 10., 40., 40.),
+                avatar: true,
+            }]),
+        );
+        state.handle_privacy_ready();
+        assert_eq!(state.editing.scene.marks().len(), before_count);
+
+        // Empty and failure notices render onto the overlay frame without polluting capture pixels.
+        let virtual_bounds = virtual_desktop();
+        let monitor_rect = ui_rect(
+            virtual_bounds.x,
+            virtual_bounds.y,
+            virtual_bounds.width.clamp(1., 600.),
+            virtual_bounds.height.clamp(1., 400.),
+        );
+        let mut paint_state = test_state(monitor_rect);
+        paint_state.selection = Some(monitor_rect);
+        paint_state.enter_editing(monitor_rect);
+        let empty_snap = paint_state.current_privacy_snapshot().unwrap();
+        let empty_id = paint_state
+            .privacy
+            .begin_synthetic(
+                empty_snap,
+                (monitor_rect.width as u32, monitor_rect.height as u32),
+                Point::default(),
+            )
+            .unwrap();
+        paint_state
+            .privacy
+            .push_synthetic_result(empty_id, Ok(Vec::new()));
+        paint_state.handle_privacy_ready();
+        assert_eq!(paint_state.privacy_notice(), Some(PrivacyNotice::Empty));
+
+        let mut frame = CapturedImage {
+            width: monitor_rect.width as u32,
+            height: monitor_rect.height as u32,
+            pixels: vec![0; (monitor_rect.width * monitor_rect.height) as usize * 4],
+        };
+        paint_state.paint_controls(&mut frame, monitor_rect)?;
+        if monitor_rect.width >= 260. && monitor_rect.height >= 80. {
+            let (badge, _, _) =
+                render_privacy_notice(PrivacyNotice::Empty, monitor_rect, 1.0)?.unwrap();
+            assert!(badge.pixels.iter().any(|&channel| channel != 0));
+            assert!(frame.pixels.iter().any(|&channel| channel != 0));
+        }
+        let (captured, _) = paint_state.selection_image(false)?;
+        assert!(captured.pixels.iter().all(|&channel| channel == 17));
+
+        // Cancelling clears privacy state safely.
+        let cancel_snap = paint_state.current_privacy_snapshot().unwrap();
+        let cancel_id = paint_state
+            .privacy
+            .begin_synthetic(
+                cancel_snap,
+                (monitor_rect.width as u32, monitor_rect.height as u32),
+                Point::default(),
+            )
+            .unwrap();
+        let _ = paint_state.cancel();
+        paint_state
+            .privacy
+            .push_synthetic_result(cancel_id, Err(anyhow!("late failure")));
+        paint_state.handle_privacy_ready();
+        assert!(paint_state.editing.scene.marks().is_empty());
+        assert_eq!(paint_state.privacy_notice(), None);
         Ok(())
     }
 }

@@ -1,5 +1,8 @@
 use crate::{D2dContext, main_host::CanvasPainter, theme};
-use orbment_analyzer::treemap::{self, LayoutOptions, Node, Primitive, PrimitiveKind, Rect};
+use orbment_analyzer::treemap::{
+    self, DiskLayout, DiskLayoutOptions, DiskOverflow, DiskPrimitiveMeta, LayoutOptions, Node,
+    Primitive, PrimitiveKind, Rect,
+};
 use orbment_core::i18n::tr;
 use std::{
     cell::RefCell,
@@ -19,6 +22,7 @@ const CONTAINER_BG: egui::Color32 = theme::BG;
 const CONTAINER_TITLE: egui::Color32 = theme::CARD_HOVER;
 /// Matches `LayoutOptions::default().title_height`.
 const TITLE_HEIGHT: f32 = 22.0;
+const DISK_TITLE_HEIGHT: f32 = 27.0;
 /// Blocks smaller than this (px²) fold into the aggregate "other" block instead of rendering
 /// as unreadable slivers.
 const MIN_BLOCK_AREA: f32 = 480.0;
@@ -152,6 +156,40 @@ struct Request {
     depth: usize,
     filter: String,
     min_area: f32,
+    disk_min_side: Option<f32>,
+}
+
+struct LayoutBatch {
+    primitives: Vec<Primitive>,
+    disk_meta: Vec<DiskPrimitiveMeta>,
+    disk_overflows: Vec<Arc<DiskOverflow>>,
+}
+
+#[cfg(test)]
+impl LayoutBatch {
+    fn is_empty(&self) -> bool {
+        self.primitives.is_empty()
+    }
+}
+
+impl From<Vec<Primitive>> for LayoutBatch {
+    fn from(primitives: Vec<Primitive>) -> Self {
+        Self {
+            primitives,
+            disk_meta: Vec::new(),
+            disk_overflows: Vec::new(),
+        }
+    }
+}
+
+impl From<DiskLayout> for LayoutBatch {
+    fn from(layout: DiskLayout) -> Self {
+        Self {
+            primitives: layout.primitives,
+            disk_meta: layout.meta,
+            disk_overflows: layout.overflows.into_iter().map(Arc::new).collect(),
+        }
+    }
 }
 enum Job {
     Retire(Arc<Node>),
@@ -238,12 +276,19 @@ pub struct NestedTreemap {
     depth: usize,
     filter: String,
     primitives: Arc<Vec<Primitive>>,
+    disk_meta: Arc<Vec<DiskPrimitiveMeta>>,
+    disk_overflows: Arc<Vec<Arc<DiskOverflow>>>,
+    active_overflow: Option<Arc<DiskOverflow>>,
+    context_overflow: Option<Arc<DiskOverflow>>,
+    hovered_block: Option<usize>,
+    hover_pos: Option<egui::Pos2>,
     bounds: egui::Rect,
     generation: u64,
     minimum_generation: u64,
+    nav_version: u64,
     dirty: bool,
     sender: mpsc::Sender<Job>,
-    receiver: mpsc::Receiver<(u64, Vec<Primitive>)>,
+    receiver: mpsc::Receiver<(u64, LayoutBatch)>,
     error: Option<String>,
     disk_config: Option<orbment_core::config::DiskAnalyzerConfig>,
 }
@@ -266,11 +311,7 @@ impl NestedTreemap {
                     let Some((request, path)) = latest else {
                         continue;
                     };
-                    let output = if path.is_empty() {
-                        layout_request(&request)
-                    } else {
-                        layout_request_at(&request, &path)
-                    };
+                    let output = layout_batch(&request, &path);
                     if results.send((request.generation, output)).is_err() {
                         break;
                     }
@@ -286,9 +327,16 @@ impl NestedTreemap {
             depth: 3,
             filter: String::new(),
             primitives: Arc::new(Vec::new()),
+            disk_meta: Arc::new(Vec::new()),
+            disk_overflows: Arc::new(Vec::new()),
+            active_overflow: None,
+            context_overflow: None,
+            hovered_block: None,
+            hover_pos: None,
             bounds: egui::Rect::NOTHING,
             generation: 0,
             minimum_generation: 0,
+            nav_version: 0,
             dirty: true,
             sender,
             receiver,
@@ -321,7 +369,14 @@ impl NestedTreemap {
         self.path.clear();
         self.selected = None;
         self.primitives = Arc::new(Vec::new());
+        self.disk_meta = Arc::new(Vec::new());
+        self.disk_overflows = Arc::new(Vec::new());
+        self.active_overflow = None;
+        self.context_overflow = None;
+        self.hovered_block = None;
+        self.hover_pos = None;
         self.minimum_generation = self.generation + 1;
+        self.nav_version = self.nav_version.wrapping_add(1);
         self.dirty = true;
     }
     pub(crate) fn app_icon_paths(&mut self, paths: HashMap<String, String>) -> Vec<String> {
@@ -385,13 +440,146 @@ impl NestedTreemap {
             self.selected = None;
         }
         self.retire_disk_root();
+        self.active_overflow = None;
+        self.context_overflow = None;
+        self.hovered_block = None;
         self.root = Some(root);
+        self.nav_version = self.nav_version.wrapping_add(1);
         self.dirty = true;
     }
     pub fn refresh_if_empty(&mut self) {
         if self.primitives.is_empty() && self.root.is_some() {
             self.dirty = true;
         }
+    }
+    pub fn current_path(&self) -> Option<&str> {
+        self.path
+            .last()
+            .map(|crumb| crumb.id.as_str())
+            .or_else(|| self.root.as_ref().map(|root| root.id.as_str()))
+    }
+    pub(crate) fn root_node(&self) -> Option<&Arc<Node>> {
+        self.root.as_ref()
+    }
+    pub(crate) fn current_node(&self) -> Option<&Node> {
+        let root = self.root.as_deref()?;
+        Some(walk_path(root, &self.path))
+    }
+    pub(crate) fn parent_node(&self) -> Option<&Node> {
+        let root = self.root.as_deref()?;
+        let parent_len = self.path.len().checked_sub(1)?;
+        Some(walk_path(root, &self.path[..parent_len]))
+    }
+    pub(crate) fn nav_version(&self) -> u64 {
+        self.nav_version
+    }
+    pub(crate) fn nav_depth(&self) -> usize {
+        self.path.len()
+    }
+    pub(crate) fn nav_breadcrumbs(&self) -> Vec<(usize, &str)> {
+        let Some(root) = self.root.as_deref() else {
+            return Vec::new();
+        };
+        let root_label = if root.label.is_empty() {
+            root.id.as_str()
+        } else {
+            root.label.as_str()
+        };
+        let mut crumbs = Vec::with_capacity(self.path.len() + 1);
+        crumbs.push((0, root_label));
+        for (index, segment) in self.path.iter().enumerate() {
+            let label = if segment.label.is_empty() {
+                segment.id.as_str()
+            } else {
+                segment.label.as_str()
+            };
+            crumbs.push((index + 1, label));
+        }
+        crumbs
+    }
+    pub(crate) fn depth(&self) -> usize {
+        self.depth
+    }
+    pub(crate) fn set_depth(&mut self, depth: usize) {
+        let clamped = depth.clamp(1, 8);
+        if self.depth != clamped {
+            self.depth = clamped;
+            self.dirty = true;
+        }
+    }
+    pub(crate) fn set_filter(&mut self, filter: String) {
+        if self.filter != filter {
+            self.filter = filter;
+            if self.disk_config.is_none() {
+                self.dirty = true;
+            }
+        }
+    }
+    pub(crate) fn selected_id(&self) -> Option<&str> {
+        self.selected.as_deref()
+    }
+    pub(crate) fn set_selected(&mut self, id: Option<String>) {
+        self.selected = id;
+    }
+    pub(crate) fn selected_summary(&self) -> Option<(&str, u64)> {
+        let selected = self.selected.as_deref()?;
+        self.primitives
+            .iter()
+            .find(|block| block.id.as_deref() == Some(selected))
+            .map(|block| (block.label.as_str(), block.bytes))
+    }
+    pub(crate) fn navigate_up(&mut self) {
+        if !self.path.is_empty() {
+            self.navigate_back(self.path.len() - 1);
+        }
+    }
+    pub(crate) fn navigate_to_depth(&mut self, length: usize) {
+        if length < self.path.len() {
+            self.navigate_back(length);
+        }
+    }
+    pub(crate) fn navigate_into_child(&mut self, child_index: usize) -> bool {
+        let Some(root) = &self.root else {
+            return false;
+        };
+        let current = walk_path(root, &self.path);
+        let Some(child) = current.children.get(child_index) else {
+            return false;
+        };
+        if child.children.is_empty() {
+            return false;
+        }
+        self.path.push(NavCrumb {
+            id: child.id.clone(),
+            label: child.label.clone(),
+            index: child_index,
+        });
+        self.invalidate_navigation();
+        true
+    }
+    pub(crate) fn navigate_to_sibling(&mut self, sibling_index: usize) -> bool {
+        if self.path.is_empty() {
+            return self.navigate_into_child(sibling_index);
+        }
+        let Some(root) = &self.root else {
+            return false;
+        };
+        let parent_len = self.path.len() - 1;
+        let parent = walk_path(root, &self.path[..parent_len]);
+        let Some(sibling) = parent.children.get(sibling_index) else {
+            return false;
+        };
+        if sibling.children.is_empty() || self.path.last().is_some_and(|last| last.id == sibling.id)
+        {
+            return false;
+        }
+        self.path[parent_len] = NavCrumb {
+            id: sibling.id.clone(),
+            label: sibling.label.clone(),
+            index: sibling_index,
+        };
+        self.invalidate_navigation();
+        true
     }
     fn navigate_from_primitives(&mut self, block_index: usize, target_id: &str) -> bool {
         let Some(root) = &self.root else {
@@ -454,6 +642,41 @@ impl NestedTreemap {
             self.invalidate_navigation();
         }
     }
+    fn navigate_from_indices(
+        &mut self,
+        parent_path: &[usize],
+        child_index: usize,
+    ) -> Option<String> {
+        let root = self.root.as_ref()?;
+        let mut current = walk_path(root, &self.path);
+        let mut added = Vec::with_capacity(parent_path.len() + 1);
+        for &index in parent_path {
+            let child = current.children.get(index)?;
+            added.push(NavCrumb {
+                id: child.id.clone(),
+                label: child.label.clone(),
+                index,
+            });
+            current = child;
+        }
+        let target = current.children.get(child_index)?;
+        if target.children.is_empty() {
+            return None;
+        }
+        let id = target.id.clone();
+        added.push(NavCrumb {
+            id: id.clone(),
+            label: target.label.clone(),
+            index: child_index,
+        });
+        self.path.extend(added);
+        self.invalidate_navigation();
+        Some(id)
+    }
+    fn disk_overflow_at(&self, primitive_index: usize) -> Option<&Arc<DiskOverflow>> {
+        let overflow_index = self.disk_meta.get(primitive_index)?.overflow_index?;
+        self.disk_overflows.get(overflow_index)
+    }
     fn navigate_back(&mut self, length: usize) {
         self.path.truncate(length);
         self.invalidate_navigation();
@@ -461,22 +684,45 @@ impl NestedTreemap {
     fn invalidate_navigation(&mut self) {
         self.selected = None;
         self.primitives = Arc::new(Vec::new());
+        self.disk_meta = Arc::new(Vec::new());
+        self.disk_overflows = Arc::new(Vec::new());
+        self.active_overflow = None;
+        self.context_overflow = None;
+        self.hovered_block = None;
+        self.hover_pos = None;
         self.minimum_generation = self.generation + 1;
+        self.nav_version = self.nav_version.wrapping_add(1);
         self.dirty = true;
+    }
+    fn poll_layout_results(&mut self) {
+        while let Ok((generation, batch)) = self.receiver.try_recv() {
+            if generation >= self.minimum_generation
+                && generation <= self.generation
+                && (!batch.primitives.is_empty() || generation == self.generation)
+            {
+                self.primitives = Arc::new(batch.primitives);
+                self.disk_meta = Arc::new(batch.disk_meta);
+                self.disk_overflows = Arc::new(batch.disk_overflows);
+                self.hovered_block = None;
+                self.context_overflow = None;
+            }
+        }
+    }
+    pub(crate) fn draw_canvas_only(&mut self, ui: &mut egui::Ui) -> Vec<TreemapEvent> {
+        let mut events = Vec::new();
+        if let Some(error) = &self.error {
+            theme::callout(ui, theme::Tone::Danger, error);
+        }
+        self.poll_layout_results();
+        self.draw_canvas_region(ui, &mut events);
+        events
     }
     pub fn draw(&mut self, ui: &mut egui::Ui) -> Vec<TreemapEvent> {
         let mut events = Vec::new();
         if let Some(error) = &self.error {
             theme::callout(ui, theme::Tone::Danger, error);
         }
-        while let Ok((generation, primitives)) = self.receiver.try_recv() {
-            if generation >= self.minimum_generation
-                && generation <= self.generation
-                && (!primitives.is_empty() || generation == self.generation)
-            {
-                self.primitives = Arc::new(primitives);
-            }
-        }
+        self.poll_layout_results();
         let disk = self.disk_config.is_some();
         let apps = self.applications();
         ui.horizontal_wrapped(|ui| {
@@ -573,46 +819,180 @@ impl NestedTreemap {
             }
         });
         ui.horizontal(|ui| {
-            let hovered = if apps {
-                ui.input(|i| i.pointer.hover_pos()).and_then(|pos| {
-                    self.primitives.iter().rev().find(|block| {
-                        block.depth > 0 && block.id.is_some() && block.rect.contains(pos.x, pos.y)
-                    })
-                })
-            } else {
-                None
-            };
-            let selected = hovered.or_else(|| {
-                self.selected.as_ref().and_then(|selected| {
-                    self.primitives
-                        .iter()
-                        .find(|block| block.id.as_ref() == Some(selected))
-                })
-            });
-            if let Some(block) = selected {
-                theme::pill(ui, "●", theme::ACCENT_LIGHT, theme::ACCENT_SOFT);
-                ui.label(theme::strong(ui, &block.label, 13.0));
-                ui.label(theme::muted(display_bytes(
-                    block.bytes,
-                    self.disk_config
-                        .as_ref()
-                        .map_or("Dynamic", |config| config.display_unit.as_str()),
-                )));
-            } else {
-                ui.label(theme::faint(tr(if disk {
-                    "file_tools.tree_help"
-                } else if apps {
-                    "analyzer.apps_help"
+            let unit = self
+                .disk_config
+                .as_ref()
+                .map_or("Dynamic", |config| config.display_unit.as_str());
+            if disk {
+                let hovered_idx = ui
+                    .input(|i| i.pointer.hover_pos())
+                    .filter(|pos| self.bounds.contains(*pos))
+                    .and_then(|pos| hit_primitive(&self.primitives, pos).map(|(idx, _)| idx));
+                if let Some(idx) = hovered_idx
+                    && let Some(overflow) = self.disk_overflow_at(idx)
+                {
+                    theme::pill(ui, "⋯", theme::TEXT_MUTED, theme::CONTROL);
+                    ui.label(theme::strong(
+                        ui,
+                        format!(
+                            "{} · {} {} {}",
+                            overflow.parent_label,
+                            tr("file_tools.overflow_more"),
+                            overflow.items.len(),
+                            tr("file_tools.overflow_items")
+                        ),
+                        13.0,
+                    ));
+                    ui.label(theme::muted(display_bytes(overflow.bytes, unit)));
+                    ui.label(theme::faint(tr("file_tools.overflow_click_hint")));
                 } else {
-                    "analyzer.tree_help"
-                })));
+                    let block = hovered_idx
+                        .and_then(|idx| self.primitives.get(idx).map(|p| (Some(idx), p)))
+                        .or_else(|| {
+                            self.selected.as_ref().and_then(|selected| {
+                                self.primitives
+                                    .iter()
+                                    .enumerate()
+                                    .find(|(_, block)| block.id.as_ref() == Some(selected))
+                                    .map(|(idx, p)| (Some(idx), p))
+                            })
+                        });
+                    if let Some((idx, block)) = block {
+                        let is_dir = idx
+                            .and_then(|i| self.disk_meta.get(i))
+                            .is_some_and(|meta| meta.is_directory)
+                            || block.kind == PrimitiveKind::Container;
+                        theme::pill(
+                            ui,
+                            if is_dir {
+                                tr("file_tools.folder")
+                            } else {
+                                "●".into()
+                            },
+                            if is_dir {
+                                theme::TEXT_MUTED
+                            } else {
+                                theme::ACCENT_LIGHT
+                            },
+                            if is_dir {
+                                theme::CONTROL
+                            } else {
+                                theme::ACCENT_SOFT
+                            },
+                        );
+                        ui.add(egui::Label::new(theme::strong(ui, &block.label, 13.0)).truncate());
+                        ui.label(theme::muted(display_bytes(block.bytes, unit)));
+                        if let Some(id) = &block.id
+                            && !id.starts_with("orbment:free-space:")
+                            && id != &block.label
+                        {
+                            ui.add(egui::Label::new(theme::faint(id.as_str())).truncate());
+                        }
+                    } else {
+                        ui.label(theme::faint(tr("file_tools.tree_help")));
+                    }
+                }
+            } else {
+                let hovered = if apps {
+                    ui.input(|i| i.pointer.hover_pos()).and_then(|pos| {
+                        self.primitives.iter().rev().find(|block| {
+                            block.depth > 0
+                                && block.id.is_some()
+                                && block.rect.contains(pos.x, pos.y)
+                        })
+                    })
+                } else {
+                    None
+                };
+                let selected = hovered.or_else(|| {
+                    self.selected.as_ref().and_then(|selected| {
+                        self.primitives
+                            .iter()
+                            .find(|block| block.id.as_ref() == Some(selected))
+                    })
+                });
+                if let Some(block) = selected {
+                    theme::pill(ui, "●", theme::ACCENT_LIGHT, theme::ACCENT_SOFT);
+                    ui.label(theme::strong(ui, &block.label, 13.0));
+                    ui.label(theme::muted(display_bytes(block.bytes, unit)));
+                } else {
+                    ui.label(theme::faint(tr(if apps {
+                        "analyzer.apps_help"
+                    } else {
+                        "analyzer.tree_help"
+                    })));
+                }
             }
         });
+        self.draw_canvas_region(ui, &mut events);
+        events
+    }
+    fn draw_canvas_region(&mut self, ui: &mut egui::Ui, events: &mut Vec<TreemapEvent>) {
+        let disk = self.disk_config.is_some();
+        if disk && self.active_overflow.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            self.active_overflow = None;
+        }
+        if disk
+            && let Some(overflow) = &self.active_overflow
+            && self
+                .root
+                .as_deref()
+                .and_then(|root| resolve_overflow_parent(root, &self.path, overflow))
+                .is_none()
+        {
+            self.active_overflow = None;
+        }
         let size = egui::vec2(
             ui.available_width().max(1.0),
             ui.available_height().max(180.0),
         );
-        let (frame, response) = ui.allocate_exact_size(size, egui::Sense::click());
+        let active_overflow = disk.then(|| self.active_overflow.clone()).flatten();
+        let (frame, response, drawer_rect) = if active_overflow.is_some() {
+            let (full_rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+            let (canvas_rect, drawer_rect) = if size.x >= 560.0 {
+                let drawer_w = (size.x * 0.38)
+                    .clamp(280.0, 420.0)
+                    .min((size.x - 180.0).max(180.0));
+                let canvas_right =
+                    (full_rect.right() - drawer_w - 8.0).max(full_rect.left() + 80.0);
+                (
+                    egui::Rect::from_min_max(
+                        full_rect.min,
+                        egui::pos2(canvas_right, full_rect.bottom()),
+                    ),
+                    egui::Rect::from_min_max(
+                        egui::pos2(canvas_right + 8.0, full_rect.top()),
+                        full_rect.max,
+                    ),
+                )
+            } else {
+                let drawer_h = (size.y * 0.44)
+                    .clamp(150.0, 280.0)
+                    .min((size.y - 100.0).max(80.0));
+                let canvas_bottom =
+                    (full_rect.bottom() - drawer_h - 8.0).max(full_rect.top() + 80.0);
+                (
+                    egui::Rect::from_min_max(
+                        full_rect.min,
+                        egui::pos2(full_rect.right(), canvas_bottom),
+                    ),
+                    egui::Rect::from_min_max(
+                        egui::pos2(full_rect.left(), canvas_bottom + 8.0),
+                        full_rect.max,
+                    ),
+                )
+            };
+            let response = ui.interact(
+                canvas_rect,
+                ui.id().with("treemap_canvas"),
+                egui::Sense::click(),
+            );
+            (canvas_rect, response, Some(drawer_rect))
+        } else {
+            let (frame, response) = ui.allocate_exact_size(size, egui::Sense::click());
+            (frame, response, None)
+        };
         ui.painter().rect(
             frame,
             8,
@@ -647,6 +1027,10 @@ impl NestedTreemap {
                     min_area: self.disk_config.as_ref().map_or(MIN_BLOCK_AREA, |config| {
                         (config.min_block_pixel_size as f32).powi(2)
                     }),
+                    disk_min_side: self
+                        .disk_config
+                        .as_ref()
+                        .map(|config| (config.min_block_pixel_size as f32).clamp(4.0, 48.0)),
                 };
                 if self
                     .sender
@@ -661,26 +1045,67 @@ impl NestedTreemap {
             }
             self.dirty = false;
         }
-        if let Some(pos) = response.interact_pointer_pos()
-            && let Some((block_index, block)) = self
-                .primitives
-                .iter()
-                .enumerate()
-                .rev()
-                .find(|(_, block)| block.rect.contains(pos.x, pos.y))
-            && let Some(id) = block.id.clone()
-        {
-            self.selected = Some(id.clone());
-            if response.double_clicked() {
-                if !self.navigate_from_primitives(block_index, &id) {
-                    self.navigate_to(&id);
+        if disk {
+            let hover_pos = response
+                .hover_pos()
+                .filter(|pos| self.bounds.contains(*pos));
+            let new_hovered =
+                hover_pos.and_then(|pos| hit_primitive(&self.primitives, pos).map(|(idx, _)| idx));
+            if new_hovered.is_some_and(|idx| self.disk_overflow_at(idx).is_some()) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if new_hovered != self.hovered_block || hover_pos != self.hover_pos {
+                self.hovered_block = new_hovered;
+                self.hover_pos = hover_pos;
+                ui.ctx().request_repaint();
+            }
+        }
+        if let Some(pos) = response.interact_pointer_pos() {
+            if let Some((block_index, block)) = hit_primitive(&self.primitives, pos) {
+                if disk && let Some(overflow) = self.disk_overflow_at(block_index).cloned() {
+                    self.selected = None;
+                    if response.secondary_clicked() {
+                        self.context_overflow = Some(overflow);
+                    } else if response.clicked() || response.double_clicked() {
+                        self.context_overflow = None;
+                        self.active_overflow = Some(overflow);
+                        ui.ctx().request_repaint();
+                    }
+                } else if let Some(id) = block.id.clone() {
+                    self.context_overflow = None;
+                    self.selected = Some(id.clone());
+                    if response.double_clicked() {
+                        if !self.navigate_from_primitives(block_index, &id) {
+                            self.navigate_to(&id);
+                        }
+                        events.push(TreemapEvent::Drill(id));
+                    }
+                } else {
+                    self.context_overflow = None;
+                    self.selected = None;
                 }
-                events.push(TreemapEvent::Drill(id));
+            } else {
+                self.context_overflow = None;
+                self.selected = None;
             }
         }
         response.context_menu(|ui| {
             if self.disk_config.is_some() {
-                if let Some(id) = self
+                if let Some(overflow) = self.context_overflow.clone() {
+                    if ui
+                        .button(format!(
+                            "{} ({} {})",
+                            tr("file_tools.overflow_open_list"),
+                            overflow.items.len(),
+                            tr("file_tools.overflow_items")
+                        ))
+                        .clicked()
+                    {
+                        self.active_overflow = Some(overflow);
+                        self.context_overflow = None;
+                        ui.close_menu();
+                    }
+                } else if let Some(id) = self
                     .selected
                     .clone()
                     .filter(|id| !id.starts_with("orbment:free-space:"))
@@ -726,14 +1151,70 @@ impl NestedTreemap {
                 ui.close_menu();
             }
         });
+        let drawer_outcome = if let (Some(overflow), Some(drawer_rect), Some(root), Some(config)) = (
+            active_overflow,
+            drawer_rect,
+            self.root.as_deref(),
+            self.disk_config.as_ref(),
+        ) && let Some(parent) =
+            resolve_overflow_parent(root, &self.path, &overflow)
+        {
+            Some(draw_overflow_drawer(
+                ui,
+                drawer_rect,
+                parent,
+                &overflow,
+                config,
+                events,
+            ))
+        } else {
+            None
+        };
+        if let Some(outcome) = drawer_outcome {
+            if outcome.close {
+                self.active_overflow = None;
+                ui.ctx().request_repaint();
+            } else if let Some((parent_path, child_index)) = outcome.drill
+                && let Some(id) = self.navigate_from_indices(&parent_path, child_index)
+            {
+                events.push(TreemapEvent::Drill(id));
+            }
+        }
         if self.dirty {
             ui.ctx().request_repaint();
         }
-        events
     }
     pub fn canvas(&self, graphics: Rc<D2dContext>) -> Option<(egui::Rect, CanvasPainter)> {
         if self.primitives.is_empty() || !self.bounds.is_positive() {
             return None;
+        }
+        if let Some(disk_config) = self.disk_config.clone() {
+            let primitives = self.primitives.clone();
+            let meta = self.disk_meta.clone();
+            let overflows = self.disk_overflows.clone();
+            let selected = self.selected.clone();
+            let hovered_block = self.hovered_block;
+            let hover_pos = self.hover_pos;
+            let bounds = self.bounds;
+            return Some((
+                bounds,
+                Box::new(move |target| {
+                    paint_disk_canvas(
+                        &graphics,
+                        target,
+                        &DiskPaintInput {
+                            primitives: &primitives,
+                            meta: &meta,
+                            overflows: &overflows,
+                            selected: selected.as_deref(),
+                            hovered_block,
+                            hover_pos,
+                            bounds,
+                            config: &disk_config,
+                        },
+                    )
+                }),
+            ));
         }
         let app_icons = self.applications().then(|| self.app_icons.clone());
         let primitives = self.primitives.clone();
@@ -1064,6 +1545,1390 @@ impl Drop for NestedTreemap {
         let _ = self.sender.send(Job::Stop);
     }
 }
+fn layout_batch(request: &Request, path: &[NavCrumb]) -> LayoutBatch {
+    if let Some(min_side) = request.disk_min_side {
+        let root = if path.is_empty() {
+            request
+                .subpath
+                .as_deref()
+                .and_then(|id| find(&request.root, id))
+                .unwrap_or(&request.root)
+        } else {
+            walk_path(&request.root, path)
+        };
+        LayoutBatch::from(treemap::layout_disk(
+            root,
+            request.bounds,
+            DiskLayoutOptions {
+                max_depth: request.depth,
+                title_height: DISK_TITLE_HEIGHT,
+                min_side,
+                min_area: request.min_area,
+                ..Default::default()
+            },
+        ))
+    } else if path.is_empty() {
+        LayoutBatch::from(layout_request(request))
+    } else {
+        LayoutBatch::from(layout_request_at(request, path))
+    }
+}
+
+fn hit_primitive(primitives: &[Primitive], pos: egui::Pos2) -> Option<(usize, &Primitive)> {
+    primitives
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, block)| block.rect.contains(pos.x, pos.y))
+}
+
+fn resolve_overflow_parent<'a>(
+    root: &'a Node,
+    nav_path: &[NavCrumb],
+    overflow: &DiskOverflow,
+) -> Option<&'a Node> {
+    let mut current = walk_path(root, nav_path);
+    for &index in &overflow.parent_path {
+        current = current.children.get(index)?;
+    }
+    (current.id == overflow.parent_id).then_some(current)
+}
+
+const OVERFLOW_ROW_HEIGHT: f32 = 46.0;
+
+struct OverflowDrawerOutcome {
+    close: bool,
+    drill: Option<(Vec<usize>, usize)>,
+}
+
+fn draw_overflow_drawer(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    parent: &Node,
+    overflow: &DiskOverflow,
+    config: &orbment_core::config::DiskAnalyzerConfig,
+    events: &mut Vec<TreemapEvent>,
+) -> OverflowDrawerOutcome {
+    let mut outcome = OverflowDrawerOutcome {
+        close: false,
+        drill: None,
+    };
+    let mut drawer_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+    );
+    drawer_ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+    egui::Frame::new()
+        .fill(theme::CARD)
+        .stroke(theme::stroke(1.0, theme::CARD_BORDER))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::same(10))
+        .show(&mut drawer_ui, |ui| {
+            ui.set_min_size(ui.available_size());
+            let unit = config.display_unit.as_str();
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::Label::new(theme::strong(
+                        ui,
+                        format!(
+                            "{} · {} {} {}",
+                            overflow.parent_label,
+                            tr("file_tools.overflow_more"),
+                            overflow.items.len(),
+                            tr("file_tools.overflow_items")
+                        ),
+                        13.0,
+                    ))
+                    .truncate(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("✕").size(13.0).color(theme::TEXT_MUTED),
+                            )
+                            .frame(false)
+                            .min_size(egui::vec2(22.0, 22.0)),
+                        )
+                        .clicked()
+                    {
+                        outcome.close = true;
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                theme::pill(
+                    ui,
+                    display_bytes(overflow.bytes, unit),
+                    theme::ACCENT_LIGHT,
+                    theme::ACCENT_SOFT,
+                );
+                ui.add(egui::Label::new(theme::faint(overflow.parent_id.as_str())).truncate())
+                    .on_hover_text(&overflow.parent_id);
+            });
+            ui.add_space(4.0);
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .id_salt(("disk_overflow_list", &overflow.parent_id))
+                .auto_shrink([false, false])
+                .show_rows(ui, OVERFLOW_ROW_HEIGHT, overflow.items.len(), |ui, rows| {
+                    for row in rows {
+                        let Some(child_index) = overflow.items.get(row) else {
+                            continue;
+                        };
+                        let Some(child) = parent.children.get(child_index) else {
+                            continue;
+                        };
+                        let is_dir = !child.children.is_empty();
+                        let size_text = display_bytes(child.bytes, unit);
+                        let (row_rect, _) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), OVERFLOW_ROW_HEIGHT),
+                            egui::Sense::hover(),
+                        );
+                        if !ui.is_rect_visible(row_rect) {
+                            continue;
+                        }
+                        let (body_rect, enter_rect) = if is_dir && row_rect.width() >= 140.0 {
+                            let btn_w = 48.0;
+                            let btn_h = 24.0;
+                            let btn_y = row_rect.center().y - btn_h * 0.5;
+                            (
+                                egui::Rect::from_min_max(
+                                    row_rect.min,
+                                    egui::pos2(row_rect.right() - btn_w - 4.0, row_rect.bottom()),
+                                ),
+                                Some(egui::Rect::from_min_size(
+                                    egui::pos2(row_rect.right() - btn_w, btn_y),
+                                    egui::vec2(btn_w - 2.0, btn_h),
+                                )),
+                            )
+                        } else {
+                            (row_rect, None)
+                        };
+                        let row_resp = ui.interact(
+                            body_rect,
+                            ui.id().with(("ov_row", child_index)),
+                            egui::Sense::click(),
+                        );
+                        if row_resp.hovered() {
+                            ui.painter().rect_filled(row_rect, 4, theme::NAV_HOVER);
+                        }
+                        ui.painter().line_segment(
+                            [
+                                egui::pos2(row_rect.left() + 4.0, row_rect.bottom()),
+                                egui::pos2(row_rect.right() - 4.0, row_rect.bottom()),
+                            ],
+                            theme::stroke(0.8, theme::CARD_BORDER),
+                        );
+                        let inner = body_rect.shrink2(egui::vec2(6.0, 4.0));
+                        let mut body_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(inner)
+                                .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                        );
+                        body_ui.set_clip_rect(inner.intersect(ui.clip_rect()));
+                        body_ui.spacing_mut().item_spacing.y = 2.0;
+                        body_ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if is_dir {
+                                let (icon_rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(12.0, 10.0),
+                                    egui::Sense::hover(),
+                                );
+                                let tab =
+                                    egui::Rect::from_min_size(icon_rect.min, egui::vec2(5.2, 3.2));
+                                let body = egui::Rect::from_min_size(
+                                    egui::pos2(icon_rect.left(), icon_rect.top() + 2.2),
+                                    egui::vec2(12.0, 7.6),
+                                );
+                                let stroke =
+                                    theme::stroke(1.1, egui::Color32::from_rgb(140, 116, 80));
+                                let fill = egui::Color32::from_rgb(248, 241, 228);
+                                ui.painter()
+                                    .rect(tab, 1, fill, stroke, egui::StrokeKind::Inside);
+                                ui.painter()
+                                    .rect(body, 1, fill, stroke, egui::StrokeKind::Inside);
+                            } else {
+                                let ext = std::path::Path::new(&child.label)
+                                    .extension()
+                                    .and_then(|value| value.to_str())
+                                    .map(str::to_lowercase)
+                                    .unwrap_or_default();
+                                let color = disk_color(&ext, &config.palette_colors);
+                                let (dot, _) = ui.allocate_exact_size(
+                                    egui::vec2(9.0, 9.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().rect_filled(
+                                    dot,
+                                    3,
+                                    egui::Color32::from_rgb(color[0], color[1], color[2]),
+                                );
+                            }
+                            let size_w = (size_text.chars().count() as f32 * 6.5 + 10.0)
+                                .min(ui.available_width() * 0.42);
+                            let name_w = (ui.available_width() - size_w - 6.0).max(24.0);
+                            ui.add_sized(
+                                [name_w, 16.0],
+                                egui::Label::new(theme::strong(ui, &child.label, 12.5)).truncate(),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(theme::muted(size_text.as_str()))
+                                            .truncate(),
+                                    );
+                                },
+                            );
+                        });
+                        body_ui.add(egui::Label::new(theme::faint(child.id.as_str())).truncate());
+                        if let Some(btn_rect) = enter_rect {
+                            let mut btn_ui =
+                                ui.new_child(egui::UiBuilder::new().max_rect(btn_rect).layout(
+                                    egui::Layout::centered_and_justified(
+                                        egui::Direction::LeftToRight,
+                                    ),
+                                ));
+                            btn_ui.set_clip_rect(btn_rect.intersect(ui.clip_rect()));
+                            if btn_ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(tr("file_tools.overflow_enter_folder"))
+                                            .size(11.5)
+                                            .color(theme::TEXT),
+                                    )
+                                    .fill(theme::CONTROL)
+                                    .stroke(theme::stroke(1.0, theme::CONTROL_BORDER))
+                                    .corner_radius(5)
+                                    .min_size(egui::vec2(42.0, 22.0)),
+                                )
+                                .clicked()
+                            {
+                                outcome.drill = Some((overflow.parent_path.clone(), child_index));
+                            }
+                        }
+                        if is_dir && row_resp.double_clicked() {
+                            outcome.drill = Some((overflow.parent_path.clone(), child_index));
+                        }
+                        let row_resp = row_resp
+                            .on_hover_text(format!("{}\n{}\n{}", child.label, child.id, size_text));
+                        if !child.id.starts_with("orbment:free-space:") {
+                            row_resp.context_menu(|ui| {
+                                if is_dir
+                                    && ui.button(tr("file_tools.overflow_enter_folder")).clicked()
+                                {
+                                    outcome.drill =
+                                        Some((overflow.parent_path.clone(), child_index));
+                                    ui.close_menu();
+                                }
+                                let id = child.id.clone();
+                                for (key, action) in [
+                                    (
+                                        "explorer",
+                                        crate::FileToolsAction::Explorer { path: id.clone() },
+                                    ),
+                                    (
+                                        "terminal",
+                                        crate::FileToolsAction::Terminal { path: id.clone() },
+                                    ),
+                                    (
+                                        "recycle",
+                                        crate::FileToolsAction::Recycle { path: id.clone() },
+                                    ),
+                                    (
+                                        "query_locks",
+                                        crate::FileToolsAction::QueryLocks { path: id },
+                                    ),
+                                ] {
+                                    if ui.button(tr(&format!("file_tools.{key}"))).clicked() {
+                                        events.push(TreemapEvent::FileAction(action));
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
+                        }
+                    }
+                });
+        });
+    outcome
+}
+
+struct DiskPaintInput<'a> {
+    primitives: &'a [Primitive],
+    meta: &'a [DiskPrimitiveMeta],
+    overflows: &'a [Arc<DiskOverflow>],
+    selected: Option<&'a str>,
+    hovered_block: Option<usize>,
+    hover_pos: Option<egui::Pos2>,
+    bounds: egui::Rect,
+    config: &'a orbment_core::config::DiskAnalyzerConfig,
+}
+
+struct DiskFonts {
+    title: IDWriteTextFormat,
+    main_title: IDWriteTextFormat,
+    name: IDWriteTextFormat,
+    compact: IDWriteTextFormat,
+    size: IDWriteTextFormat,
+    size_right: IDWriteTextFormat,
+    micro: IDWriteTextFormat,
+    strip: IDWriteTextFormat,
+    strip_center: IDWriteTextFormat,
+}
+
+struct DiskBrushes {
+    text: ID2D1SolidColorBrush,
+    muted: ID2D1SolidColorBrush,
+    folder_body: [ID2D1SolidColorBrush; 3],
+    folder_title: [ID2D1SolidColorBrush; 5],
+    light_title: ID2D1SolidColorBrush,
+    folder_leaf: ID2D1SolidColorBrush,
+    folder_border: ID2D1SolidColorBrush,
+    folder_icon_fill: ID2D1SolidColorBrush,
+    folder_icon_stroke: ID2D1SolidColorBrush,
+    file_edge: ID2D1SolidColorBrush,
+    hover_edge: ID2D1SolidColorBrush,
+    strip_fill: ID2D1SolidColorBrush,
+    strip_hover: ID2D1SolidColorBrush,
+    strip_border: ID2D1SolidColorBrush,
+    free_space: ID2D1SolidColorBrush,
+    tooltip_bg: ID2D1SolidColorBrush,
+    tooltip_border: ID2D1SolidColorBrush,
+    tooltip_shadow: ID2D1SolidColorBrush,
+}
+
+fn paint_disk_canvas(
+    graphics: &D2dContext,
+    target: &ID2D1DeviceContext,
+    input: &DiskPaintInput<'_>,
+) -> anyhow::Result<()> {
+    let make_format = |size: f32,
+                       bold: bool,
+                       align: DWRITE_TEXT_ALIGNMENT,
+                       valign: DWRITE_PARAGRAPH_ALIGNMENT,
+                       ellipsis: bool|
+     -> anyhow::Result<IDWriteTextFormat> {
+        let format = graphics.text_format("Microsoft YaHei UI", size, u32::from(bold))?;
+        unsafe {
+            format.SetTextAlignment(align)?;
+            format.SetParagraphAlignment(valign)?;
+            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            if ellipsis {
+                let sign = graphics
+                    .write_factory()
+                    .CreateEllipsisTrimmingSign(&format)?;
+                format.SetTrimming(
+                    &DWRITE_TRIMMING {
+                        granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                        delimiter: 0,
+                        delimiterCount: 0,
+                    },
+                    &sign,
+                )?;
+            }
+        }
+        Ok(format)
+    };
+    let fonts = DiskFonts {
+        main_title: make_format(
+            11.0,
+            true,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            true,
+        )?,
+        title: make_format(
+            10.0,
+            true,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            true,
+        )?,
+        name: make_format(
+            9.0,
+            true,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+            true,
+        )?,
+        compact: make_format(
+            8.0,
+            true,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            true,
+        )?,
+        size: make_format(
+            8.0,
+            false,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+            true,
+        )?,
+        size_right: make_format(
+            8.0,
+            false,
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            true,
+        )?,
+        micro: make_format(
+            7.0,
+            true,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )?,
+        strip: make_format(
+            8.0,
+            true,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            true,
+        )?,
+        strip_center: make_format(
+            7.5,
+            true,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
+        )?,
+    };
+    let unit = input.config.display_unit.as_str();
+    let warm_paper: [f32; 3] = [0.985, 0.978, 0.962];
+
+    unsafe {
+        let solid = |color: [f32; 4]| {
+            target.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: color[0],
+                    g: color[1],
+                    b: color[2],
+                    a: color[3],
+                },
+                None,
+            )
+        };
+        let brushes = DiskBrushes {
+            text: solid(rgba(theme::TEXT))?,
+            muted: solid(rgba(theme::TEXT_MUTED))?,
+            folder_body: [
+                solid([0.949, 0.966, 0.950, 1.0])?,
+                solid([0.971, 0.980, 0.965, 1.0])?,
+                solid([0.987, 0.986, 0.970, 1.0])?,
+            ],
+            // One green hue, with depth encoded by lightness, never by file extension.
+            folder_title: [
+                solid([0.133, 0.357, 0.314, 1.0])?,
+                solid([0.698, 0.836, 0.787, 1.0])?,
+                solid([0.836, 0.909, 0.869, 1.0])?,
+                solid([0.898, 0.938, 0.900, 1.0])?,
+                solid([0.943, 0.964, 0.934, 1.0])?,
+            ],
+            light_title: solid([0.996, 1., 0.98, 1.])?,
+            folder_leaf: solid([0.893, 0.940, 0.907, 1.0])?,
+            folder_border: solid([0.591, 0.718, 0.671, 1.0])?,
+            folder_icon_fill: solid([0.859, 0.938, 0.888, 1.0])?,
+            folder_icon_stroke: solid([0.155, 0.377, 0.315, 1.0])?,
+            file_edge: solid([0.819, 0.847, 0.828, 1.0])?,
+            hover_edge: solid([0.102, 0.420, 0.354, 1.0])?,
+            strip_fill: solid([0.913, 0.941, 0.909, 1.0])?,
+            strip_hover: solid([0.835, 0.903, 0.863, 1.0])?,
+            strip_border: solid([0.632, 0.736, 0.678, 1.0])?,
+            free_space: solid([0.915, 0.910, 0.898, 1.0])?,
+            tooltip_bg: solid([0.992, 0.988, 0.978, 0.97])?,
+            tooltip_border: solid([0.740, 0.715, 0.675, 1.0])?,
+            tooltip_shadow: solid([0.180, 0.140, 0.100, 0.12])?,
+        };
+        let mut gradients: HashMap<[u8; 3], ID2D1LinearGradientBrush> = HashMap::new();
+
+        for (index, primitive) in input.primitives.iter().enumerate() {
+            let r = primitive.rect;
+            if r.width < 1.0 || r.height < 1.0 {
+                continue;
+            }
+            let rect = D2D_RECT_F {
+                left: r.x,
+                top: r.y,
+                right: r.x + r.width,
+                bottom: r.y + r.height,
+            };
+            let meta = input.meta.get(index).copied().unwrap_or_default();
+            let highlight = primitive.id.is_some() && primitive.id.as_deref() == input.selected;
+            let hovered = input.hovered_block == Some(index);
+
+            if primitive.kind == PrimitiveKind::Container {
+                let body_brush = &brushes.folder_body[primitive.depth.min(2)];
+                let rounded = D2D1_ROUNDED_RECT {
+                    rect,
+                    radiusX: 4.5,
+                    radiusY: 4.5,
+                };
+                target.FillRoundedRectangle(&rounded, body_brush);
+                let title_bottom = (r.y + DISK_TITLE_HEIGHT).min(rect.bottom);
+                let title_rect = D2D_RECT_F {
+                    bottom: title_bottom,
+                    ..rect
+                };
+                target.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: title_rect,
+                        radiusX: 4.5,
+                        radiusY: 4.5,
+                    },
+                    &brushes.folder_title[primitive.depth.min(4)],
+                );
+                if title_bottom - r.y > 6.0 {
+                    target.FillRectangle(
+                        &D2D_RECT_F {
+                            left: rect.left,
+                            top: title_bottom - 5.0,
+                            right: rect.right,
+                            bottom: title_bottom,
+                        },
+                        &brushes.folder_title[primitive.depth.min(4)],
+                    );
+                }
+                if title_bottom < rect.bottom {
+                    target.DrawLine(
+                        Vector2 {
+                            X: rect.left + 1.0,
+                            Y: title_bottom,
+                        },
+                        Vector2 {
+                            X: rect.right - 1.0,
+                            Y: title_bottom,
+                        },
+                        &brushes.folder_border,
+                        1.0,
+                        None,
+                    );
+                }
+                target.DrawRoundedRectangle(
+                    &rounded,
+                    if highlight {
+                        &brushes.text
+                    } else if hovered {
+                        &brushes.hover_edge
+                    } else {
+                        &brushes.folder_border
+                    },
+                    if highlight {
+                        2.0
+                    } else if hovered {
+                        1.5
+                    } else {
+                        1.15
+                    },
+                    None,
+                );
+                if r.width >= 52.0 && title_bottom - r.y >= 16.0 {
+                    draw_folder_outline_icon(
+                        target,
+                        r.x + 6.0,
+                        r.y + (title_bottom - r.y - 9.8) * 0.5,
+                        if primitive.depth == 0 {
+                            &brushes.folder_title[0]
+                        } else {
+                            &brushes.folder_icon_fill
+                        },
+                        if primitive.depth == 0 {
+                            &brushes.light_title
+                        } else {
+                            &brushes.folder_icon_stroke
+                        },
+                    );
+                    let size_text = display_bytes(primitive.bytes, unit);
+                    let size_w = if r.width >= 115.0 {
+                        (size_text.chars().count() as f32 * 5.8 + 10.0).min(r.width * 0.40)
+                    } else {
+                        0.0
+                    };
+                    let label_left = r.x + 22.0;
+                    let label_right = rect.right - size_w - 6.0;
+                    if label_right - label_left >= 12.0 {
+                        let title_text = compact_disk_label(
+                            &primitive.label,
+                            units_for_width(label_right - label_left, 6.2),
+                            true,
+                        );
+                        draw_label(
+                            target,
+                            &title_text,
+                            if primitive.depth <= 1 {
+                                &fonts.main_title
+                            } else {
+                                &fonts.title
+                            },
+                            if primitive.depth == 0 {
+                                &brushes.light_title
+                            } else {
+                                &brushes.text
+                            },
+                            D2D_RECT_F {
+                                left: label_left,
+                                top: r.y + 1.0,
+                                right: label_right,
+                                bottom: title_bottom - 1.0,
+                            },
+                        );
+                    }
+                    if size_w > 0.0 {
+                        draw_label(
+                            target,
+                            &size_text,
+                            &fonts.size_right,
+                            if primitive.depth == 0 {
+                                &brushes.light_title
+                            } else {
+                                &brushes.muted
+                            },
+                            D2D_RECT_F {
+                                left: rect.right - size_w - 4.0,
+                                top: r.y + 1.0,
+                                right: rect.right - 6.0,
+                                bottom: title_bottom - 1.0,
+                            },
+                        );
+                    }
+                }
+                continue;
+            }
+
+            if primitive.kind == PrimitiveKind::Aggregate {
+                let count = meta
+                    .overflow_index
+                    .and_then(|ov_idx| input.overflows.get(ov_idx))
+                    .map_or(0, |ov| ov.items.len());
+                let rounded = D2D1_ROUNDED_RECT {
+                    rect,
+                    radiusX: 3.0,
+                    radiusY: 3.0,
+                };
+                target.FillRoundedRectangle(
+                    &rounded,
+                    if hovered {
+                        &brushes.strip_hover
+                    } else {
+                        &brushes.strip_fill
+                    },
+                );
+                target.DrawRoundedRectangle(
+                    &rounded,
+                    if hovered {
+                        &brushes.hover_edge
+                    } else {
+                        &brushes.strip_border
+                    },
+                    if hovered { 1.4 } else { 1.0 },
+                    None,
+                );
+                let horizontal = r.width >= 48.0;
+                if horizontal {
+                    let text = if r.width >= 188.0 {
+                        format!(
+                            "⋯ {} {count} {} · {}  {} ▸",
+                            tr("file_tools.overflow_more"),
+                            tr("file_tools.overflow_items"),
+                            display_bytes(primitive.bytes, unit),
+                            tr("file_tools.overflow_view_list")
+                        )
+                    } else if r.width >= 104.0 {
+                        format!(
+                            "⋯ +{count} {} · {}",
+                            tr("file_tools.overflow_items"),
+                            display_bytes(primitive.bytes, unit)
+                        )
+                    } else {
+                        format!("+{count} {}", tr("file_tools.overflow_items"))
+                    };
+                    draw_label(
+                        target,
+                        &text,
+                        &fonts.strip,
+                        &brushes.text,
+                        D2D_RECT_F {
+                            left: r.x + 6.0,
+                            top: r.y + 1.0,
+                            right: rect.right - 6.0,
+                            bottom: rect.bottom - 1.0,
+                        },
+                    );
+                } else if r.width >= 18.0 && r.height >= 12.0 {
+                    draw_label(
+                        target,
+                        &format!("+{count}"),
+                        &fonts.strip_center,
+                        &brushes.text,
+                        D2D_RECT_F {
+                            left: r.x + 1.0,
+                            top: r.y + 1.0,
+                            right: rect.right - 1.0,
+                            bottom: rect.bottom - 1.0,
+                        },
+                    );
+                }
+                continue;
+            }
+
+            let inset = if r.width > 4.0 && r.height > 4.0 {
+                1.0
+            } else {
+                0.0
+            };
+            let tile_rect = D2D_RECT_F {
+                left: rect.left + inset,
+                top: rect.top + inset,
+                right: rect.right - inset,
+                bottom: rect.bottom - inset,
+            };
+            let radius = if meta.is_directory { 3.5 } else { 2.8 };
+            let rounded = D2D1_ROUNDED_RECT {
+                rect: tile_rect,
+                radiusX: radius,
+                radiusY: radius,
+            };
+
+            if meta.is_directory {
+                target.FillRoundedRectangle(&rounded, &brushes.folder_leaf);
+                if tile_rect.bottom - tile_rect.top >= 15.0 {
+                    target.FillRectangle(
+                        &D2D_RECT_F {
+                            left: tile_rect.left + 1.0,
+                            top: tile_rect.top + 1.0,
+                            right: tile_rect.right - 1.0,
+                            bottom: tile_rect.top + 4.0,
+                        },
+                        &brushes.folder_title[primitive.depth.min(4)],
+                    );
+                }
+                target.DrawRoundedRectangle(
+                    &rounded,
+                    if highlight {
+                        &brushes.text
+                    } else if hovered {
+                        &brushes.hover_edge
+                    } else {
+                        &brushes.folder_border
+                    },
+                    if highlight {
+                        2.0
+                    } else if hovered {
+                        1.5
+                    } else {
+                        1.15
+                    },
+                    None,
+                );
+            } else if primitive
+                .id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("orbment:free-space:"))
+            {
+                target.FillRoundedRectangle(&rounded, &brushes.free_space);
+                target.DrawRoundedRectangle(
+                    &rounded,
+                    if highlight {
+                        &brushes.text
+                    } else if hovered {
+                        &brushes.hover_edge
+                    } else {
+                        &brushes.file_edge
+                    },
+                    if highlight { 2.0 } else { 1.0 },
+                    None,
+                );
+            } else {
+                let extension = std::path::Path::new(&primitive.label)
+                    .extension()
+                    .and_then(|value| value.to_str())
+                    .map(str::to_lowercase)
+                    .unwrap_or_default();
+                let color = disk_color(&extension, &input.config.palette_colors);
+                let base = [
+                    warm_paper[0] * 0.77 + (color[0] as f32 / 255.0) * 0.23,
+                    warm_paper[1] * 0.77 + (color[1] as f32 / 255.0) * 0.23,
+                    warm_paper[2] * 0.77 + (color[2] as f32 / 255.0) * 0.23,
+                ];
+                let key = base.map(|channel| (channel * 255.0) as u8);
+                let brush: &ID2D1LinearGradientBrush = match gradients.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let stop = |position: f32, scale: f32| D2D1_GRADIENT_STOP {
+                            position,
+                            color: D2D1_COLOR_F {
+                                r: (base[0] * scale).min(1.0),
+                                g: (base[1] * scale).min(1.0),
+                                b: (base[2] * scale).min(1.0),
+                                a: 1.0,
+                            },
+                        };
+                        let render_target: &ID2D1RenderTarget = target;
+                        let stops = render_target.CreateGradientStopCollection(
+                            &[stop(0.0, 1.02), stop(1.0, 0.98)],
+                            D2D1_GAMMA_2_2,
+                            D2D1_EXTEND_MODE_CLAMP,
+                        )?;
+                        entry.insert(target.CreateLinearGradientBrush(
+                            &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                                startPoint: Vector2 { X: 0.0, Y: 0.0 },
+                                endPoint: Vector2 { X: 0.0, Y: 1.0 },
+                            },
+                            None,
+                            &stops,
+                        )?)
+                    }
+                };
+                brush.SetStartPoint(Vector2 { X: r.x, Y: r.y });
+                brush.SetEndPoint(Vector2 {
+                    X: r.x,
+                    Y: r.y + r.height,
+                });
+                target.FillRoundedRectangle(&rounded, brush);
+                target.DrawRoundedRectangle(
+                    &rounded,
+                    if highlight {
+                        &brushes.text
+                    } else if hovered {
+                        &brushes.hover_edge
+                    } else {
+                        &brushes.file_edge
+                    },
+                    if highlight {
+                        2.0
+                    } else if hovered {
+                        1.4
+                    } else {
+                        0.9
+                    },
+                    None,
+                );
+            }
+
+            draw_disk_leaf_labels(target, primitive, meta, unit, &fonts, &brushes);
+        }
+
+        draw_disk_hover_card(target, input, unit, &fonts, &brushes);
+    }
+    Ok(())
+}
+
+unsafe fn draw_folder_outline_icon(
+    target: &ID2D1DeviceContext,
+    x: f32,
+    y: f32,
+    fill: &ID2D1SolidColorBrush,
+    stroke: &ID2D1SolidColorBrush,
+) {
+    let tab = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: x,
+            top: y,
+            right: x + 5.2,
+            bottom: y + 3.4,
+        },
+        radiusX: 1.0,
+        radiusY: 1.0,
+    };
+    let body = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: x,
+            top: y + 2.2,
+            right: x + 12.0,
+            bottom: y + 9.8,
+        },
+        radiusX: 1.4,
+        radiusY: 1.4,
+    };
+    unsafe {
+        target.FillRoundedRectangle(&tab, fill);
+        target.DrawRoundedRectangle(&tab, stroke, 1.15, None);
+        target.FillRoundedRectangle(&body, fill);
+        target.DrawRoundedRectangle(&body, stroke, 1.15, None);
+    }
+}
+
+unsafe fn draw_disk_leaf_labels(
+    target: &ID2D1DeviceContext,
+    primitive: &Primitive,
+    meta: DiskPrimitiveMeta,
+    unit: &str,
+    fonts: &DiskFonts,
+    brushes: &DiskBrushes,
+) {
+    let r = primitive.rect;
+    let rect = D2D_RECT_F {
+        left: r.x,
+        top: r.y,
+        right: r.x + r.width,
+        bottom: r.y + r.height,
+    };
+    let is_dir = meta.is_directory;
+    let mut text_left = r.x + 5.0;
+    if is_dir && r.width >= 42.0 && r.height >= 18.0 {
+        let icon_y = if r.height >= 34.0 {
+            r.y + 6.5
+        } else {
+            r.y + (r.height - 9.8) * 0.5
+        };
+        unsafe {
+            draw_folder_outline_icon(
+                target,
+                r.x + 5.0,
+                icon_y,
+                &brushes.folder_icon_fill,
+                &brushes.folder_icon_stroke,
+            );
+        }
+        text_left = r.x + 20.0;
+    }
+    let avail_w = rect.right - 4.0 - text_left;
+    if r.width >= 64.0 && r.height >= 34.0 {
+        let title = compact_disk_label(&primitive.label, units_for_width(avail_w, 6.2), is_dir);
+        let size_text = display_bytes(primitive.bytes, unit);
+        unsafe {
+            draw_label(
+                target,
+                &title,
+                &fonts.name,
+                &brushes.text,
+                D2D_RECT_F {
+                    left: text_left,
+                    top: r.y + 4.0,
+                    right: rect.right - 4.0,
+                    bottom: (r.y + 20.0).min(rect.bottom),
+                },
+            );
+            draw_label(
+                target,
+                &size_text,
+                &fonts.size,
+                &brushes.muted,
+                D2D_RECT_F {
+                    left: text_left,
+                    top: r.y + 20.0,
+                    right: rect.right - 4.0,
+                    bottom: (r.y + 35.0).min(rect.bottom),
+                },
+            );
+        }
+    } else if r.width >= 82.0 && r.height >= 17.0 {
+        let size_text = display_bytes(primitive.bytes, unit);
+        let size_w = (size_text.chars().count() as f32 * 5.6 + 8.0).min(avail_w * 0.42);
+        let label_right = rect.right - size_w - 6.0;
+        if label_right - text_left >= 10.0 {
+            let title = compact_disk_label(
+                &primitive.label,
+                units_for_width(label_right - text_left, 5.6),
+                is_dir,
+            );
+            unsafe {
+                draw_label(
+                    target,
+                    &title,
+                    &fonts.compact,
+                    &brushes.text,
+                    D2D_RECT_F {
+                        left: text_left,
+                        top: r.y + 1.0,
+                        right: label_right,
+                        bottom: rect.bottom - 1.0,
+                    },
+                );
+            }
+        }
+        unsafe {
+            draw_label(
+                target,
+                &size_text,
+                &fonts.size_right,
+                &brushes.muted,
+                D2D_RECT_F {
+                    left: rect.right - size_w - 4.0,
+                    top: r.y + 1.0,
+                    right: rect.right - 4.0,
+                    bottom: rect.bottom - 1.0,
+                },
+            );
+        }
+    } else if r.width >= 28.0 && r.height >= 15.0 {
+        let left = if is_dir && r.width >= 42.0 && r.height >= 18.0 {
+            text_left
+        } else {
+            r.x + 3.0
+        };
+        let width = rect.right - 3.0 - left;
+        let title = compact_disk_label(&primitive.label, units_for_width(width, 5.6), is_dir);
+        if r.width >= 40.0 && r.height >= 28.0 {
+            let size_text = compact_bytes(primitive.bytes, unit);
+            unsafe {
+                draw_label(
+                    target,
+                    &title,
+                    &fonts.compact,
+                    &brushes.text,
+                    D2D_RECT_F {
+                        left,
+                        top: r.y + 3.0,
+                        right: rect.right - 3.0,
+                        bottom: (r.y + 16.0).min(rect.bottom),
+                    },
+                );
+                draw_label(
+                    target,
+                    &size_text,
+                    &fonts.size,
+                    &brushes.muted,
+                    D2D_RECT_F {
+                        left,
+                        top: r.y + 15.0,
+                        right: rect.right - 3.0,
+                        bottom: (r.y + 28.0).min(rect.bottom),
+                    },
+                );
+            }
+        } else {
+            unsafe {
+                draw_label(
+                    target,
+                    &title,
+                    &fonts.compact,
+                    &brushes.text,
+                    D2D_RECT_F {
+                        left,
+                        top: r.y + 1.0,
+                        right: rect.right - 3.0,
+                        bottom: rect.bottom - 1.0,
+                    },
+                );
+            }
+        }
+    } else if r.width >= 14.0 && r.height >= 12.0 {
+        let badge = micro_disk_badge(
+            &primitive.label,
+            meta.sibling_rank,
+            units_for_width(r.width - 2.0, 4.8),
+        );
+        if !badge.is_empty() {
+            unsafe {
+                draw_label(
+                    target,
+                    &badge,
+                    &fonts.micro,
+                    &brushes.text,
+                    D2D_RECT_F {
+                        left: r.x + 1.0,
+                        top: r.y + 1.0,
+                        right: rect.right - 1.0,
+                        bottom: rect.bottom - 1.0,
+                    },
+                );
+            }
+        }
+    }
+}
+
+unsafe fn draw_disk_hover_card(
+    target: &ID2D1DeviceContext,
+    input: &DiskPaintInput<'_>,
+    unit: &str,
+    fonts: &DiskFonts,
+    brushes: &DiskBrushes,
+) {
+    if input.bounds.width() < 96.0 || input.bounds.height() < 48.0 {
+        return;
+    }
+    let (Some(idx), Some(pos)) = (input.hovered_block, input.hover_pos) else {
+        return;
+    };
+    let Some(primitive) = input.primitives.get(idx) else {
+        return;
+    };
+    let meta = input.meta.get(idx).copied().unwrap_or_default();
+    if primitive.kind == PrimitiveKind::Container && primitive.rect.width >= 180.0 {
+        return;
+    }
+    let size_text = display_bytes(primitive.bytes, unit);
+    let (line1, line2) = if primitive.kind == PrimitiveKind::Aggregate {
+        if let Some(ov) = meta
+            .overflow_index
+            .and_then(|ov_idx| input.overflows.get(ov_idx))
+        {
+            (
+                format!(
+                    "{} · {} {} {}",
+                    ov.parent_label,
+                    tr("file_tools.overflow_more"),
+                    ov.items.len(),
+                    tr("file_tools.overflow_items")
+                ),
+                format!("{size_text} · {}", tr("file_tools.overflow_click_hint")),
+            )
+        } else {
+            return;
+        }
+    } else if meta.is_directory && primitive.kind == PrimitiveKind::Leaf {
+        (
+            primitive.label.clone(),
+            format!(
+                "{size_text} · {}",
+                tr("file_tools.overflow_double_click_folder")
+            ),
+        )
+    } else {
+        (primitive.label.clone(), size_text)
+    };
+    let max_units = display_units(&line1).max(display_units(&line2));
+    let max_w = (input.bounds.width() - 12.0).max(88.0);
+    let min_w = 110.0_f32.min(max_w);
+    let card_w = (max_units as f32 * 6.4 + 22.0).clamp(min_w, max_w);
+    let card_h = 40.0_f32.min(input.bounds.height() - 8.0);
+    let mut x = pos.x + 14.0;
+    let mut y = pos.y + 16.0;
+    if x + card_w > input.bounds.right() - 4.0 {
+        x = pos.x - card_w - 10.0;
+    }
+    if y + card_h > input.bounds.bottom() - 4.0 {
+        y = pos.y - card_h - 10.0;
+    }
+    let min_x = input.bounds.left() + 4.0;
+    let max_x = (input.bounds.right() - card_w - 4.0).max(min_x);
+    let min_y = input.bounds.top() + 4.0;
+    let max_y = (input.bounds.bottom() - card_h - 4.0).max(min_y);
+    x = x.clamp(min_x, max_x);
+    y = y.clamp(min_y, max_y);
+    let card_rect = D2D_RECT_F {
+        left: x,
+        top: y,
+        right: x + card_w,
+        bottom: y + card_h,
+    };
+    let shadow_rect = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: x + 1.5,
+            top: y + 2.0,
+            right: x + card_w + 1.5,
+            bottom: y + card_h + 2.0,
+        },
+        radiusX: 5.0,
+        radiusY: 5.0,
+    };
+    let card_rounded = D2D1_ROUNDED_RECT {
+        rect: card_rect,
+        radiusX: 5.0,
+        radiusY: 5.0,
+    };
+    unsafe {
+        target.FillRoundedRectangle(&shadow_rect, &brushes.tooltip_shadow);
+        target.FillRoundedRectangle(&card_rounded, &brushes.tooltip_bg);
+        target.DrawRoundedRectangle(&card_rounded, &brushes.tooltip_border, 1.0, None);
+        draw_label(
+            target,
+            &line1,
+            &fonts.name,
+            &brushes.text,
+            D2D_RECT_F {
+                left: x + 8.0,
+                top: y + 4.0,
+                right: x + card_w - 8.0,
+                bottom: (y + 20.0).min(card_rect.bottom),
+            },
+        );
+        draw_label(
+            target,
+            &line2,
+            &fonts.size,
+            &brushes.muted,
+            D2D_RECT_F {
+                left: x + 8.0,
+                top: y + 21.0,
+                right: x + card_w - 8.0,
+                bottom: (y + 36.0).min(card_rect.bottom),
+            },
+        );
+    }
+}
+
+fn char_display_units(ch: char) -> usize {
+    let code = ch as u32;
+    if code >= 0x2E80 || (0xFF00..=0xFFEF).contains(&code) {
+        2
+    } else {
+        1
+    }
+}
+
+fn display_units(text: &str) -> usize {
+    text.chars().map(char_display_units).sum()
+}
+
+fn units_for_width(width: f32, unit_px: f32) -> usize {
+    if width <= 0.0 || unit_px <= 0.0 {
+        0
+    } else {
+        (width / unit_px).floor() as usize
+    }
+}
+
+fn split_file_stem(label: &str, is_directory: bool) -> (&str, Option<&str>) {
+    if is_directory {
+        return (label, None);
+    }
+    let Some((stem, ext)) = label.rsplit_once('.') else {
+        return (label, None);
+    };
+    if !stem.is_empty() && !ext.is_empty() && ext.len() <= 8 && ext.is_ascii() {
+        (stem, Some(ext))
+    } else {
+        (label, None)
+    }
+}
+
+fn trailing_digits(text: &str) -> Option<&str> {
+    let trimmed = text.trim_end_matches(|c: char| !c.is_alphanumeric());
+    let start = trimmed
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| c.is_ascii_digit())
+        .last()
+        .map(|(idx, _)| idx)?;
+    let digits = &trimmed[start..];
+    (!digits.is_empty()).then_some(digits)
+}
+
+fn distinctive_tail(stem: &str) -> Option<&str> {
+    let trimmed = stem.trim_end_matches([' ', '-', '_', '.', ')', ']', '）', '】']);
+    if let Some((prefix, segment)) = trimmed.rsplit_once(['-', '_', ' ', '.', '(', '[', '（', '【'])
+        && !prefix.is_empty()
+        && !segment.is_empty()
+    {
+        return Some(segment);
+    }
+    trailing_digits(trimmed)
+}
+
+fn take_tail_units(text: &str, max_units: usize) -> &str {
+    if max_units == 0 {
+        return "";
+    }
+    let mut used = 0usize;
+    let mut start = text.len();
+    for (idx, ch) in text.char_indices().rev() {
+        let w = char_display_units(ch);
+        if used + w > max_units {
+            break;
+        }
+        used += w;
+        start = idx;
+    }
+    &text[start..]
+}
+
+fn take_head_units(text: &str, max_units: usize) -> &str {
+    if max_units == 0 {
+        return "";
+    }
+    let mut used = 0usize;
+    let mut end = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let w = char_display_units(ch);
+        if used + w > max_units {
+            break;
+        }
+        used += w;
+        end = idx + ch.len_utf8();
+    }
+    &text[..end]
+}
+
+fn compact_disk_label(label: &str, max_units: usize, is_directory: bool) -> String {
+    if max_units == 0 || label.is_empty() {
+        return String::new();
+    }
+    if display_units(label) <= max_units {
+        return label.to_owned();
+    }
+    let (stem, _) = split_file_stem(label, is_directory);
+    if display_units(stem) <= max_units {
+        return stem.to_owned();
+    }
+    if let Some(tail) = distinctive_tail(stem) {
+        let tail_units = display_units(tail);
+        if max_units <= 4 || tail_units >= max_units {
+            return take_tail_units(tail, max_units).to_owned();
+        }
+        let budget_after_tail = max_units.saturating_sub(tail_units + 1);
+        if budget_after_tail >= 2 {
+            let head = take_head_units(stem, budget_after_tail);
+            if !head.is_empty() && head.len() + tail.len() < stem.len() {
+                return format!("{head}…{tail}");
+            }
+        }
+        if tail_units < max_units {
+            return format!("…{tail}");
+        }
+        return take_tail_units(tail, max_units).to_owned();
+    }
+    if max_units >= 6 {
+        let tail_budget = (max_units - 1).div_ceil(2);
+        let head_budget = max_units - 1 - tail_budget;
+        let head = take_head_units(stem, head_budget);
+        let tail = take_tail_units(stem, tail_budget);
+        if !head.is_empty() && !tail.is_empty() && head.len() + tail.len() < stem.len() {
+            return format!("{head}…{tail}");
+        }
+    }
+    if max_units >= 3 {
+        let tail = take_tail_units(stem, max_units - 1);
+        if !tail.is_empty() {
+            return format!("…{tail}");
+        }
+    }
+    take_tail_units(stem, max_units).to_owned()
+}
+
+fn micro_disk_badge(label: &str, sibling_rank: u32, max_units: usize) -> String {
+    if max_units == 0 {
+        return String::new();
+    }
+    let (stem, _) = split_file_stem(label, false);
+    if let Some(digits) = trailing_digits(stem) {
+        let trimmed = take_tail_units(digits, max_units.min(4));
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    if sibling_rank > 0 {
+        let text = sibling_rank.to_string();
+        if text.len() <= max_units {
+            return text;
+        }
+    }
+    String::new()
+}
+
+fn compact_bytes(value: u64, unit: &str) -> String {
+    if unit != "Dynamic" {
+        return display_bytes(value, unit);
+    }
+    let mut number = value as f64;
+    let mut suffix = "B";
+    for next in ["K", "M", "G", "T"] {
+        if number < 1024.0 {
+            break;
+        }
+        number /= 1024.0;
+        suffix = next;
+    }
+    if number >= 100.0 || suffix == "B" {
+        format!("{number:.0}{suffix}")
+    } else {
+        format!("{number:.1}{suffix}")
+    }
+}
+
 fn layout_request(request: &Request) -> Vec<Primitive> {
     let root = request
         .subpath
@@ -1464,10 +3329,11 @@ mod tests {
             depth: 3,
             filter: String::new(),
             min_area: 0.0,
+            disk_min_side: None,
         });
         assert!(!primitives.is_empty());
-        results.send((1, Vec::new())).unwrap();
-        results.send((2, primitives.clone())).unwrap();
+        results.send((1, Vec::new().into())).unwrap();
+        results.send((2, primitives.clone().into())).unwrap();
         let _ = draw_tree(&mut tree, &context, Vec::new());
         assert!(
             !tree.primitives.is_empty(),
@@ -1480,7 +3346,7 @@ mod tests {
             tree.dirty,
             "returning to an empty canvas schedules a new layout"
         );
-        results.send((2, primitives)).unwrap();
+        results.send((2, primitives.into())).unwrap();
         let _ = draw_tree(&mut tree, &context, Vec::new());
         assert!(
             tree.primitives.is_empty(),
@@ -1512,6 +3378,7 @@ mod tests {
             depth: 3,
             filter: String::new(),
             min_area: 0.0,
+            disk_min_side: None,
         };
         let output = layout_request(&request);
         assert!(
@@ -1982,5 +3849,205 @@ mod tests {
         let icons = tree.app_icons.borrow();
         assert!(!icons.pixels.contains_key("one.exe"));
         assert!(icons.pixels["two.exe"].is_some());
+    }
+
+    #[test]
+    fn compact_disk_label_preserves_distinctive_tail_and_chinese() {
+        assert_eq!(compact_disk_label("abc-024.mp4", 12, false), "abc-024.mp4");
+        assert_eq!(compact_disk_label("abc-024.mp4", 8, false), "abc-024");
+        assert_eq!(compact_disk_label("abc-024.mp4", 6, false), "ab…024");
+        assert_eq!(compact_disk_label("abc-024.mp4", 5, false), "…024");
+        assert_eq!(compact_disk_label("abc-024.mp4", 3, false), "024");
+        for width in 3..=8 {
+            assert_ne!(
+                compact_disk_label("abc-024.mp4", width, false),
+                compact_disk_label("abc-025.mp4", width, false),
+                "width {width} must distinguish numbered siblings"
+            );
+        }
+        assert_eq!(compact_disk_label("项目素材-024.mp4", 6, false), "项…024");
+        assert_eq!(compact_disk_label("设计方案最终版.docx", 6, false), "设…版");
+        assert_eq!(micro_disk_badge("abc-024.mp4", 9, 3), "024");
+        assert_eq!(micro_disk_badge("readme.md", 7, 3), "7");
+    }
+
+    #[test]
+    fn disk_overflow_strip_opens_list_drills_folder_and_prevents_accidental_delete() {
+        let mut children = vec![
+            leaf(r"C:\big-a.mp4", 500_000),
+            leaf(r"C:\big-b.mp4", 300_000),
+            Node {
+                id: r"C:\tiny-dir".into(),
+                label: "tiny-dir".into(),
+                bytes: 20,
+                children: vec![leaf(r"C:\tiny-dir\inner.bin", 20)],
+            },
+        ];
+        for index in 0..4000 {
+            children.push(leaf(&format!(r"C:\note-{index:04}.txt"), 10));
+        }
+        let total_bytes: u64 = children.iter().map(|c| c.bytes).sum();
+        let root = Arc::new(Node {
+            children,
+            ..leaf(r"C:\", total_bytes)
+        });
+
+        let context = egui::Context::default();
+        let mut tree = NestedTreemap::new(context.clone());
+        tree.configure_disk(&Default::default());
+        tree.set_root(root.clone());
+        let (sender, _requests) = mpsc::channel();
+        tree.sender = sender;
+        let (_results, receiver) = mpsc::channel();
+        tree.receiver = receiver;
+        let _ = draw_tree(&mut tree, &context, Vec::new());
+
+        let layout = treemap::layout_disk(
+            &root,
+            Rect {
+                x: tree.bounds.left(),
+                y: tree.bounds.top(),
+                width: tree.bounds.width(),
+                height: tree.bounds.height(),
+            },
+            DiskLayoutOptions::default(),
+        );
+        assert_eq!(layout.overflows.len(), 1);
+        let strip_rect = layout.primitives[layout.overflows[0].primitive_index].rect;
+        let strip_center = egui::pos2(
+            strip_rect.x + strip_rect.width * 0.5,
+            strip_rect.y + strip_rect.height * 0.5,
+        );
+        let batch = LayoutBatch::from(layout);
+        tree.primitives = Arc::new(batch.primitives);
+        tree.disk_meta = Arc::new(batch.disk_meta);
+        tree.disk_overflows = Arc::new(batch.disk_overflows);
+        tree.selected = Some(r"C:\big-a.mp4".into());
+
+        // Primary-clicking the overflow strip opens the virtualized drawer without overlapping bounds
+        // and clears any previously selected real file.
+        let full_width = tree.bounds.width();
+        for pressed in [true, false] {
+            let _ = draw_tree(
+                &mut tree,
+                &context,
+                vec![
+                    egui::Event::PointerMoved(strip_center),
+                    egui::Event::PointerButton {
+                        pos: strip_center,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert!(tree.selected.is_none());
+        assert!(tree.active_overflow.is_some());
+        let _ = draw_tree(&mut tree, &context, Vec::new());
+        assert!(
+            tree.bounds.width() < full_width - 100.0,
+            "drawer must live outside D2D canvas bounds"
+        );
+
+        // Right-clicking the overflow strip clears selected so it can never delete a real file.
+        tree.active_overflow = None;
+        tree.selected = Some(r"C:\big-a.mp4".into());
+        let right_click_context = egui::Context::default();
+        let _ = draw_tree(&mut tree, &right_click_context, Vec::new());
+        for pressed in [true, false] {
+            let (_, events) = draw_tree(
+                &mut tree,
+                &right_click_context,
+                vec![
+                    egui::Event::PointerMoved(strip_center),
+                    egui::Event::PointerButton {
+                        pos: strip_center,
+                        button: egui::PointerButton::Secondary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            assert!(!events.iter().any(|event| matches!(
+                event,
+                TreemapEvent::FileAction(crate::FileToolsAction::Recycle { .. })
+            )));
+        }
+        assert!(tree.selected.is_none());
+        assert!(tree.context_overflow.is_some());
+
+        // Drilling a folder listed inside the overflow drawer resolves exact hierarchy without scanning.
+        let overflow = tree.disk_overflows[0].clone();
+        let tiny_dir_child_index = overflow.items.get(0).unwrap();
+        let drilled = tree
+            .navigate_from_indices(&overflow.parent_path, tiny_dir_child_index)
+            .expect("tiny-dir must be drillable");
+        assert_eq!(drilled, r"C:\tiny-dir");
+        assert_eq!(tree.path, [r"C:\tiny-dir"]);
+        assert!(tree.active_overflow.is_none());
+        assert!(Arc::ptr_eq(tree.root.as_ref().unwrap(), &root));
+    }
+
+    #[test]
+    fn directory_navigation_helpers_share_path_and_advance_version() {
+        let mut tree = NestedTreemap::new(egui::Context::default());
+        tree.configure_disk(&Default::default());
+        let root = Arc::new(Node {
+            children: vec![
+                Node {
+                    children: vec![
+                        Node {
+                            children: vec![leaf("deep.bin", 40)],
+                            ..leaf("sub_a", 40)
+                        },
+                        Node {
+                            children: vec![leaf("other.bin", 30)],
+                            ..leaf("sub_b", 30)
+                        },
+                        leaf("note.txt", 10),
+                    ],
+                    ..leaf("alpha", 80)
+                },
+                Node {
+                    children: vec![leaf("beta.bin", 20)],
+                    ..leaf("beta", 20)
+                },
+            ],
+            ..leaf(r"C:\", 100)
+        });
+        tree.set_root(root);
+        let v0 = tree.nav_version();
+        assert_eq!(tree.current_path(), Some(r"C:\"));
+        assert!(tree.parent_node().is_none());
+        assert_eq!(tree.nav_breadcrumbs(), vec![(0, r"C:\")]);
+
+        assert!(tree.navigate_into_child(0));
+        assert!(tree.nav_version() > v0);
+        assert_eq!(tree.current_path(), Some("alpha"));
+        assert_eq!(tree.parent_node().map(|n| n.id.as_str()), Some(r"C:\"));
+
+        // Leaf child cannot be drilled into.
+        assert!(!tree.navigate_into_child(2));
+        assert_eq!(tree.current_path(), Some("alpha"));
+
+        assert!(tree.navigate_into_child(0));
+        assert_eq!(tree.current_path(), Some("sub_a"));
+        assert_eq!(
+            tree.nav_breadcrumbs(),
+            vec![(0, r"C:\"), (1, "alpha"), (2, "sub_a")]
+        );
+
+        // Switching sibling replaces only the leaf segment of path.
+        assert!(tree.navigate_to_sibling(1));
+        assert_eq!(tree.current_path(), Some("sub_b"));
+        assert_eq!(tree.parent_node().map(|n| n.id.as_str()), Some("alpha"));
+
+        // Navigating up and to root depth preserves cached root.
+        tree.navigate_up();
+        assert_eq!(tree.current_path(), Some("alpha"));
+        tree.navigate_to_depth(0);
+        assert_eq!(tree.current_path(), Some(r"C:\"));
+        assert!(tree.parent_node().is_none());
     }
 }

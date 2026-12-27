@@ -6,7 +6,7 @@ use crate::{
 };
 use egui::RichText;
 use orbment_analyzer::{
-    disk::{DiskEntry, DiskReport, ExtensionStat},
+    disk::{DiskEntry, DiskReport, DiskScopeSummary, ExtensionStat, LocalDrive},
     file_search::SearchResult,
     file_unlock::FileLock,
     treemap::Node,
@@ -20,18 +20,49 @@ use std::{
 
 #[derive(Clone, Debug)]
 pub enum FileToolsAction {
-    Analyze { target: String, filter: String },
-    FilterDisk { target: String, filter: String },
+    Analyze {
+        target: String,
+        filter: String,
+    },
+    FilterDisk {
+        target: String,
+        filter: String,
+    },
+    ScopeDisk {
+        target: String,
+        scope: String,
+        filter: String,
+        revision: u64,
+    },
+    RefreshDrives,
     Duplicates,
-    QueryLocks { path: String },
-    TerminateLock { lock: FileLock },
-    CloseHandle { lock: FileLock },
-    Open { path: String },
-    Explorer { path: String },
-    Terminal { path: String },
-    Recycle { path: String },
-    Search { query: String },
-    Ports { port: u16 },
+    QueryLocks {
+        path: String,
+    },
+    TerminateLock {
+        lock: FileLock,
+    },
+    CloseHandle {
+        lock: FileLock,
+    },
+    Open {
+        path: String,
+    },
+    Explorer {
+        path: String,
+    },
+    Terminal {
+        path: String,
+    },
+    Recycle {
+        path: String,
+    },
+    Search {
+        query: String,
+    },
+    Ports {
+        port: u16,
+    },
     DiskOpened,
     DiskClosed,
     SearchOpened,
@@ -72,6 +103,15 @@ impl From<DiskReport> for SharedDiskReport {
 #[derive(Default)]
 pub struct FileToolsState {
     pub disk: Option<SharedDiskReport>,
+    pub disk_filter: String,
+    pub disk_show_allocated: Option<bool>,
+    pub disk_max_top_files: Option<u32>,
+    pub disk_scope: Option<DiskScopeSummary>,
+    pub disk_scope_revision: u64,
+    pub disk_scope_filter: String,
+    pub disk_scope_show_allocated: bool,
+    pub disk_scope_max_top_files: u32,
+    pub disk_drives: Option<Vec<LocalDrive>>,
     pub search_results: Vec<SearchResult>,
     pub search_query: Option<String>,
     pub locks: Vec<FileLock>,
@@ -95,16 +135,309 @@ struct PendingDiskFilter {
     due_at: f64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DiskScopeRequest {
+    disk_revision: u64,
+    root_target: String,
+    scope_target: String,
+    filter: String,
+    show_allocated_size: bool,
+    max_top_files: u32,
+}
+
+struct ResolvedScope<'a> {
+    top_files: &'a [DiskEntry],
+    extensions: &'a [ExtensionStat],
+    logical_total: u64,
+    allocated_total: u64,
+    matched_files: u64,
+}
+
+fn normalized_scope_key(path: &str) -> String {
+    let text = path.replace('/', "\\");
+    let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    text.trim_end_matches('\\').to_lowercase()
+}
+
+fn same_scope_path(left: &str, right: &str) -> bool {
+    normalized_scope_key(left) == normalized_scope_key(right)
+}
+
+fn drive_grid_columns(available_width: f32) -> usize {
+    const MIN_CARD_WIDTH: f32 = 248.0;
+    const GAP: f32 = 12.0;
+    if available_width <= MIN_CARD_WIDTH {
+        1
+    } else {
+        (((available_width + GAP) / (MIN_CARD_WIDTH + GAP)).floor() as usize).clamp(1, 4)
+    }
+}
+
+const WARM_SURFACE: egui::Color32 = egui::Color32::from_rgb(0xFC, 0xFB, 0xF8);
+const WARM_PANEL_BG: egui::Color32 = egui::Color32::from_rgb(0xF6, 0xF4, 0xEF);
+const WARM_HEADER_BG: egui::Color32 = egui::Color32::from_rgb(0xF3, 0xF0, 0xE9);
+const WARM_ROW_HOVER: egui::Color32 = egui::Color32::from_rgb(0xF1, 0xEE, 0xE7);
+const WARM_ROW_SELECTED: egui::Color32 = egui::Color32::from_rgb(0xE6, 0xF1, 0xEE);
+const WARM_SELECTED_BORDER: egui::Color32 = egui::Color32::from_rgb(0x88, 0xB8, 0xB0);
+const WARM_DIVIDER: egui::Color32 = egui::Color32::from_rgb(0xE5, 0xE0, 0xD6);
+const SIZE_BAR_TEAL: egui::Color32 = egui::Color32::from_rgb(0x52, 0x9B, 0x92);
+const SIZE_RULER_TICK: egui::Color32 = egui::Color32::from_rgb(0xC9, 0xC2, 0xB6);
+const FOLDER_LINE_COLOR: egui::Color32 = egui::Color32::from_rgb(0x7A, 0x6F, 0x5D);
+const FILE_LINE_COLOR: egui::Color32 = egui::Color32::from_rgb(0x6D, 0x7A, 0x78);
+
+const GIB_F64: f64 = 1024.0 * 1024.0 * 1024.0;
+const DIR_COL_GAP: f32 = 8.0;
+const DIR_HEADER_HEIGHT: f32 = 40.0;
+const DIR_ROW_HEIGHT: f32 = 36.0;
+const DIR_LEFT_ROW_HEIGHT: f32 = 32.0;
+const DIR_SIZE_COL_WIDTH: f32 = 82.0;
+const TOP_FILE_SIZE_COL_WIDTH: f32 = 104.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DiskViewMode {
+    #[default]
+    Treemap,
+    Directory,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DirectoryCacheKey {
+    root_ptr: usize,
+    nav_version: u64,
+}
+
+#[derive(Default)]
+struct DirectoryIndexCache {
+    key: Option<DirectoryCacheKey>,
+    entries: Vec<usize>,
+    max_bytes: u64,
+    folder_count: usize,
+    file_count: usize,
+    left_dirs: Vec<usize>,
+    left_is_parent: bool,
+    selected_id: Option<String>,
+    selected_child: Option<usize>,
+}
+
+impl DirectoryIndexCache {
+    fn clear(&mut self) {
+        self.key = None;
+        self.entries.clear();
+        self.max_bytes = 0;
+        self.folder_count = 0;
+        self.file_count = 0;
+        self.left_dirs.clear();
+        self.left_is_parent = false;
+        self.selected_id = None;
+        self.selected_child = None;
+    }
+
+    fn sync(&mut self, tree: &NestedTreemap) {
+        let Some(root) = tree.root_node() else {
+            self.clear();
+            return;
+        };
+        let key = DirectoryCacheKey {
+            root_ptr: Arc::as_ptr(root) as usize,
+            nav_version: tree.nav_version(),
+        };
+        if self.key != Some(key) {
+            self.entries.clear();
+            self.max_bytes = 0;
+            self.folder_count = 0;
+            self.file_count = 0;
+            self.left_dirs.clear();
+            self.left_is_parent = false;
+            self.selected_id = None;
+            self.selected_child = None;
+
+            if let Some(current) = tree.current_node() {
+                let mut prev_bytes = u64::MAX;
+                let mut sorted = true;
+                for (index, child) in current.children.iter().enumerate() {
+                    if is_synthetic_free_space(&child.id) {
+                        continue;
+                    }
+                    if child.bytes > prev_bytes {
+                        sorted = false;
+                    }
+                    prev_bytes = child.bytes;
+                    self.max_bytes = self.max_bytes.max(child.bytes);
+                    if child.children.is_empty() {
+                        self.file_count += 1;
+                    } else {
+                        self.folder_count += 1;
+                    }
+                    self.entries.push(index);
+                }
+                if !sorted {
+                    self.entries.sort_unstable_by(|&a, &b| {
+                        let left = &current.children[a];
+                        let right = &current.children[b];
+                        right
+                            .bytes
+                            .cmp(&left.bytes)
+                            .then_with(|| left.id.cmp(&right.id))
+                    });
+                }
+
+                if let Some(parent) = tree.parent_node() {
+                    self.left_is_parent = true;
+                    for (index, child) in parent.children.iter().enumerate() {
+                        if !child.children.is_empty() && !is_synthetic_free_space(&child.id) {
+                            self.left_dirs.push(index);
+                        }
+                    }
+                } else {
+                    for &index in &self.entries {
+                        if !current.children[index].children.is_empty() {
+                            self.left_dirs.push(index);
+                        }
+                    }
+                }
+            }
+            self.key = Some(key);
+        }
+
+        let wanted = tree.selected_id();
+        if self.selected_id.as_deref() != wanted {
+            self.selected_id = wanted.map(str::to_owned);
+            self.selected_child = wanted.and_then(|id| {
+                let current = tree.current_node()?;
+                self.entries
+                    .iter()
+                    .copied()
+                    .find(|&index| current.children[index].id == id)
+            });
+        }
+    }
+
+    fn set_selected_child(&mut self, child_index: usize, id: String) {
+        self.selected_id = Some(id);
+        self.selected_child = Some(child_index);
+    }
+}
+
+fn is_synthetic_free_space(id: &str) -> bool {
+    id.starts_with("orbment:free-space:")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DirectoryColumns {
+    left_width: Option<f32>,
+    center_width: f32,
+    right_width: Option<f32>,
+}
+
+fn directory_column_layout(available_width: f32) -> DirectoryColumns {
+    if available_width >= 820.0 {
+        let left = (available_width * 0.21).clamp(176.0, 220.0);
+        let right = (available_width * 0.24).clamp(216.0, 264.0);
+        let center = (available_width - left - right - DIR_COL_GAP * 2.0).max(320.0);
+        DirectoryColumns {
+            left_width: Some(left),
+            center_width: center,
+            right_width: Some(right),
+        }
+    } else if available_width >= 600.0 {
+        let left = (available_width * 0.27).clamp(164.0, 196.0);
+        let center = (available_width - left - DIR_COL_GAP).max(320.0);
+        DirectoryColumns {
+            left_width: Some(left),
+            center_width: center,
+            right_width: None,
+        }
+    } else {
+        DirectoryColumns {
+            left_width: None,
+            center_width: available_width.max(200.0),
+            right_width: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SizeCompareColumns {
+    name: egui::Rect,
+    bar: egui::Rect,
+    size: egui::Rect,
+}
+
+fn size_compare_columns(content: egui::Rect, size_col_width: f32) -> SizeCompareColumns {
+    let total_w = content.width().max(1.0);
+    let size_w = size_col_width.min(total_w * 0.44);
+    let gap_right = if total_w >= 360.0 { 10.0 } else { 6.0 };
+    let gap_left = if total_w >= 360.0 { 12.0 } else { 8.0 };
+    let bar_w = if total_w >= 460.0 {
+        (total_w * 0.28).clamp(112.0, 210.0)
+    } else if total_w >= 300.0 {
+        (total_w * 0.25).clamp(64.0, 112.0)
+    } else {
+        (total_w * 0.20).clamp(40.0, 64.0)
+    };
+    let size_left = (content.right() - size_w).max(content.left());
+    let bar_right = (size_left - gap_right).max(content.left());
+    let bar_left = (bar_right - bar_w).max(content.left());
+    let name_right = (bar_left - gap_left).max(content.left());
+    SizeCompareColumns {
+        name: egui::Rect::from_min_max(content.min, egui::pos2(name_right, content.bottom())),
+        bar: egui::Rect::from_min_max(
+            egui::pos2(bar_left, content.top()),
+            egui::pos2(bar_right, content.bottom()),
+        ),
+        size: egui::Rect::from_min_max(egui::pos2(size_left, content.top()), content.max),
+    }
+}
+
+fn linear_bar_width(value: u64, max_bytes: u64, track_width: f32) -> f32 {
+    if value == 0 || max_bytes == 0 || track_width <= 0.0 {
+        return 0.0;
+    }
+    let ratio = (value as f64 / max_bytes as f64).clamp(0.0, 1.0) as f32;
+    (track_width * ratio).clamp(2.0_f32.min(track_width), track_width)
+}
+
+fn format_gib_ruler_tick(value: u64) -> String {
+    if value == 0 {
+        return "0 GiB".to_owned();
+    }
+    let gib = value as f64 / GIB_F64;
+    if gib >= 100.0 {
+        format!("{gib:.0} GiB")
+    } else if gib >= 10.0 {
+        format!("{gib:.1} GiB")
+    } else if gib >= 0.01 {
+        format!("{gib:.2} GiB")
+    } else {
+        "<0.01 GiB".to_owned()
+    }
+}
+
+enum DirAction {
+    Up,
+    IntoChild(usize),
+    Sibling(usize),
+    Select(usize, String),
+    File(FileToolsAction),
+    CopyPath(String),
+}
+
 pub(crate) struct DiskPanel {
     pub page: String,
     state: SharedFileToolsState,
     tree: NestedTreemap,
+    view_mode: DiskViewMode,
+    dir_cache: DirectoryIndexCache,
+    copied_path: Option<String>,
     revision: Option<u64>,
     target: String,
     last_target: String,
+    last_scope_path: String,
     selected_file: Option<String>,
     filter: String,
     pending_filter: Option<PendingDiskFilter>,
+    requested_scope: Option<DiskScopeRequest>,
+    show_drives: bool,
     lock_path: String,
     confirmation: Option<FileToolsAction>,
     config: DiskAnalyzerConfig,
@@ -122,30 +455,44 @@ impl DiskPanel {
             page: page.into(),
             state,
             tree,
+            view_mode: DiskViewMode::Treemap,
+            dir_cache: DirectoryIndexCache::default(),
+            copied_path: None,
             revision: None,
             target: String::new(),
             last_target: String::new(),
+            last_scope_path: String::new(),
             selected_file: None,
             filter: String::new(),
             pending_filter: None,
+            requested_scope: None,
+            show_drives: false,
             lock_path: String::new(),
             confirmation: None,
             config,
         }
     }
     pub fn set_page(&mut self, page: &str) {
-        if page != self.page && page == "disk_analysis" {
-            self.tree.refresh_if_empty();
+        if page != self.page {
+            self.show_drives = false;
+            if page == "disk_analysis" && self.view_mode == DiskViewMode::Treemap {
+                self.tree.refresh_if_empty();
+            }
         }
         self.page = page.into();
     }
     fn update_report(&mut self, report: &SharedDiskReport) {
         self.target = report.target.clone();
+        self.requested_scope = None;
         if report.target != self.last_target {
             self.tree.set_root(report.treemap.clone());
+            self.dir_cache.clear();
+            self.copied_path = None;
             self.last_target = report.target.clone();
+            self.last_scope_path = report.target.clone();
             self.selected_file = None;
             self.pending_filter = None;
+            self.show_drives = false;
         } else {
             self.tree.update_root(report.treemap.clone());
         }
@@ -184,15 +531,295 @@ impl DiskPanel {
         }
     }
     pub fn sync_config(&mut self, config: DiskAnalyzerConfig) {
+        if self.config.show_allocated_size != config.show_allocated_size
+            || self.config.max_top_files != config.max_top_files
+        {
+            self.requested_scope = None;
+        }
         self.tree.configure_disk(&config);
         self.config = config;
     }
+    fn shows_d2d_canvas(&self) -> bool {
+        self.page == "disk_analysis"
+            && self.view_mode == DiskViewMode::Treemap
+            && self.confirmation.is_none()
+            && !self.show_drives
+    }
     pub fn canvas(&self, graphics: Rc<D2dContext>) -> Option<(egui::Rect, CanvasPainter)> {
-        if self.page == "disk_analysis" && self.confirmation.is_none() {
+        if self.shows_d2d_canvas() {
             self.tree.canvas(graphics)
         } else {
             None
         }
+    }
+    fn start_drive_analysis(&mut self, root: &str, events: &mut Vec<SettingsEvent>) {
+        self.target = root.to_owned();
+        self.pending_filter = None;
+        self.requested_scope = None;
+        self.show_drives = false;
+        emit(
+            events,
+            FileToolsAction::Analyze {
+                target: root.to_owned(),
+                filter: self.filter.clone(),
+            },
+        );
+    }
+    fn current_scope(&self, report: &SharedDiskReport) -> String {
+        self.tree
+            .current_path()
+            .filter(|path| !path.is_empty())
+            .unwrap_or(report.target.as_str())
+            .to_owned()
+    }
+    fn resolve_scope<'a>(
+        &mut self,
+        state: &'a FileToolsState,
+        report: &'a SharedDiskReport,
+        current_scope: &str,
+        events: &mut Vec<SettingsEvent>,
+    ) -> Option<ResolvedScope<'a>> {
+        if self.pending_filter.is_some() || self.filter != state.disk_filter {
+            return None;
+        }
+        let is_drilled = !same_scope_path(current_scope, &report.target);
+        let config_matches_report = state
+            .disk_show_allocated
+            .is_none_or(|value| value == self.config.show_allocated_size)
+            && state
+                .disk_max_top_files
+                .is_none_or(|value| value == self.config.max_top_files);
+        let needs_scope = is_drilled || !self.filter.trim().is_empty() || !config_matches_report;
+        if !needs_scope {
+            self.requested_scope = None;
+            return Some(ResolvedScope {
+                top_files: &report.top_files,
+                extensions: &report.extensions,
+                logical_total: report.logical_size,
+                allocated_total: report.allocated_size,
+                matched_files: report.file_count,
+            });
+        }
+        let wanted = DiskScopeRequest {
+            disk_revision: state.disk_revision,
+            root_target: normalized_scope_key(&report.target),
+            scope_target: normalized_scope_key(current_scope),
+            filter: self.filter.clone(),
+            show_allocated_size: self.config.show_allocated_size,
+            max_top_files: self.config.max_top_files,
+        };
+        if let Some(summary) = state.disk_scope.as_ref().filter(|summary| {
+            state.disk_scope_revision == wanted.disk_revision
+                && normalized_scope_key(&summary.root_target) == wanted.root_target
+                && normalized_scope_key(&summary.scope_target) == wanted.scope_target
+                && state.disk_scope_filter == wanted.filter
+                && state.disk_scope_show_allocated == wanted.show_allocated_size
+                && state.disk_scope_max_top_files == wanted.max_top_files
+        }) {
+            return Some(ResolvedScope {
+                top_files: &summary.top_files,
+                extensions: &summary.extensions,
+                logical_total: summary.matched_logical_size,
+                allocated_total: summary.matched_allocated_size,
+                matched_files: summary.matched_file_count,
+            });
+        }
+        if self.requested_scope.as_ref() != Some(&wanted) {
+            self.requested_scope = Some(wanted);
+            emit(
+                events,
+                FileToolsAction::ScopeDisk {
+                    target: report.target.clone(),
+                    scope: current_scope.to_owned(),
+                    filter: self.filter.clone(),
+                    revision: state.disk_revision,
+                },
+            );
+        }
+        None
+    }
+    fn draw_drives_home(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &FileToolsState,
+        active_target: Option<&str>,
+        events: &mut Vec<SettingsEvent>,
+    ) {
+        let mut clicked_drive = None;
+        egui::ScrollArea::vertical()
+            .id_salt("disk_local_drives")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                theme::page_content_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(theme::strong(ui, tr("file_tools.drives_title"), 15.0));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if active_target.is_some()
+                                && ui
+                                    .add(
+                                        theme::secondary_button(tr("file_tools.drives_back"))
+                                            .icon(IconKind::Back),
+                                    )
+                                    .clicked()
+                            {
+                                self.show_drives = false;
+                            }
+                            if ui
+                                .add_enabled(
+                                    !state.busy,
+                                    theme::secondary_button(tr("file_tools.drives_refresh"))
+                                        .icon(IconKind::Refresh),
+                                )
+                                .clicked()
+                            {
+                                emit(events, FileToolsAction::RefreshDrives);
+                            }
+                        });
+                    });
+                    ui.add_space(10.0);
+                    let Some(drives) = state.disk_drives.as_deref() else {
+                        if state.busy {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(theme::muted(tr("file_tools.drives_loading")));
+                            });
+                        } else {
+                            theme::callout(ui, Tone::Info, tr("file_tools.scan_hint"));
+                        }
+                        return;
+                    };
+                    if drives.is_empty() {
+                        theme::callout(ui, Tone::Info, tr("file_tools.no_fixed_drives"));
+                        return;
+                    }
+                    const GAP: f32 = 12.0;
+                    let available = ui.available_width().max(180.0);
+                    let columns = match (drive_grid_columns(available), drives.len()) {
+                        (3, 4) => 2,
+                        (n, count) => n.min(count).max(1),
+                    };
+                    let card_width = ((available - GAP * (columns.saturating_sub(1) as f32))
+                        / columns as f32)
+                        .max(160.0);
+                    ui.spacing_mut().item_spacing = egui::vec2(GAP, GAP);
+                    for row in drives.chunks(columns) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = GAP;
+                            for drive in row {
+                                let active = active_target
+                                    .is_some_and(|target| same_scope_path(target, &drive.root));
+                                let response = drive_card(
+                                    ui,
+                                    drive,
+                                    card_width,
+                                    &self.config.display_unit,
+                                    active,
+                                    !state.busy,
+                                );
+                                if response.clicked() && !state.busy {
+                                    clicked_drive = Some(drive.root.clone());
+                                }
+                            }
+                        });
+                    }
+                });
+            });
+        if let Some(root) = clicked_drive {
+            self.start_drive_analysis(&root, events);
+        }
+    }
+    fn draw_scope_bar(
+        &self,
+        ui: &mut egui::Ui,
+        scope_path: &str,
+        is_drilled: bool,
+        resolved: Option<&ResolvedScope<'_>>,
+    ) -> bool {
+        let mut back_to_root = false;
+        theme::page_content_frame().show(ui, |ui| {
+            egui::Frame::new()
+                .fill(theme::NAV_BG)
+                .stroke(theme::stroke(1.0, theme::CARD_BORDER))
+                .corner_radius(8)
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        theme::icon(
+                            ui,
+                            IconKind::Folder,
+                            if is_drilled {
+                                theme::ACCENT
+                            } else {
+                                theme::TEXT_MUTED
+                            },
+                        );
+                        ui.label(theme::faint(tr("file_tools.scope_label")));
+                        let right_reserve = if is_drilled { 126.0 } else { 0.0 };
+                        let path_max = (ui.available_width() - right_reserve).max(96.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(path_max, 22.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.add(
+                                    egui::Label::new(theme::strong(ui, scope_path, 13.0))
+                                        .truncate(),
+                                )
+                                .on_hover_text(scope_path);
+                                if !self.filter.trim().is_empty() {
+                                    theme::pill(
+                                        ui,
+                                        format!(
+                                            "{}: {}",
+                                            tr("file_tools.scope_filter_tag"),
+                                            self.filter.trim()
+                                        ),
+                                        theme::ACCENT_LIGHT,
+                                        theme::ACCENT_SOFT,
+                                    );
+                                }
+                                if let Some(summary) = resolved {
+                                    let bytes = if self.config.show_allocated_size {
+                                        summary.allocated_total
+                                    } else {
+                                        summary.logical_total
+                                    };
+                                    ui.add(
+                                        egui::Label::new(theme::muted(format!(
+                                            "{} {} · {}",
+                                            summary.matched_files,
+                                            tr("file_tools.files"),
+                                            self.size(bytes),
+                                        )))
+                                        .truncate(),
+                                    );
+                                }
+                            },
+                        );
+                        if is_drilled {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add(
+                                            theme::secondary_button(tr(
+                                                "file_tools.scope_back_root",
+                                            ))
+                                            .icon(IconKind::Back),
+                                        )
+                                        .clicked()
+                                    {
+                                        back_to_root = true;
+                                    }
+                                },
+                            );
+                        }
+                    });
+                });
+        });
+        back_to_root
     }
     pub fn draw(&mut self, ui: &mut egui::Ui, events: &mut Vec<SettingsEvent>) {
         let shared = self.state.clone();
@@ -206,7 +833,11 @@ impl DiskPanel {
             if let Some(report) = &state.disk {
                 self.update_report(report);
             } else {
+                self.dir_cache.clear();
+                self.copied_path = None;
                 self.pending_filter = None;
+                self.requested_scope = None;
+                self.show_drives = false;
             }
             self.revision = Some(state.disk_revision);
         }
@@ -230,94 +861,96 @@ impl DiskPanel {
             lock_rows(ui, &state, &mut self.confirmation, events);
             return;
         }
-        theme::page_content_frame().show(ui, |ui| {
-            theme::card_frame()
-                .inner_margin(egui::Margin::symmetric(14, 10))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.target)
-                                .hint_text(tr("file_tools.target_hint"))
-                                .margin(egui::Margin::symmetric(12, 8))
-                                .desired_width((ui.available_width() - 250.0).max(120.0)),
-                        );
-                        if ui
-                            .add(theme::secondary_button("浏览…").icon(IconKind::Folder))
-                            .clicked()
-                            && let Some(path) = theme::pick_folder_dialog(Some(&self.target))
-                        {
-                            self.target = path;
-                        }
-                        if ui
-                            .add_enabled(
-                                !state.busy && !self.target.trim().is_empty(),
-                                theme::primary_button(tr("file_tools.start_scan"))
-                                    .icon(IconKind::Play),
-                            )
-                            .clicked()
-                        {
-                            self.pending_filter = None;
-                            emit(
-                                events,
-                                FileToolsAction::Analyze {
-                                    target: self.target.trim().into(),
-                                    filter: self.filter.clone(),
-                                },
-                            );
-                        }
-                        if state.busy {
-                            ui.spinner();
-                        }
-                    });
-                    if let Some(report) = &state.disk {
-                        ui.add_space(8.0);
-                        ui.horizontal_wrapped(|ui| {
-                            for (title, value) in [
-                                (
-                                    tr("file_tools.files_and_folders"),
-                                    format!("{} / {}", report.file_count, report.directory_count),
-                                ),
-                                (tr("file_tools.allocated"), self.size(report.allocated_size)),
-                                (tr("file_tools.logical"), self.size(report.logical_size)),
-                            ] {
-                                stat_pill(ui, &title, &value);
-                            }
-                        });
-                    }
-                });
-        });
-        ui.add_space(2.0);
+        let page = self.page.clone();
         let Some(report) = &state.disk else {
+            self.draw_compact_scan_bar(ui, &state, events);
+            ui.add_space(2.0);
             self.pending_filter = None;
-            theme::page_content_frame().show(ui, |ui| {
-                theme::callout(ui, Tone::Info, tr("file_tools.scan_hint"));
-            });
+            self.requested_scope = None;
+            self.draw_drives_home(ui, &state, None, events);
             return;
         };
-        let page = self.page.clone();
+        if self.show_drives {
+            self.draw_compact_scan_bar(ui, &state, events);
+            ui.add_space(2.0);
+            self.flush_pending_filter(ui, Some(report), true, events);
+            self.draw_drives_home(ui, &state, Some(&report.target), events);
+            return;
+        }
+        if page != "disk_analysis" {
+            self.draw_compact_scan_bar(ui, &state, events);
+            ui.add_space(2.0);
+            self.flush_pending_filter(ui, Some(report), true, events);
+        }
         match page.as_str() {
             "disk_analysis" => {
-                for event in theme::page_content_frame()
-                    .show(ui, |ui| self.tree.draw(ui))
-                    .inner
-                {
-                    match event {
-                        TreemapEvent::Filter(filter) => {
-                            self.filter = filter;
-                            self.pending_filter = Some(PendingDiskFilter {
-                                target: report.target.clone(),
-                                filter: self.filter.clone(),
-                                due_at: ui.input(|input| input.time)
-                                    + DISK_FILTER_DEBOUNCE.as_secs_f64(),
-                            });
+                self.draw_disk_analysis_topbar(ui, &state, report, events);
+                ui.add_space(4.0);
+                match self.view_mode {
+                    DiskViewMode::Treemap => {
+                        let treemap_events = theme::page_content_frame()
+                            .show(ui, |ui| {
+                                let status_h = 22.0;
+                                let canvas_h = (ui.available_height() - status_h - 4.0).max(180.0);
+                                let emitted = ui
+                                    .allocate_ui_with_layout(
+                                        egui::vec2(ui.available_width().max(1.0), canvas_h),
+                                        egui::Layout::top_down(egui::Align::LEFT),
+                                        |ui| self.tree.draw_canvas_only(ui),
+                                    )
+                                    .inner;
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if let Some((label, size)) = self.tree.selected_summary() {
+                                        theme::pill(ui, "●", SIZE_BAR_TEAL, WARM_ROW_SELECTED);
+                                        ui.add(
+                                            egui::Label::new(theme::strong(ui, label, 12.5))
+                                                .truncate(),
+                                        );
+                                        ui.label(theme::muted(self.size(size)));
+                                    } else {
+                                        ui.add(
+                                            egui::Label::new(theme::faint(tr(
+                                                "file_tools.tree_help",
+                                            )))
+                                            .truncate(),
+                                        );
+                                    }
+                                });
+                                emitted
+                            })
+                            .inner;
+                        for event in treemap_events {
+                            if let TreemapEvent::FileAction(action) = event {
+                                self.dispatch(action, events);
+                            }
                         }
-                        TreemapEvent::FileAction(action) => self.dispatch(action, events),
-                        _ => {}
+                    }
+                    DiskViewMode::Directory => {
+                        theme::page_content_frame().show(ui, |ui| {
+                            self.draw_directory_view(ui, events);
+                        });
                     }
                 }
             }
             "disk_top_files" => {
+                let mut current_scope = self.current_scope(report);
+                if !same_scope_path(&self.last_scope_path, &current_scope) {
+                    self.last_scope_path = current_scope.clone();
+                    self.selected_file = None;
+                }
+                let is_drilled = !same_scope_path(&current_scope, &report.target);
+                let mut resolved = self.resolve_scope(&state, report, &current_scope, events);
+                if self.draw_scope_bar(ui, &current_scope, is_drilled, resolved.as_ref()) {
+                    self.tree.set_root(report.treemap.clone());
+                    self.selected_file = None;
+                    self.requested_scope = None;
+                    current_scope = report.target.clone();
+                    self.last_scope_path = current_scope.clone();
+                    resolved = self.resolve_scope(&state, report, &current_scope, events);
+                }
+                ui.add_space(4.0);
                 theme::page_content_frame().show(ui, |ui| {
                     ui.horizontal(|ui| {
                         if ui
@@ -372,38 +1005,99 @@ impl DiskPanel {
                                 });
                         });
                 }
-                egui::ScrollArea::vertical()
-                    .id_salt("disk_top_files")
-                    .auto_shrink([false, false])
-                    .show_rows(ui, DISK_ROW_HEIGHT, report.top_files.len(), |ui, rows| {
+                let Some(scope) = resolved else {
+                    if state.error.is_none() || state.busy {
                         theme::page_content_frame().show(ui, |ui| {
-                            for index in rows {
-                                let entry = &report.top_files[index];
-                                let response = disk_file_row(
-                                    ui,
-                                    entry,
-                                    index + 1,
-                                    report.logical_size,
-                                    &self.config.display_unit,
-                                    self.selected_file.as_deref() == Some(&entry.path),
-                                );
-                                if response.clicked() || response.secondary_clicked() {
-                                    self.selected_file = Some(entry.path.clone());
-                                }
-                                if response.double_clicked() {
-                                    emit(
-                                        events,
-                                        FileToolsAction::Open {
-                                            path: entry.path.clone(),
-                                        },
-                                    );
-                                }
-                                response.context_menu(|ui| {
-                                    path_menu(ui, &entry.path, events, &mut self.confirmation)
-                                });
-                            }
+                            ui.add_space(16.0);
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(theme::muted(tr("file_tools.scope_loading")));
+                            });
                         });
+                    }
+                    return;
+                };
+                if scope.top_files.is_empty() {
+                    theme::page_content_frame().show(ui, |ui| {
+                        ui.add_space(6.0);
+                        theme::callout(ui, Tone::Info, tr("file_tools.scope_empty"));
                     });
+                    return;
+                }
+                let max_bytes = scope
+                    .top_files
+                    .iter()
+                    .map(|entry| {
+                        if self.config.show_allocated_size {
+                            entry.allocated_size
+                        } else {
+                            entry.logical_size
+                        }
+                    })
+                    .max()
+                    .unwrap_or(0);
+                let count_meta =
+                    format!("{} {}", scope.top_files.len(), tr("file_tools.item_unit"));
+                theme::page_content_frame().show(ui, |ui| {
+                    egui::Frame::new()
+                        .fill(WARM_SURFACE)
+                        .stroke(theme::stroke(1.0, WARM_DIVIDER))
+                        .corner_radius(8)
+                        .inner_margin(egui::Margin::ZERO)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            draw_size_compare_header(
+                                ui,
+                                &tr("file_tools.col_file"),
+                                Some(&count_meta),
+                                max_bytes,
+                                TOP_FILE_SIZE_COL_WIDTH,
+                            );
+                            egui::ScrollArea::vertical()
+                                .id_salt(("disk_top_files", &current_scope))
+                                .auto_shrink([false, false])
+                                .show_rows(
+                                    ui,
+                                    DISK_ROW_HEIGHT,
+                                    scope.top_files.len(),
+                                    |ui, rows| {
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                        for index in rows {
+                                            let entry = &scope.top_files[index];
+                                            let response = disk_file_row_with_mode(
+                                                ui,
+                                                entry,
+                                                index + 1,
+                                                max_bytes,
+                                                &self.config.display_unit,
+                                                self.selected_file.as_deref() == Some(&entry.path),
+                                                self.config.show_allocated_size,
+                                            );
+                                            if response.clicked() || response.secondary_clicked() {
+                                                self.selected_file = Some(entry.path.clone());
+                                            }
+                                            if response.double_clicked() {
+                                                emit(
+                                                    events,
+                                                    FileToolsAction::Open {
+                                                        path: entry.path.clone(),
+                                                    },
+                                                );
+                                            }
+                                            response.context_menu(|ui| {
+                                                path_menu(
+                                                    ui,
+                                                    &entry.path,
+                                                    events,
+                                                    &mut self.confirmation,
+                                                )
+                                            });
+                                        }
+                                    },
+                                );
+                        });
+                });
                 if let Some(path) = events[start..].iter().find_map(|event| match event {
                     SettingsEvent::FileTools(FileToolsAction::QueryLocks { path }) => {
                         Some(path.clone())
@@ -415,12 +1109,48 @@ impl DiskPanel {
                 }
             }
             _ => {
+                let mut current_scope = self.current_scope(report);
+                if !same_scope_path(&self.last_scope_path, &current_scope) {
+                    self.last_scope_path = current_scope.clone();
+                    self.selected_file = None;
+                }
+                let is_drilled = !same_scope_path(&current_scope, &report.target);
+                let mut resolved = self.resolve_scope(&state, report, &current_scope, events);
+                if self.draw_scope_bar(ui, &current_scope, is_drilled, resolved.as_ref()) {
+                    self.tree.set_root(report.treemap.clone());
+                    self.selected_file = None;
+                    self.requested_scope = None;
+                    current_scope = report.target.clone();
+                    self.last_scope_path = current_scope.clone();
+                    resolved = self.resolve_scope(&state, report, &current_scope, events);
+                }
+                ui.add_space(4.0);
+                let Some(scope) = resolved else {
+                    if state.error.is_none() || state.busy {
+                        theme::page_content_frame().show(ui, |ui| {
+                            ui.add_space(16.0);
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(theme::muted(tr("file_tools.scope_loading")));
+                            });
+                        });
+                    }
+                    return;
+                };
+                if scope.extensions.is_empty() {
+                    theme::page_content_frame().show(ui, |ui| {
+                        ui.add_space(6.0);
+                        theme::callout(ui, Tone::Info, tr("file_tools.scope_empty"));
+                    });
+                    return;
+                }
                 let total = if self.config.show_allocated_size {
-                    report.allocated_size
+                    scope.allocated_total
                 } else {
-                    report.logical_size
+                    scope.logical_total
                 };
                 egui::ScrollArea::vertical()
+                    .id_salt(("disk_extensions", &current_scope))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         theme::page_content_frame().show(ui, |ui| {
@@ -437,7 +1167,7 @@ impl DiskPanel {
                                             ))));
                                         }
                                         ui.end_row();
-                                        for entry in &report.extensions {
+                                        for entry in scope.extensions {
                                             let color = crate::treemap::disk_color(
                                                 &entry.extension,
                                                 &self.config.palette_colors,
@@ -480,7 +1210,796 @@ impl DiskPanel {
                     });
             }
         }
-        self.flush_pending_filter(ui, Some(report), self.page != "disk_analysis", events);
+        if page == "disk_analysis" {
+            self.flush_pending_filter(ui, Some(report), false, events);
+        }
+    }
+    fn draw_compact_scan_bar(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &FileToolsState,
+        events: &mut Vec<SettingsEvent>,
+    ) {
+        theme::page_content_frame().show(ui, |ui| {
+            egui::Frame::new()
+                .fill(WARM_SURFACE)
+                .stroke(theme::stroke(1.0, WARM_DIVIDER))
+                .corner_radius(8)
+                .inner_margin(egui::Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let reserve = if state.disk.is_some() { 330.0 } else { 225.0 };
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.target)
+                                .hint_text(tr("file_tools.target_hint"))
+                                .margin(egui::Margin::symmetric(10, 6))
+                                .desired_width((ui.available_width() - reserve).max(120.0)),
+                        );
+                        if ui
+                            .add(theme::secondary_button("浏览…").icon(IconKind::Folder))
+                            .clicked()
+                            && let Some(path) = theme::pick_folder_dialog(Some(&self.target))
+                        {
+                            self.target = path;
+                        }
+                        if ui
+                            .add_enabled(
+                                !state.busy && !self.target.trim().is_empty(),
+                                theme::primary_button(tr("file_tools.start_scan"))
+                                    .icon(IconKind::Play),
+                            )
+                            .clicked()
+                        {
+                            self.pending_filter = None;
+                            self.requested_scope = None;
+                            self.show_drives = false;
+                            emit(
+                                events,
+                                FileToolsAction::Analyze {
+                                    target: self.target.trim().into(),
+                                    filter: self.filter.clone(),
+                                },
+                            );
+                        }
+                        if state.disk.is_some() {
+                            let drives_button = theme::IconButton::new(
+                                if self.show_drives {
+                                    theme::ButtonKind::ChipSelected
+                                } else {
+                                    theme::ButtonKind::Secondary
+                                },
+                                tr("file_tools.drives_button"),
+                            )
+                            .icon(IconKind::Folder);
+                            if ui.add(drives_button).clicked() {
+                                self.show_drives = !self.show_drives;
+                                if self.show_drives && state.disk_drives.is_none() {
+                                    emit(events, FileToolsAction::RefreshDrives);
+                                }
+                            }
+                        }
+                        if state.busy {
+                            ui.spinner();
+                        }
+                    });
+                });
+        });
+    }
+    fn draw_disk_analysis_topbar(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &FileToolsState,
+        report: &SharedDiskReport,
+        events: &mut Vec<SettingsEvent>,
+    ) {
+        let mut nav_target: Option<usize> = None;
+        let mut go_up = false;
+        let mut next_depth = None;
+        let mut next_mode = self.view_mode;
+
+        theme::page_content_frame().show(ui, |ui| {
+            egui::Frame::new()
+                .fill(WARM_SURFACE)
+                .stroke(theme::stroke(1.0, WARM_DIVIDER))
+                .corner_radius(8)
+                .inner_margin(egui::Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let total_width = ui.available_width().max(1.0);
+                    let right_reserve = if self.view_mode == DiskViewMode::Treemap {
+                        226.0
+                    } else {
+                        144.0
+                    };
+                    let nav_width = (total_width - right_reserve - 12.).max(105.0);
+
+                    // Row 1: Current path navigation (up + breadcrumbs) + mode toggle (方格 / 目录).
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(nav_width, 28.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.set_width(nav_width);
+                                let can_up = self.tree.nav_depth() > 0;
+                                let up_btn = egui::Button::new(
+                                    RichText::new(format!("↑ {}", tr("file_tools.nav_up")))
+                                        .size(12.0)
+                                        .color(if can_up {
+                                            theme::TEXT
+                                        } else {
+                                            theme::TEXT_FAINT
+                                        }),
+                                )
+                                .fill(WARM_PANEL_BG)
+                                .stroke(theme::stroke(1.0, WARM_DIVIDER))
+                                .corner_radius(6)
+                                .min_size(egui::vec2(0.0, 24.0));
+                                if ui.add_enabled(can_up, up_btn).clicked() {
+                                    go_up = true;
+                                }
+
+                                let crumbs = self.tree.nav_breadcrumbs();
+                                let full_path = self
+                                    .tree
+                                    .current_path()
+                                    .unwrap_or(report.target.as_str())
+                                    .to_owned();
+                                let collapsed = crumbs.len() > 4;
+                                for (idx, &(depth, label)) in crumbs.iter().enumerate() {
+                                    if collapsed && idx > 0 && idx < crumbs.len() - 2 {
+                                        if idx == 1 {
+                                            ui.label(theme::faint("›"));
+                                            ui.label(theme::faint("…"))
+                                                .on_hover_text(full_path.as_str());
+                                        }
+                                        continue;
+                                    }
+                                    if idx > 0 {
+                                        ui.label(theme::faint("›"));
+                                    }
+                                    let is_last = idx + 1 == crumbs.len();
+                                    let crumb_btn = egui::Button::new(
+                                        RichText::new(
+                                            if label.chars().count()
+                                                > (nav_width / (crumbs.len().min(4) as f32 * 13.))
+                                                    .max(5.)
+                                                    as usize
+                                            {
+                                                let limit = (nav_width
+                                                    / (crumbs.len().min(4) as f32 * 13.))
+                                                    .max(5.)
+                                                    as usize;
+                                                format!(
+                                                    "{}…",
+                                                    label
+                                                        .chars()
+                                                        .take(limit - 2)
+                                                        .collect::<String>()
+                                                )
+                                            } else {
+                                                label.to_string()
+                                            },
+                                        )
+                                        .size(12.0)
+                                        .color(
+                                            if is_last {
+                                                theme::TEXT
+                                            } else {
+                                                theme::TEXT_MUTED
+                                            },
+                                        ),
+                                    )
+                                    .fill(if is_last {
+                                        WARM_ROW_SELECTED
+                                    } else {
+                                        WARM_PANEL_BG
+                                    })
+                                    .stroke(theme::stroke(
+                                        1.0,
+                                        if is_last {
+                                            WARM_SELECTED_BORDER
+                                        } else {
+                                            WARM_DIVIDER
+                                        },
+                                    ))
+                                    .corner_radius(10)
+                                    .min_size(egui::vec2(0.0, 24.0));
+                                    if ui
+                                        .add(crumb_btn)
+                                        .on_hover_text(full_path.as_str())
+                                        .clicked()
+                                        && !is_last
+                                    {
+                                        nav_target = Some(depth);
+                                    }
+                                }
+                                if ui.available_size_before_wrap().x > 154.
+                                    && let Some(current) = self.tree.current_node()
+                                {
+                                    let summary =
+                                        if self.tree.nav_depth() == 0 && self.filter.is_empty() {
+                                            format!(
+                                                "{} 个文件 · {} 个目录",
+                                                report.file_count, report.directory_count
+                                            )
+                                        } else {
+                                            format!(
+                                                "{} 项 · {}",
+                                                current.children.len(),
+                                                self.size(current.bytes)
+                                            )
+                                        };
+                                    ui.add(egui::Label::new(theme::faint(summary)).truncate())
+                                        .on_hover_text(format!(
+                                            "分析范围　{}\n实际分配　{}\n逻辑大小　{}",
+                                            report.target,
+                                            self.size(report.allocated_size),
+                                            self.size(report.logical_size)
+                                        ));
+                                }
+                            },
+                        );
+
+                        if self.view_mode == DiskViewMode::Treemap {
+                            let depth = self.tree.depth();
+                            let step = |text: &str| {
+                                egui::Button::new(RichText::new(text).size(14.).color(theme::TEXT))
+                                    .fill(WARM_PANEL_BG)
+                                    .stroke(theme::stroke(1., WARM_DIVIDER))
+                                    .min_size(egui::vec2(22., 24.))
+                            };
+                            if ui.add_enabled(depth > 1, step("−")).clicked() {
+                                next_depth = Some(depth - 1);
+                            }
+                            ui.label(
+                                RichText::new(depth.to_string())
+                                    .size(12.)
+                                    .color(theme::TEXT),
+                            )
+                            .on_hover_text(tr("analyzer.depth"));
+                            if ui.add_enabled(depth < 8, step("+")).clicked() {
+                                next_depth = Some(depth + 1);
+                            }
+                            ui.add_space(6.);
+                        }
+                        for (kind, label) in [
+                            (DiskViewMode::Treemap, "file_tools.view_treemap"),
+                            (DiskViewMode::Directory, "file_tools.view_directory"),
+                        ] {
+                            if mode_segment_button(ui, kind, &tr(label), self.view_mode == kind)
+                                .clicked()
+                            {
+                                next_mode = kind;
+                            }
+                        }
+                    });
+                    ui.add_space(5.0);
+
+                    // Row 2: Shared filter + compact target/scan/drives actions + inline summary.
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let filter_width = (total_width * 0.24).clamp(150.0, 220.0);
+                        if theme::search_field(
+                            ui,
+                            &mut self.filter,
+                            &tr("file_tools.filter"),
+                            filter_width,
+                            28.0,
+                        )
+                        .changed()
+                        {
+                            self.tree.set_filter(self.filter.clone());
+                            self.pending_filter = Some(PendingDiskFilter {
+                                target: report.target.clone(),
+                                filter: self.filter.clone(),
+                                due_at: ui.input(|input| input.time)
+                                    + DISK_FILTER_DEBOUNCE.as_secs_f64(),
+                            });
+                        }
+
+                        let target_width = (ui.available_width() - 320.0).clamp(110.0, 260.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.target)
+                                .hint_text(tr("file_tools.target_hint"))
+                                .margin(egui::Margin::symmetric(8, 5))
+                                .desired_width(target_width),
+                        );
+                        if ui
+                            .add(theme::secondary_button("浏览…").icon(IconKind::Folder))
+                            .clicked()
+                            && let Some(path) = theme::pick_folder_dialog(Some(&self.target))
+                        {
+                            self.target = path;
+                        }
+                        if ui
+                            .add_enabled(
+                                !state.busy && !self.target.trim().is_empty(),
+                                theme::primary_button(tr("file_tools.start_scan"))
+                                    .icon(IconKind::Play),
+                            )
+                            .clicked()
+                        {
+                            self.pending_filter = None;
+                            self.requested_scope = None;
+                            self.show_drives = false;
+                            emit(
+                                events,
+                                FileToolsAction::Analyze {
+                                    target: self.target.trim().into(),
+                                    filter: self.filter.clone(),
+                                },
+                            );
+                        }
+                        if ui
+                            .add(
+                                theme::secondary_button(tr("file_tools.drives_button"))
+                                    .icon(IconKind::Folder),
+                            )
+                            .clicked()
+                        {
+                            self.show_drives = true;
+                            if state.disk_drives.is_none() {
+                                emit(events, FileToolsAction::RefreshDrives);
+                            }
+                        }
+                        if state.busy {
+                            ui.spinner();
+                        }
+                    });
+                });
+        });
+
+        if go_up {
+            self.tree.navigate_up();
+            self.copied_path = None;
+        } else if let Some(depth) = nav_target {
+            self.tree.navigate_to_depth(depth);
+            self.copied_path = None;
+        }
+        if let Some(depth) = next_depth {
+            self.tree.set_depth(depth);
+        }
+        if next_mode != self.view_mode {
+            self.view_mode = next_mode;
+            if next_mode == DiskViewMode::Treemap {
+                self.tree.refresh_if_empty();
+            } else {
+                self.dir_cache.sync(&self.tree);
+            }
+        }
+    }
+    fn draw_directory_view(&mut self, ui: &mut egui::Ui, events: &mut Vec<SettingsEvent>) {
+        self.dir_cache.sync(&self.tree);
+        let available_width = ui.available_width().max(1.0);
+        let available_height = ui.available_height().max(220.0);
+        let cols = directory_column_layout(available_width);
+        let (panel_rect, _) = ui.allocate_exact_size(
+            egui::vec2(available_width, available_height),
+            egui::Sense::hover(),
+        );
+
+        let mut actions = Vec::new();
+        {
+            let Some(current) = self.tree.current_node() else {
+                return;
+            };
+            let parent = self.tree.parent_node();
+            let selected_id = self.tree.selected_id();
+            let selected_child = self.dir_cache.selected_child;
+            let selected_entry = selected_child.and_then(|idx| current.children.get(idx));
+            let unit = self.config.display_unit.as_str();
+            let copied_path = self.copied_path.as_deref();
+
+            let mut cursor_x = panel_rect.left();
+
+            if let Some(left_w) = cols.left_width {
+                let left_rect = egui::Rect::from_min_size(
+                    egui::pos2(cursor_x, panel_rect.top()),
+                    egui::vec2(left_w, panel_rect.height()),
+                );
+                cursor_x = left_rect.right() + DIR_COL_GAP;
+                ui.painter().rect(
+                    left_rect,
+                    8,
+                    WARM_PANEL_BG,
+                    theme::stroke(1.0, WARM_DIVIDER),
+                    egui::StrokeKind::Inside,
+                );
+                let inner = left_rect.shrink(1.0);
+                let mut left_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(inner)
+                        .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                );
+                left_ui.set_clip_rect(inner.intersect(ui.clip_rect()));
+                left_ui.spacing_mut().item_spacing.y = 0.0;
+
+                // Left column header.
+                let (hdr_rect, _) = left_ui.allocate_exact_size(
+                    egui::vec2(inner.width(), DIR_HEADER_HEIGHT),
+                    egui::Sense::hover(),
+                );
+                left_ui.painter().rect_filled(hdr_rect, 0, WARM_HEADER_BG);
+                left_ui.painter().line_segment(
+                    [
+                        egui::pos2(hdr_rect.left(), hdr_rect.bottom() - 0.5),
+                        egui::pos2(hdr_rect.right(), hdr_rect.bottom() - 0.5),
+                    ],
+                    theme::stroke(1.0, WARM_DIVIDER),
+                );
+                let hdr_inner = hdr_rect.shrink2(egui::vec2(10.0, 4.0));
+                let mut hdr_ui = left_ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(hdr_inner)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                hdr_ui.set_clip_rect(hdr_rect.intersect(left_ui.clip_rect()));
+                let header_title = if let Some(parent_node) = parent {
+                    node_display_name(parent_node)
+                } else {
+                    tr("file_tools.dir_subfolders")
+                };
+                let subtitle = if self.dir_cache.left_is_parent {
+                    tr("file_tools.dir_siblings")
+                } else {
+                    node_display_name(current)
+                };
+                let title_w = (hdr_inner.width()
+                    - if self.dir_cache.left_is_parent {
+                        28.0
+                    } else {
+                        0.0
+                    })
+                .max(40.0);
+                hdr_ui.allocate_ui_with_layout(
+                    egui::vec2(title_w, hdr_inner.height()),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.add(egui::Label::new(theme::strong(ui, header_title, 12.0)).truncate());
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(subtitle).size(10.5).color(theme::TEXT_FAINT),
+                            )
+                            .truncate(),
+                        );
+                    },
+                );
+                if self.dir_cache.left_is_parent {
+                    hdr_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let up_small = egui::Button::new(
+                            RichText::new("↑").size(12.0).color(theme::TEXT_MUTED),
+                        )
+                        .fill(WARM_SURFACE)
+                        .stroke(theme::stroke(1.0, WARM_DIVIDER))
+                        .corner_radius(5)
+                        .min_size(egui::vec2(22.0, 22.0));
+                        if ui
+                            .add(up_small)
+                            .on_hover_text(tr("file_tools.nav_up"))
+                            .clicked()
+                        {
+                            actions.push(DirAction::Up);
+                        }
+                    });
+                }
+
+                let left_source = parent.unwrap_or(current);
+                if self.dir_cache.left_dirs.is_empty() {
+                    left_ui.add_space(16.0);
+                    left_ui.vertical_centered(|ui| {
+                        ui.label(theme::faint(tr("file_tools.dir_no_subfolders")));
+                    });
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt(("disk_dir_left", left_source.id.as_str()))
+                        .auto_shrink([false, false])
+                        .show_rows(
+                            &mut left_ui,
+                            DIR_LEFT_ROW_HEIGHT,
+                            self.dir_cache.left_dirs.len(),
+                            |ui, range| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                for row_idx in range {
+                                    let dir_idx = self.dir_cache.left_dirs[row_idx];
+                                    let dir = &left_source.children[dir_idx];
+                                    let active =
+                                        self.dir_cache.left_is_parent && dir.id == current.id;
+                                    let response = directory_left_row(ui, dir, active, unit);
+                                    if response.clicked() {
+                                        if self.dir_cache.left_is_parent {
+                                            actions.push(DirAction::Sibling(dir_idx));
+                                        } else {
+                                            actions.push(DirAction::IntoChild(dir_idx));
+                                        }
+                                    }
+                                    response.context_menu(|ui| {
+                                        dir_context_menu(
+                                            ui,
+                                            &dir.id,
+                                            true,
+                                            None,
+                                            false,
+                                            &mut actions,
+                                        );
+                                    });
+                                }
+                            },
+                        );
+                }
+            }
+
+            // Center main table.
+            let center_rect = egui::Rect::from_min_size(
+                egui::pos2(cursor_x, panel_rect.top()),
+                egui::vec2(cols.center_width, panel_rect.height()),
+            );
+            cursor_x = center_rect.right() + DIR_COL_GAP;
+            ui.painter().rect(
+                center_rect,
+                8,
+                WARM_SURFACE,
+                theme::stroke(1.0, WARM_DIVIDER),
+                egui::StrokeKind::Inside,
+            );
+            let center_inner = center_rect.shrink(1.0);
+            let show_bottom_strip = cols.right_width.is_none() && selected_entry.is_some();
+            let bottom_strip_h = if show_bottom_strip { 32.0 } else { 0.0 };
+
+            let header_rect = egui::Rect::from_min_size(
+                center_inner.min,
+                egui::vec2(center_inner.width(), DIR_HEADER_HEIGHT),
+            );
+            let mut center_hdr_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(header_rect)
+                    .layout(egui::Layout::top_down(egui::Align::LEFT)),
+            );
+            center_hdr_ui.set_clip_rect(header_rect.intersect(ui.clip_rect()));
+            let count_meta = format!(
+                "{} {} · {} {}",
+                self.dir_cache.folder_count,
+                tr("file_tools.folder"),
+                self.dir_cache.file_count,
+                tr("file_tools.kind_file"),
+            );
+            draw_size_compare_header(
+                &mut center_hdr_ui,
+                &tr("file_tools.col_name"),
+                Some(&count_meta),
+                self.dir_cache.max_bytes,
+                DIR_SIZE_COL_WIDTH,
+            );
+
+            let list_rect = egui::Rect::from_min_max(
+                egui::pos2(center_inner.left(), header_rect.bottom()),
+                egui::pos2(center_inner.right(), center_inner.bottom() - bottom_strip_h),
+            );
+            let mut list_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(list_rect)
+                    .layout(egui::Layout::top_down(egui::Align::LEFT)),
+            );
+            list_ui.set_clip_rect(list_rect.intersect(ui.clip_rect()));
+            list_ui.spacing_mut().item_spacing.y = 0.0;
+
+            if self.dir_cache.entries.is_empty() {
+                list_ui.add_space(24.0);
+                list_ui.vertical_centered(|ui| {
+                    ui.label(theme::muted(tr("file_tools.dir_empty")));
+                });
+            } else {
+                egui::ScrollArea::vertical()
+                    .id_salt(("disk_dir_main", current.id.as_str()))
+                    .auto_shrink([false, false])
+                    .show_rows(
+                        &mut list_ui,
+                        DIR_ROW_HEIGHT,
+                        self.dir_cache.entries.len(),
+                        |ui, range| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            for row_idx in range {
+                                let child_idx = self.dir_cache.entries[row_idx];
+                                let child = &current.children[child_idx];
+                                let is_dir = !child.children.is_empty();
+                                let is_selected = selected_id == Some(child.id.as_str());
+                                let response = directory_entry_row(
+                                    ui,
+                                    child,
+                                    is_dir,
+                                    is_selected,
+                                    self.dir_cache.max_bytes,
+                                    unit,
+                                );
+                                if response.clicked() || response.secondary_clicked() {
+                                    actions.push(DirAction::Select(child_idx, child.id.clone()));
+                                }
+                                if response.double_clicked() {
+                                    if is_dir {
+                                        actions.push(DirAction::IntoChild(child_idx));
+                                    } else {
+                                        actions.push(DirAction::File(FileToolsAction::Open {
+                                            path: child.id.clone(),
+                                        }));
+                                    }
+                                }
+                                response.context_menu(|ui| {
+                                    dir_context_menu(
+                                        ui,
+                                        &child.id,
+                                        is_dir,
+                                        is_dir.then_some(child_idx),
+                                        self.dir_cache.left_is_parent,
+                                        &mut actions,
+                                    );
+                                });
+                            }
+                        },
+                    );
+            }
+
+            if show_bottom_strip
+                && let (Some(entry), Some(child_idx)) = (selected_entry, selected_child)
+            {
+                let strip_rect = egui::Rect::from_min_max(
+                    egui::pos2(center_inner.left(), list_rect.bottom()),
+                    center_inner.max,
+                );
+                ui.painter().rect_filled(strip_rect, 0, WARM_HEADER_BG);
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(strip_rect.left(), strip_rect.top() + 0.5),
+                        egui::pos2(strip_rect.right(), strip_rect.top() + 0.5),
+                    ],
+                    theme::stroke(1.0, WARM_DIVIDER),
+                );
+                let strip_inner = strip_rect.shrink2(egui::vec2(10.0, 2.0));
+                let mut strip_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(strip_inner)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                strip_ui.set_clip_rect(strip_rect.intersect(ui.clip_rect()));
+                strip_ui.spacing_mut().item_spacing.x = 6.0;
+                let is_dir = !entry.children.is_empty();
+                let info_w = (strip_inner.width() - 138.0).max(60.0);
+                strip_ui.allocate_ui_with_layout(
+                    egui::vec2(info_w, strip_inner.height()),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.add(
+                            egui::Label::new(theme::strong(ui, node_display_name(entry), 12.0))
+                                .truncate(),
+                        );
+                        ui.label(theme::muted(crate::treemap::display_bytes(
+                            entry.bytes,
+                            unit,
+                        )));
+                    },
+                );
+                strip_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(tr("file_tools.locate"))
+                                    .size(11.5)
+                                    .color(theme::TEXT_MUTED),
+                            )
+                            .fill(WARM_SURFACE)
+                            .stroke(theme::stroke(1.0, WARM_DIVIDER))
+                            .corner_radius(5),
+                        )
+                        .clicked()
+                    {
+                        actions.push(DirAction::File(FileToolsAction::Explorer {
+                            path: entry.id.clone(),
+                        }));
+                    }
+                    let primary_label = if is_dir {
+                        tr("file_tools.detail_enter")
+                    } else {
+                        tr("file_tools.open")
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(primary_label).size(11.5).color(theme::TEXT),
+                            )
+                            .fill(WARM_ROW_SELECTED)
+                            .stroke(theme::stroke(1.0, WARM_SELECTED_BORDER))
+                            .corner_radius(5),
+                        )
+                        .clicked()
+                    {
+                        if is_dir {
+                            actions.push(DirAction::IntoChild(child_idx));
+                        } else {
+                            actions.push(DirAction::File(FileToolsAction::Open {
+                                path: entry.id.clone(),
+                            }));
+                        }
+                    }
+                });
+            }
+
+            // Right optional detail panel.
+            if let Some(right_w) = cols.right_width {
+                let right_rect = egui::Rect::from_min_size(
+                    egui::pos2(cursor_x, panel_rect.top()),
+                    egui::vec2(right_w, panel_rect.height()),
+                );
+                ui.painter().rect(
+                    right_rect,
+                    8,
+                    WARM_PANEL_BG,
+                    theme::stroke(1.0, WARM_DIVIDER),
+                    egui::StrokeKind::Inside,
+                );
+                let right_inner = right_rect.shrink(1.0);
+                let mut right_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(right_inner)
+                        .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                );
+                right_ui.set_clip_rect(right_inner.intersect(ui.clip_rect()));
+                right_ui.spacing_mut().item_spacing.y = 0.0;
+
+                let (detail_target, detail_child_idx) = match (selected_entry, selected_child) {
+                    (Some(entry), Some(idx)) => (entry, Some(idx)),
+                    _ => (current, None),
+                };
+                draw_directory_detail_panel(
+                    &mut right_ui,
+                    detail_target,
+                    detail_child_idx,
+                    unit,
+                    copied_path,
+                    &mut actions,
+                );
+            }
+        }
+
+        let mut navigated = false;
+        for action in actions {
+            match action {
+                DirAction::Up => {
+                    self.tree.navigate_up();
+                    self.copied_path = None;
+                    navigated = true;
+                }
+                DirAction::IntoChild(child_idx) => {
+                    if self.tree.navigate_into_child(child_idx) {
+                        self.copied_path = None;
+                        navigated = true;
+                    }
+                }
+                DirAction::Sibling(sibling_idx) => {
+                    if self.tree.navigate_to_sibling(sibling_idx) {
+                        self.copied_path = None;
+                        navigated = true;
+                    }
+                }
+                DirAction::Select(child_idx, id) => {
+                    self.tree.set_selected(Some(id.clone()));
+                    self.dir_cache.set_selected_child(child_idx, id);
+                    self.copied_path = None;
+                }
+                DirAction::CopyPath(path) => {
+                    ui.ctx().copy_text(path.clone());
+                    self.copied_path = Some(path);
+                }
+                DirAction::File(file_action) => self.dispatch(file_action, events),
+            }
+        }
+        if navigated {
+            ui.ctx().request_repaint();
+        }
     }
     fn size(&self, value: u64) -> String {
         crate::treemap::display_bytes(value, &self.config.display_unit)
@@ -498,15 +2017,1096 @@ impl DiskPanel {
     }
 }
 
-const DISK_ROW_HEIGHT: f32 = 78.0;
+const DISK_ROW_HEIGHT: f32 = 54.0;
+const DRIVE_CARD_HEIGHT: f32 = 86.0;
 
+fn node_display_name(node: &Node) -> String {
+    if node.label.is_empty() {
+        node.id.clone()
+    } else {
+        node.label.clone()
+    }
+}
+
+fn draw_folder_wireframe_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    let l = rect.left();
+    let t = rect.top();
+    let w = rect.width();
+    let h = rect.height();
+    let stroke = theme::stroke((w * 0.085).clamp(1.2, 1.6), color);
+    let points = vec![
+        egui::pos2(l + w * 0.12, t + h * 0.24),
+        egui::pos2(l + w * 0.42, t + h * 0.24),
+        egui::pos2(l + w * 0.52, t + h * 0.35),
+        egui::pos2(l + w * 0.88, t + h * 0.35),
+        egui::pos2(l + w * 0.88, t + h * 0.80),
+        egui::pos2(l + w * 0.12, t + h * 0.80),
+    ];
+    painter.add(egui::Shape::closed_line(points, stroke));
+}
+
+fn draw_file_wireframe_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    let l = rect.left();
+    let t = rect.top();
+    let w = rect.width();
+    let h = rect.height();
+    let stroke = theme::stroke((w * 0.085).clamp(1.15, 1.5), color);
+    let outline = vec![
+        egui::pos2(l + w * 0.22, t + h * 0.14),
+        egui::pos2(l + w * 0.60, t + h * 0.14),
+        egui::pos2(l + w * 0.80, t + h * 0.34),
+        egui::pos2(l + w * 0.80, t + h * 0.86),
+        egui::pos2(l + w * 0.22, t + h * 0.86),
+    ];
+    painter.add(egui::Shape::closed_line(outline, stroke));
+    painter.line_segment(
+        [
+            egui::pos2(l + w * 0.60, t + h * 0.14),
+            egui::pos2(l + w * 0.60, t + h * 0.34),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            egui::pos2(l + w * 0.60, t + h * 0.34),
+            egui::pos2(l + w * 0.80, t + h * 0.34),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            egui::pos2(l + w * 0.34, t + h * 0.54),
+            egui::pos2(l + w * 0.68, t + h * 0.54),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            egui::pos2(l + w * 0.34, t + h * 0.68),
+            egui::pos2(l + w * 0.58, t + h * 0.68),
+        ],
+        stroke,
+    );
+}
+
+fn draw_mode_wireframe_icon(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    mode: DiskViewMode,
+    color: egui::Color32,
+) {
+    let l = rect.left();
+    let t = rect.top();
+    let w = rect.width();
+    let h = rect.height();
+    let stroke = theme::stroke(1.2, color);
+    let outer = egui::Rect::from_min_max(
+        egui::pos2(l + w * 0.12, t + h * 0.16),
+        egui::pos2(l + w * 0.88, t + h * 0.84),
+    );
+    painter.rect(
+        outer,
+        2.0,
+        egui::Color32::TRANSPARENT,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    match mode {
+        DiskViewMode::Treemap => {
+            let split_x = outer.left() + outer.width() * 0.56;
+            let split_y = outer.top() + outer.height() * 0.52;
+            painter.line_segment(
+                [
+                    egui::pos2(split_x, outer.top()),
+                    egui::pos2(split_x, outer.bottom()),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(split_x, split_y),
+                    egui::pos2(outer.right(), split_y),
+                ],
+                stroke,
+            );
+        }
+        DiskViewMode::Directory => {
+            let x1 = outer.left() + outer.width() * 0.32;
+            let x2 = outer.left() + outer.width() * 0.68;
+            painter.line_segment(
+                [egui::pos2(x1, outer.top()), egui::pos2(x1, outer.bottom())],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(x2, outer.top()), egui::pos2(x2, outer.bottom())],
+                stroke,
+            );
+        }
+    }
+}
+
+fn mode_segment_button(
+    ui: &mut egui::Ui,
+    mode: DiskViewMode,
+    label: &str,
+    selected: bool,
+) -> egui::Response {
+    let text_color = if selected {
+        theme::TEXT
+    } else {
+        theme::TEXT_MUTED
+    };
+    let font = if selected {
+        theme::bold(ui.ctx(), 12.0)
+    } else {
+        egui::FontId::proportional(12.0)
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, text_color);
+    let size = egui::vec2((galley.size().x + 30.0).max(58.0), 22.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let (fill, border) = if selected {
+            (WARM_SURFACE, WARM_SELECTED_BORDER)
+        } else if response.hovered() {
+            (WARM_ROW_HOVER, egui::Color32::TRANSPARENT)
+        } else {
+            (egui::Color32::TRANSPARENT, egui::Color32::TRANSPARENT)
+        };
+        ui.painter().rect(
+            rect,
+            5,
+            fill,
+            if border == egui::Color32::TRANSPARENT {
+                egui::Stroke::NONE
+            } else {
+                theme::stroke(1.0, border)
+            },
+            egui::StrokeKind::Inside,
+        );
+        let icon_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.left() + 13.0, rect.center().y),
+            egui::vec2(13.0, 13.0),
+        );
+        draw_mode_wireframe_icon(
+            ui.painter(),
+            icon_rect,
+            mode,
+            if selected {
+                SIZE_BAR_TEAL
+            } else {
+                theme::TEXT_MUTED
+            },
+        );
+        ui.painter().galley(
+            egui::pos2(
+                icon_rect.right() + 4.0,
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            text_color,
+        );
+    }
+    response
+}
+
+fn draw_linear_size_bar(
+    painter: &egui::Painter,
+    track: egui::Rect,
+    value: u64,
+    max_bytes: u64,
+    bar_height: f32,
+) {
+    let width = linear_bar_width(value, max_bytes, track.width());
+    if width <= 0.0 {
+        return;
+    }
+    let y = track.center().y - bar_height * 0.5;
+    let bar = egui::Rect::from_min_size(egui::pos2(track.left(), y), egui::vec2(width, bar_height));
+    painter.rect_filled(bar, bar_height * 0.5, SIZE_BAR_TEAL);
+}
+
+fn draw_size_compare_header(
+    ui: &mut egui::Ui,
+    name_title: &str,
+    name_meta: Option<&str>,
+    max_bytes: u64,
+    size_col_width: f32,
+) {
+    let available = ui.available_width().max(1.0);
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(available, DIR_HEADER_HEIGHT),
+        egui::Sense::hover(),
+    );
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let painter = ui.painter();
+    painter.rect_filled(rect, 0, WARM_HEADER_BG);
+    painter.line_segment(
+        [
+            egui::pos2(rect.left(), rect.bottom() - 0.5),
+            egui::pos2(rect.right(), rect.bottom() - 0.5),
+        ],
+        theme::stroke(1.0, WARM_DIVIDER),
+    );
+    let scroll_inset = if ui.style().spacing.scroll.floating {
+        0.0
+    } else {
+        ui.style().spacing.scroll.bar_width + ui.style().spacing.scroll.bar_inner_margin
+    };
+    let content = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + 10.0, rect.top() + 3.0),
+        egui::pos2(
+            (rect.right() - 10.0 - scroll_inset).max(rect.left() + 10.0),
+            rect.bottom() - 3.0,
+        ),
+    );
+    let cols = size_compare_columns(content, size_col_width);
+    let title_y = rect.top() + 10.5;
+
+    let name_galley = painter.layout_no_wrap(
+        name_title.to_owned(),
+        egui::FontId::proportional(11.5),
+        theme::TEXT_MUTED,
+    );
+    let name_w = name_galley.size().x;
+    painter
+        .with_clip_rect(cols.name.intersect(ui.clip_rect()))
+        .galley(
+            egui::pos2(cols.name.left(), title_y - name_galley.size().y * 0.5),
+            name_galley,
+            theme::TEXT_MUTED,
+        );
+    if let Some(meta) = name_meta
+        && cols.name.width() > name_w + 56.0
+    {
+        let meta_clip = egui::Rect::from_min_max(
+            egui::pos2(cols.name.left() + name_w + 8.0, cols.name.top()),
+            cols.name.max,
+        );
+        painter
+            .with_clip_rect(meta_clip.intersect(ui.clip_rect()))
+            .text(
+                egui::pos2(cols.name.left() + name_w + 8.0, title_y),
+                egui::Align2::LEFT_CENTER,
+                meta,
+                egui::FontId::proportional(10.5),
+                theme::TEXT_FAINT,
+            );
+    }
+
+    if cols.bar.width() >= 24.0 {
+        let bar_painter = painter.with_clip_rect(
+            cols.bar
+                .expand2(egui::vec2(2.0, 0.0))
+                .intersect(ui.clip_rect()),
+        );
+        bar_painter.text(
+            egui::pos2(cols.bar.left(), title_y),
+            egui::Align2::LEFT_CENTER,
+            tr("file_tools.col_size_compare"),
+            egui::FontId::proportional(11.5),
+            theme::TEXT_MUTED,
+        );
+        let ruler_y = rect.bottom() - 5.0;
+        let tick_stroke = theme::stroke(1.0, SIZE_RULER_TICK);
+        bar_painter.line_segment(
+            [
+                egui::pos2(cols.bar.left(), ruler_y),
+                egui::pos2(cols.bar.right(), ruler_y),
+            ],
+            tick_stroke,
+        );
+        bar_painter.line_segment(
+            [
+                egui::pos2(cols.bar.left() + 0.5, ruler_y - 3.0),
+                egui::pos2(cols.bar.left() + 0.5, ruler_y),
+            ],
+            tick_stroke,
+        );
+        bar_painter.line_segment(
+            [
+                egui::pos2(cols.bar.right() - 0.5, ruler_y - 3.0),
+                egui::pos2(cols.bar.right() - 0.5, ruler_y),
+            ],
+            tick_stroke,
+        );
+        let tick_font = egui::FontId::proportional(9.5);
+        if cols.bar.width() >= 64.0 {
+            bar_painter.text(
+                egui::pos2(cols.bar.left() + 2.0, ruler_y - 2.0),
+                egui::Align2::LEFT_BOTTOM,
+                "0",
+                tick_font.clone(),
+                theme::TEXT_FAINT,
+            );
+        }
+        bar_painter.text(
+            egui::pos2(cols.bar.right() - 2.0, ruler_y - 2.0),
+            egui::Align2::RIGHT_BOTTOM,
+            format_gib_ruler_tick(max_bytes),
+            tick_font.clone(),
+            theme::TEXT_FAINT,
+        );
+        if cols.bar.width() >= 160.0 && max_bytes > 0 {
+            let mid_x = cols.bar.center().x;
+            bar_painter.line_segment(
+                [egui::pos2(mid_x, ruler_y - 2.5), egui::pos2(mid_x, ruler_y)],
+                tick_stroke,
+            );
+            bar_painter.text(
+                egui::pos2(mid_x, ruler_y - 2.0),
+                egui::Align2::CENTER_BOTTOM,
+                format_gib_ruler_tick(max_bytes / 2),
+                tick_font,
+                theme::TEXT_FAINT,
+            );
+        }
+    }
+
+    painter
+        .with_clip_rect(cols.size.intersect(ui.clip_rect()))
+        .text(
+            egui::pos2(cols.size.right(), title_y),
+            egui::Align2::RIGHT_CENTER,
+            tr("file_tools.col_size"),
+            egui::FontId::proportional(11.5),
+            theme::TEXT_MUTED,
+        );
+}
+
+fn directory_left_row(ui: &mut egui::Ui, node: &Node, active: bool, unit: &str) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width().max(1.0), DIR_LEFT_ROW_HEIGHT),
+        egui::Sense::click(),
+    );
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let painter = ui.painter();
+    let fill = if active {
+        WARM_ROW_SELECTED
+    } else if response.hovered() {
+        WARM_ROW_HOVER
+    } else {
+        WARM_PANEL_BG
+    };
+    painter.rect_filled(rect, 0, fill);
+    if active {
+        painter.rect_filled(
+            egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height())),
+            0,
+            SIZE_BAR_TEAL,
+        );
+    }
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 18.0, rect.center().y),
+        egui::vec2(15.0, 15.0),
+    );
+    draw_folder_wireframe_icon(
+        painter,
+        icon_rect,
+        if active {
+            SIZE_BAR_TEAL
+        } else {
+            FOLDER_LINE_COLOR
+        },
+    );
+    let size_text = crate::treemap::display_bytes(node.bytes, unit);
+    let size_rect = painter.text(
+        egui::pos2(rect.right() - 8.0, rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        size_text,
+        egui::FontId::proportional(11.0),
+        theme::TEXT_FAINT,
+    );
+    let text_left = icon_rect.right() + 6.0;
+    let text_width = (size_rect.left() - 6.0 - text_left).max(20.0);
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        node_display_name(node),
+        if active {
+            theme::bold(ui.ctx(), 12.5)
+        } else {
+            egui::FontId::proportional(12.5)
+        },
+        if active {
+            theme::TEXT
+        } else {
+            theme::TEXT_MUTED
+        },
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(text_width);
+    let galley = ui.fonts(|fonts| fonts.layout_job(job));
+    let clip = egui::Rect::from_min_max(
+        egui::pos2(text_left, rect.top()),
+        egui::pos2(text_left + text_width, rect.bottom()),
+    );
+    painter
+        .with_clip_rect(clip.intersect(ui.clip_rect()))
+        .galley(
+            egui::pos2(text_left, rect.center().y - galley.size().y * 0.5),
+            galley,
+            theme::TEXT,
+        );
+    response.on_hover_text(format!(
+        "{}\n{}",
+        node.id,
+        crate::treemap::display_bytes(node.bytes, unit),
+    ))
+}
+
+fn directory_entry_row(
+    ui: &mut egui::Ui,
+    node: &Node,
+    is_dir: bool,
+    selected: bool,
+    max_bytes: u64,
+    unit: &str,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width().max(1.0), DIR_ROW_HEIGHT),
+        egui::Sense::click(),
+    );
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let painter = ui.painter();
+    let fill = if selected {
+        WARM_ROW_SELECTED
+    } else if response.hovered() {
+        WARM_ROW_HOVER
+    } else {
+        WARM_SURFACE
+    };
+    painter.rect_filled(rect, 0, fill);
+    painter.line_segment(
+        [
+            egui::pos2(rect.left(), rect.bottom() - 0.5),
+            egui::pos2(rect.right(), rect.bottom() - 0.5),
+        ],
+        theme::stroke(1.0, WARM_DIVIDER),
+    );
+    if selected {
+        painter.rect_filled(
+            egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height())),
+            0,
+            SIZE_BAR_TEAL,
+        );
+    }
+
+    let content = rect.shrink2(egui::vec2(10.0, 4.0));
+    let cols = size_compare_columns(content, DIR_SIZE_COL_WIDTH);
+
+    if cols.bar.width() > 4.0 {
+        draw_linear_size_bar(painter, cols.bar, node.bytes, max_bytes, 6.0);
+    }
+
+    let size_text = crate::treemap::display_bytes(node.bytes, unit);
+    painter
+        .with_clip_rect(cols.size.intersect(ui.clip_rect()))
+        .text(
+            egui::pos2(cols.size.right(), rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            size_text.clone(),
+            egui::FontId::proportional(12.5),
+            theme::TEXT,
+        );
+
+    if cols.name.width() > 8.0 {
+        let icon_rect = egui::Rect::from_center_size(
+            egui::pos2(cols.name.left() + 9.0, rect.center().y),
+            egui::vec2(16.0, 16.0),
+        );
+        if is_dir {
+            draw_folder_wireframe_icon(
+                painter,
+                icon_rect,
+                if selected {
+                    SIZE_BAR_TEAL
+                } else {
+                    FOLDER_LINE_COLOR
+                },
+            );
+        } else {
+            draw_file_wireframe_icon(
+                painter,
+                icon_rect,
+                if selected {
+                    SIZE_BAR_TEAL
+                } else {
+                    FILE_LINE_COLOR
+                },
+            );
+        }
+
+        let text_left = icon_rect.right() + 7.0;
+        let mut right_edge = cols.name.right();
+        if is_dir && cols.name.width() >= 190.0 {
+            let count_text = format!("{} {}", node.children.len(), tr("file_tools.item_unit"));
+            let count_rect = painter
+                .with_clip_rect(cols.name.intersect(ui.clip_rect()))
+                .text(
+                    egui::pos2(cols.name.right(), rect.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    count_text,
+                    egui::FontId::proportional(10.5),
+                    theme::TEXT_FAINT,
+                );
+            right_edge = (count_rect.left() - 6.0).max(text_left);
+        }
+        let text_w = (right_edge - text_left).max(16.0);
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            node_display_name(node),
+            if is_dir || selected {
+                theme::bold(ui.ctx(), 13.0)
+            } else {
+                egui::FontId::proportional(13.0)
+            },
+            theme::TEXT,
+        );
+        job.wrap = egui::text::TextWrapping::truncate_at_width(text_w);
+        let galley = ui.fonts(|fonts| fonts.layout_job(job));
+        let clip = egui::Rect::from_min_max(
+            egui::pos2(text_left, cols.name.top()),
+            egui::pos2(text_left + text_w, cols.name.bottom()),
+        );
+        painter
+            .with_clip_rect(clip.intersect(ui.clip_rect()))
+            .galley(
+                egui::pos2(text_left, rect.center().y - galley.size().y * 0.5),
+                galley,
+                theme::TEXT,
+            );
+    }
+
+    response.on_hover_text(format!("{}\n{size_text}", node.id))
+}
+
+fn dir_context_menu(
+    ui: &mut egui::Ui,
+    path: &str,
+    is_dir: bool,
+    enter_child_idx: Option<usize>,
+    can_go_up: bool,
+    actions: &mut Vec<DirAction>,
+) {
+    if is_dir {
+        if let Some(child_idx) = enter_child_idx
+            && ui.button(tr("file_tools.detail_enter")).clicked()
+        {
+            actions.push(DirAction::IntoChild(child_idx));
+            ui.close_menu();
+        }
+    } else if ui.button(tr("file_tools.open")).clicked() {
+        actions.push(DirAction::File(FileToolsAction::Open {
+            path: path.to_owned(),
+        }));
+        ui.close_menu();
+    }
+    for (key, action) in [
+        (
+            "explorer",
+            FileToolsAction::Explorer {
+                path: path.to_owned(),
+            },
+        ),
+        (
+            "terminal",
+            FileToolsAction::Terminal {
+                path: path.to_owned(),
+            },
+        ),
+        (
+            "query_locks",
+            FileToolsAction::QueryLocks {
+                path: path.to_owned(),
+            },
+        ),
+        (
+            "recycle",
+            FileToolsAction::Recycle {
+                path: path.to_owned(),
+            },
+        ),
+    ] {
+        if ui.button(tr(&format!("file_tools.{key}"))).clicked() {
+            actions.push(DirAction::File(action));
+            ui.close_menu();
+        }
+    }
+    if can_go_up {
+        ui.separator();
+        if ui.button(tr("file_tools.nav_up")).clicked() {
+            actions.push(DirAction::Up);
+            ui.close_menu();
+        }
+    }
+}
+
+fn draw_directory_detail_panel(
+    ui: &mut egui::Ui,
+    node: &Node,
+    selected_child_idx: Option<usize>,
+    unit: &str,
+    copied_path: Option<&str>,
+    actions: &mut Vec<DirAction>,
+) {
+    let is_dir = !node.children.is_empty();
+    let is_selected_child = selected_child_idx.is_some();
+    let header_title = if is_selected_child {
+        tr("file_tools.detail_title")
+    } else {
+        tr("file_tools.detail_current_dir")
+    };
+
+    let (hdr_rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width().max(1.0), DIR_HEADER_HEIGHT),
+        egui::Sense::hover(),
+    );
+    ui.painter().rect_filled(hdr_rect, 0, WARM_HEADER_BG);
+    ui.painter().line_segment(
+        [
+            egui::pos2(hdr_rect.left(), hdr_rect.bottom() - 0.5),
+            egui::pos2(hdr_rect.right(), hdr_rect.bottom() - 0.5),
+        ],
+        theme::stroke(1.0, WARM_DIVIDER),
+    );
+    ui.painter().text(
+        egui::pos2(hdr_rect.left() + 12.0, hdr_rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        header_title,
+        egui::FontId::proportional(12.0),
+        theme::TEXT_MUTED,
+    );
+
+    let ext = (!is_dir)
+        .then(|| {
+            std::path::Path::new(&node.id)
+                .extension()
+                .and_then(|value| value.to_str())
+                .filter(|value| !value.is_empty())
+                .map(str::to_uppercase)
+        })
+        .flatten();
+    let kind_text = if is_dir {
+        tr("file_tools.folder")
+    } else if let Some(ext) = ext {
+        format!("{} · {ext}", tr("file_tools.kind_file"))
+    } else {
+        tr("file_tools.kind_file")
+    };
+    let size_text = crate::treemap::display_bytes(node.bytes, unit);
+
+    egui::ScrollArea::vertical()
+        .id_salt(("disk_dir_detail", node.id.as_str()))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            egui::Frame::new()
+                .inner_margin(egui::Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 10.0;
+
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        let (icon_box, _) =
+                            ui.allocate_exact_size(egui::vec2(38.0, 38.0), egui::Sense::hover());
+                        if ui.is_rect_visible(icon_box) {
+                            ui.painter().rect(
+                                icon_box,
+                                8,
+                                WARM_SURFACE,
+                                theme::stroke(1.0, WARM_DIVIDER),
+                                egui::StrokeKind::Inside,
+                            );
+                            let icon_inner = egui::Rect::from_center_size(
+                                icon_box.center(),
+                                egui::vec2(20.0, 20.0),
+                            );
+                            if is_dir {
+                                draw_folder_wireframe_icon(ui.painter(), icon_inner, SIZE_BAR_TEAL);
+                            } else {
+                                draw_file_wireframe_icon(ui.painter(), icon_inner, FILE_LINE_COLOR);
+                            }
+                        }
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 3.0;
+                            let name = node_display_name(node);
+                            ui.add(egui::Label::new(theme::strong(ui, &name, 13.5)).wrap())
+                                .on_hover_text(&name);
+                            theme::pill(ui, &kind_text, theme::TEXT_MUTED, WARM_SURFACE);
+                        });
+                    });
+
+                    egui::Frame::new()
+                        .fill(WARM_SURFACE)
+                        .stroke(theme::stroke(1.0, WARM_DIVIDER))
+                        .corner_radius(8)
+                        .inner_margin(egui::Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 7.0;
+                            detail_kv(ui, &tr("file_tools.detail_size"), &size_text);
+                            detail_kv(ui, &tr("file_tools.detail_kind"), &kind_text);
+                            if is_dir {
+                                detail_kv(
+                                    ui,
+                                    &tr("file_tools.detail_children"),
+                                    &format!(
+                                        "{} {}",
+                                        node.children.len(),
+                                        tr("file_tools.item_unit")
+                                    ),
+                                );
+                            }
+                            detail_block(ui, &tr("file_tools.path"), &node.id);
+                        });
+
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    let full_w = ui.available_width();
+                    if let Some(child_idx) = selected_child_idx.filter(|_| is_dir) {
+                        if ui
+                            .add(
+                                theme::primary_button(tr("file_tools.detail_enter"))
+                                    .icon(IconKind::Folder)
+                                    .min_size(egui::vec2(full_w, 30.0)),
+                            )
+                            .clicked()
+                        {
+                            actions.push(DirAction::IntoChild(child_idx));
+                        }
+                    } else if !is_dir
+                        && ui
+                            .add(
+                                theme::primary_button(tr("file_tools.open"))
+                                    .icon(IconKind::Play)
+                                    .min_size(egui::vec2(full_w, 30.0)),
+                            )
+                            .clicked()
+                    {
+                        actions.push(DirAction::File(FileToolsAction::Open {
+                            path: node.id.clone(),
+                        }));
+                    }
+
+                    if ui
+                        .add(
+                            theme::secondary_button(tr("file_tools.explorer"))
+                                .icon(IconKind::Folder)
+                                .min_size(egui::vec2(full_w, 28.0)),
+                        )
+                        .clicked()
+                    {
+                        actions.push(DirAction::File(FileToolsAction::Explorer {
+                            path: node.id.clone(),
+                        }));
+                    }
+                    if ui
+                        .add(
+                            theme::secondary_button(tr("file_tools.terminal"))
+                                .icon(IconKind::Terminal)
+                                .min_size(egui::vec2(full_w, 28.0)),
+                        )
+                        .clicked()
+                    {
+                        actions.push(DirAction::File(FileToolsAction::Terminal {
+                            path: node.id.clone(),
+                        }));
+                    }
+                    if ui
+                        .add(
+                            theme::secondary_button(tr("file_tools.query_locks"))
+                                .icon(IconKind::Unlock)
+                                .min_size(egui::vec2(full_w, 28.0)),
+                        )
+                        .clicked()
+                    {
+                        actions.push(DirAction::File(FileToolsAction::QueryLocks {
+                            path: node.id.clone(),
+                        }));
+                    }
+                    let copied = copied_path == Some(node.id.as_str());
+                    if ui
+                        .add(
+                            theme::secondary_button(if copied {
+                                tr("file_tools.detail_copied_path")
+                            } else {
+                                tr("file_tools.detail_copy_path")
+                            })
+                            .icon(if copied {
+                                IconKind::Check
+                            } else {
+                                IconKind::Copy
+                            })
+                            .min_size(egui::vec2(full_w, 28.0)),
+                        )
+                        .clicked()
+                    {
+                        actions.push(DirAction::CopyPath(node.id.clone()));
+                    }
+                    if is_selected_child
+                        && ui
+                            .add(
+                                theme::danger_button(tr("file_tools.recycle"))
+                                    .min_size(egui::vec2(full_w, 28.0)),
+                            )
+                            .clicked()
+                    {
+                        actions.push(DirAction::File(FileToolsAction::Recycle {
+                            path: node.id.clone(),
+                        }));
+                    }
+                });
+        });
+}
+
+fn draw_drive_line_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    let w = rect.width();
+    let h = rect.height();
+    let l = rect.left();
+    let t = rect.top();
+    let stroke = theme::stroke((w * 0.075).clamp(1.25, 1.8), color);
+    let front = egui::Rect::from_min_max(
+        egui::pos2(l + w * 0.12, t + h * 0.56),
+        egui::pos2(l + w * 0.88, t + h * 0.84),
+    );
+    painter.rect(
+        front,
+        2.5,
+        egui::Color32::TRANSPARENT,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    let top_left = egui::pos2(l + w * 0.22, t + h * 0.22);
+    let top_right = egui::pos2(l + w * 0.78, t + h * 0.22);
+    let mid_left = egui::pos2(l + w * 0.13, t + h * 0.57);
+    let mid_right = egui::pos2(l + w * 0.87, t + h * 0.57);
+    painter.line_segment([mid_left, top_left], stroke);
+    painter.line_segment([top_left, top_right], stroke);
+    painter.line_segment([top_right, mid_right], stroke);
+    let slot_y = front.center().y;
+    painter.line_segment(
+        [
+            egui::pos2(l + w * 0.24, slot_y),
+            egui::pos2(l + w * 0.54, slot_y),
+        ],
+        stroke,
+    );
+    painter.circle_filled(
+        egui::pos2(l + w * 0.75, slot_y),
+        (w * 0.065).clamp(1.3, 2.2),
+        color,
+    );
+}
+
+fn drive_card(
+    ui: &mut egui::Ui,
+    drive: &LocalDrive,
+    width: f32,
+    unit: &str,
+    active: bool,
+    enabled: bool,
+) -> egui::Response {
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, DRIVE_CARD_HEIGHT), sense);
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let hovered = enabled && response.hovered();
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let (fill, border) = if active {
+        (theme::ACCENT_SOFT, theme::ACCENT_BORDER)
+    } else if hovered {
+        (theme::CARD_HOVER, theme::CONTROL_HOVER_BORDER)
+    } else {
+        (theme::CARD, theme::CARD_BORDER)
+    };
+    ui.painter().rect(
+        rect,
+        10,
+        fill,
+        theme::stroke(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+
+    let content = rect.shrink2(egui::vec2(12.0, 11.0));
+    let icon_box = egui::Rect::from_min_size(
+        egui::pos2(content.left(), content.center().y - 19.0),
+        egui::vec2(38.0, 38.0),
+    );
+    ui.painter().rect(
+        icon_box,
+        8,
+        if active { theme::BG } else { theme::NAV_BG },
+        theme::stroke(1.0, theme::CARD_BORDER),
+        egui::StrokeKind::Inside,
+    );
+    draw_drive_line_icon(
+        ui.painter(),
+        egui::Rect::from_center_size(icon_box.center(), egui::vec2(22.0, 22.0)),
+        if active || hovered {
+            theme::ACCENT
+        } else {
+            theme::TEXT_MUTED
+        },
+    );
+
+    let ratio = drive.used_ratio();
+    let pct = (ratio * 100.0).round() as u32;
+    let bar_color = if ratio >= 0.90 {
+        theme::DANGER
+    } else if ratio >= 0.80 {
+        theme::WARNING
+    } else {
+        theme::ACCENT
+    };
+    let title = if drive.label.is_empty() {
+        format!("{} ({}:)", tr("file_tools.local_disk"), drive.letter)
+    } else {
+        format!("{} ({}:)", drive.label, drive.letter)
+    };
+    let free_text = crate::treemap::display_bytes(drive.free_bytes, unit);
+    let total_text = crate::treemap::display_bytes(drive.total_bytes, unit);
+    let used_text = crate::treemap::display_bytes(drive.used_bytes(), unit);
+    let space_text = tr("file_tools.drive_space")
+        .replace("{free}", &free_text)
+        .replace("{total}", &total_text);
+    let pct_text = format!("{pct}%");
+
+    let body = egui::Rect::from_min_max(
+        egui::pos2(
+            (icon_box.right() + 12.0).min(content.right()),
+            content.top(),
+        ),
+        content.max,
+    );
+    if body.width() > 8.0 {
+        let mut right = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(body)
+                .layout(egui::Layout::top_down(egui::Align::LEFT)),
+        );
+        // Text is part of the card's hit target, not an independent selection.
+        right.style_mut().interaction.selectable_labels = false;
+        right.set_clip_rect(body.intersect(ui.clip_rect()));
+        right.spacing_mut().item_spacing.y = 7.0;
+
+        let (header_rect, _) =
+            right.allocate_exact_size(egui::vec2(body.width(), 20.0), egui::Sense::hover());
+        let pct_color = if ratio >= 0.90 {
+            theme::DANGER
+        } else if ratio >= 0.80 {
+            theme::WARNING
+        } else {
+            theme::TEXT_MUTED
+        };
+        let badge_reserve = if active { 96.0 } else { 42.0 };
+        let title_rect = egui::Rect::from_min_max(
+            header_rect.min,
+            egui::pos2(
+                (header_rect.right() - badge_reserve).max(header_rect.left()),
+                header_rect.bottom(),
+            ),
+        );
+        let mut title_ui = right.new_child(
+            egui::UiBuilder::new()
+                .max_rect(title_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        title_ui.set_clip_rect(title_rect.intersect(right.clip_rect()));
+        title_ui.add(egui::Label::new(theme::strong(&title_ui, title.as_str(), 13.5)).truncate());
+
+        let meta_rect = egui::Rect::from_min_max(
+            egui::pos2(title_rect.right(), header_rect.top()),
+            header_rect.max,
+        );
+        let mut meta_ui = right.new_child(
+            egui::UiBuilder::new()
+                .max_rect(meta_rect)
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+        );
+        meta_ui.set_clip_rect(meta_rect.intersect(right.clip_rect()));
+        meta_ui.spacing_mut().item_spacing.x = 6.0;
+        meta_ui.label(RichText::new(pct_text).size(12.0).color(pct_color));
+        if active {
+            theme::pill(
+                &mut meta_ui,
+                tr("file_tools.drive_active"),
+                theme::ACCENT_LIGHT,
+                theme::BG,
+            );
+        }
+
+        let (bar_rect, _) =
+            right.allocate_exact_size(egui::vec2(body.width(), 7.0), egui::Sense::hover());
+        right.painter().rect(
+            bar_rect,
+            3.5,
+            theme::CONTROL,
+            theme::stroke(1.0, theme::CARD_BORDER),
+            egui::StrokeKind::Inside,
+        );
+        let filled_width = if drive.used_bytes() == 0 {
+            0.0
+        } else {
+            (bar_rect.width() * ratio).clamp(3.0_f32.min(bar_rect.width()), bar_rect.width())
+        };
+        if filled_width > 0.0 {
+            let filled = egui::Rect::from_min_size(
+                bar_rect.min,
+                egui::vec2(filled_width, bar_rect.height()),
+            );
+            right.painter().rect_filled(filled, 3.5, bar_color);
+        }
+
+        right.add(egui::Label::new(theme::muted(space_text.as_str())).truncate());
+    }
+
+    response.on_hover_text(format!(
+        "{title} · {}\n{} · {used_text} / {total_text} ({space_text})\n{}",
+        drive.root,
+        tr("file_tools.drive_used_pct").replace("{pct}", &pct.to_string()),
+        tr("file_tools.drive_click_hint"),
+    ))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn disk_file_row(
     ui: &mut egui::Ui,
     entry: &DiskEntry,
     rank: usize,
-    total: u64,
+    max_bytes: u64,
     unit: &str,
     selected: bool,
+) -> egui::Response {
+    disk_file_row_with_mode(ui, entry, rank, max_bytes, unit, selected, false)
+}
+
+fn disk_file_row_with_mode(
+    ui: &mut egui::Ui,
+    entry: &DiskEntry,
+    rank: usize,
+    max_bytes: u64,
+    unit: &str,
+    selected: bool,
+    show_allocated: bool,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), DISK_ROW_HEIGHT),
@@ -515,75 +3115,87 @@ fn disk_file_row(
     if !ui.is_rect_visible(rect) {
         return response;
     }
-    ui.painter().rect(
-        rect,
-        8,
-        if selected {
-            theme::ACCENT_SOFT
-        } else if response.hovered() {
-            theme::NAV_HOVER
-        } else {
-            theme::CARD
-        },
-        theme::stroke(
-            1.0,
-            if selected {
-                theme::CONTROL_HOVER_BORDER
-            } else {
-                theme::CARD_BORDER
-            },
-        ),
-        egui::StrokeKind::Inside,
+    let fill = if selected {
+        WARM_ROW_SELECTED
+    } else if response.hovered() {
+        WARM_ROW_HOVER
+    } else {
+        WARM_SURFACE
+    };
+    ui.painter().rect_filled(rect, 0, fill);
+    ui.painter().line_segment(
+        [
+            egui::pos2(rect.left(), rect.bottom() - 0.5),
+            egui::pos2(rect.right(), rect.bottom() - 0.5),
+        ],
+        theme::stroke(1.0, WARM_DIVIDER),
     );
+    if selected {
+        ui.painter().rect_filled(
+            egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height())),
+            0,
+            SIZE_BAR_TEAL,
+        );
+    }
+
     let logical = crate::treemap::display_bytes(entry.logical_size, unit);
     let allocated = crate::treemap::display_bytes(entry.allocated_size, unit);
-    let content = rect.shrink2(egui::vec2(12.0, 8.0));
-    // Reserve the size column before allocating any space to untrusted-length paths.
-    let sizes = egui::Rect::from_min_max(
-        egui::pos2((content.right() - 200.0).max(content.left()), content.top()),
-        content.max,
-    );
+    let (primary_size, secondary_size, compare_value) = if show_allocated {
+        (
+            allocated.as_str(),
+            format!("逻辑: {logical}"),
+            entry.allocated_size,
+        )
+    } else {
+        (
+            logical.as_str(),
+            format!("分配: {allocated}"),
+            entry.logical_size,
+        )
+    };
+    let content = rect.shrink2(egui::vec2(10.0, 6.0));
+    let cols = size_compare_columns(content, TOP_FILE_SIZE_COL_WIDTH);
+
+    if cols.bar.width() > 4.0 {
+        draw_linear_size_bar(ui.painter(), cols.bar, compare_value, max_bytes, 7.0);
+    }
+
     let mut right = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(sizes)
+            .max_rect(cols.size)
             .layout(egui::Layout::top_down(egui::Align::RIGHT)),
     );
-    right.set_clip_rect(sizes.intersect(ui.clip_rect()));
+    right.set_clip_rect(cols.size.intersect(ui.clip_rect()));
     right.spacing_mut().item_spacing.y = 2.0;
+    right.add(egui::Label::new(theme::strong(ui, primary_size, 13.5)).truncate());
     right.add(
-        egui::Label::new(theme::strong(ui, &logical, 17.0).color(theme::ACCENT_LIGHT)).truncate(),
+        egui::Label::new(
+            RichText::new(secondary_size)
+                .size(11.0)
+                .color(theme::TEXT_MUTED),
+        )
+        .truncate(),
     );
-    right.add(egui::Label::new(theme::muted(format!("分配: {allocated}"))).truncate());
-    theme::pill(
-        &mut right,
-        format!(
-            "{:.1}%",
-            entry.logical_size as f64 * 100.0 / total.max(1) as f64
-        ),
-        theme::ACCENT_LIGHT,
-        theme::ACCENT_SOFT,
-    );
-    let text = egui::Rect::from_min_max(
-        content.min,
-        egui::pos2((sizes.left() - 12.0).max(content.left()), content.bottom()),
-    );
-    if text.width() > 0.0 {
+
+    if cols.name.width() > 4.0 {
         let mut left = ui.new_child(
             egui::UiBuilder::new()
-                .max_rect(text)
+                .max_rect(cols.name)
                 .layout(egui::Layout::top_down(egui::Align::LEFT)),
         );
-        left.set_clip_rect(text.intersect(ui.clip_rect()));
-        left.spacing_mut().item_spacing.y = 6.0;
+        left.set_clip_rect(cols.name.intersect(ui.clip_rect()));
+        left.spacing_mut().item_spacing.y = 3.0;
         left.add(
-            egui::Label::new(theme::strong(ui, format!("#{rank}  {}", entry.name), 14.0))
+            egui::Label::new(theme::strong(ui, format!("#{rank}  {}", entry.name), 13.5))
                 .truncate(),
         );
         let folder = std::path::Path::new(&entry.path)
             .parent()
             .unwrap_or_else(|| std::path::Path::new(&entry.path))
             .to_string_lossy();
-        left.add(egui::Label::new(theme::muted(folder)).truncate());
+        left.add(
+            egui::Label::new(RichText::new(folder).size(11.5).color(theme::TEXT_MUTED)).truncate(),
+        );
     }
     response.on_hover_text(format!(
         "{}\n{}: {logical}\n{}: {allocated}",
@@ -591,21 +3203,6 @@ fn disk_file_row(
         tr("file_tools.logical"),
         tr("file_tools.allocated"),
     ))
-}
-
-fn stat_pill(ui: &mut egui::Ui, title: &str, value: &str) {
-    egui::Frame::new()
-        .fill(theme::NAV_BG)
-        .stroke(theme::stroke(1.0, theme::CARD_BORDER))
-        .corner_radius(14)
-        .inner_margin(egui::Margin::symmetric(10, 4))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                ui.label(theme::faint(title));
-                ui.label(theme::strong(ui, value, 12.5));
-            });
-        });
 }
 
 fn lock_toolbar(
@@ -2258,7 +4855,7 @@ mod tests {
                 },
             );
             assert!(row_rect.right() <= width);
-            for label in ["4.0 GiB", "分配: 4.0 GiB", "50.0%"] {
+            for label in ["4.0 GiB", "分配: 4.0 GiB"] {
                 let (clip, text) = output
                     .shapes
                     .iter()
@@ -2268,7 +4865,7 @@ mod tests {
                         };
                         (text.galley.text() == label).then_some((shape.clip_rect, text))
                     })
-                    .expect("size and share labels must remain visible");
+                    .expect("size labels must remain visible");
                 let bounds = text.galley.rect.translate(text.pos.to_vec2());
                 assert!(
                     row_rect.contains_rect(bounds),
@@ -2276,6 +4873,10 @@ mod tests {
                 );
                 assert!(clip.contains_rect(bounds), "{width}: {label} was clipped");
             }
+            assert!(
+                !output_contains_text(&output, "%"),
+                "{width}: top file row must not show percentages"
+            );
             for shape in &output.shapes {
                 if let egui::Shape::Text(text) = &shape.shape {
                     assert!(
@@ -2804,5 +5405,519 @@ mod tests {
         let (events, _) = run_disk_frame(&context, &mut panel, 0.50, Vec::new());
         assert!(events.is_empty());
         assert!(panel.pending_filter.is_none());
+    }
+
+    #[test]
+    fn drilled_top_files_and_extensions_hide_stale_root_emit_scope_once_and_return_to_root() {
+        let root_tree = Arc::new(Node {
+            id: r"C:\work".into(),
+            label: "work".into(),
+            bytes: 12_288,
+            children: vec![
+                Node {
+                    id: r"C:\work\root-huge.iso".into(),
+                    label: "root-huge.iso".into(),
+                    bytes: 8_192,
+                    children: Vec::new(),
+                },
+                Node {
+                    id: r"C:\work\sub".into(),
+                    label: "sub".into(),
+                    bytes: 4_096,
+                    children: vec![Node {
+                        id: r"C:\work\sub\clip.mp4".into(),
+                        label: "clip.mp4".into(),
+                        bytes: 4_096,
+                        children: Vec::new(),
+                    }],
+                },
+            ],
+        });
+        let report = SharedDiskReport {
+            target: r"C:\work".into(),
+            treemap: root_tree,
+            top_files: vec![DiskEntry {
+                path: r"C:\work\root-huge.iso".into(),
+                name: "root-huge.iso".into(),
+                logical_size: 8_192,
+                allocated_size: 8_192,
+                is_directory: false,
+                file_ref_number: 1,
+                volume_serial: 1,
+            }],
+            extensions: vec![ExtensionStat {
+                extension: "iso".into(),
+                file_count: 1,
+                logical_size: 8_192,
+                allocated_size: 8_192,
+            }],
+            logical_size: 12_288,
+            allocated_size: 12_288,
+            file_count: 2,
+            directory_count: 2,
+        };
+        let state = Arc::new(Mutex::new(FileToolsState {
+            disk: Some(report),
+            disk_revision: 1,
+            ..Default::default()
+        }));
+        let context = egui::Context::default();
+        let mut panel = DiskPanel::new(
+            "disk_analysis",
+            state.clone(),
+            Default::default(),
+            context.clone(),
+        );
+        let _ = run_disk_frame(&context, &mut panel, 0.0, Vec::new());
+
+        // Drill into C:\work\sub via treemap root + child lookup.
+        let sub_only = Arc::new(Node {
+            id: r"C:\work\sub".into(),
+            label: "sub".into(),
+            bytes: 4_096,
+            children: vec![Node {
+                id: r"C:\work\sub\clip.mp4".into(),
+                label: "clip.mp4".into(),
+                bytes: 4_096,
+                children: Vec::new(),
+            }],
+        });
+        panel.tree.set_root(sub_only);
+        assert_eq!(panel.tree.current_path(), Some(r"C:\work\sub"));
+
+        panel.set_page("disk_top_files");
+        let (events, loading_output) = run_disk_frame(&context, &mut panel, 0.1, Vec::new());
+        assert!(matches!(
+            events.as_slice(),
+            [SettingsEvent::FileTools(FileToolsAction::ScopeDisk {
+                target,
+                scope,
+                filter,
+                revision: 1,
+            })] if target == r"C:\work" && scope == r"C:\work\sub" && filter.is_empty()
+        ));
+        assert!(output_contains_text(&loading_output, r"C:\work\sub"));
+        assert!(!output_contains_text(&loading_output, "root-huge.iso"));
+
+        // Subsequent frames before the worker replies must not re-emit ScopeDisk.
+        let (repeat_events, _) = run_disk_frame(&context, &mut panel, 0.2, Vec::new());
+        assert!(repeat_events.is_empty());
+
+        // Publishing a matching DiskScopeSummary shows the scoped file and extension.
+        {
+            let mut guard = state.lock().unwrap();
+            guard.disk_scope = Some(DiskScopeSummary {
+                root_target: r"C:\work".into(),
+                scope_target: r"C:\work\sub".into(),
+                top_files: vec![DiskEntry {
+                    path: r"C:\work\sub\clip.mp4".into(),
+                    name: "clip.mp4".into(),
+                    logical_size: 4_096,
+                    allocated_size: 4_096,
+                    is_directory: false,
+                    file_ref_number: 2,
+                    volume_serial: 1,
+                }],
+                extensions: vec![ExtensionStat {
+                    extension: "mp4".into(),
+                    file_count: 1,
+                    logical_size: 4_096,
+                    allocated_size: 4_096,
+                }],
+                logical_size: 4_096,
+                allocated_size: 4_096,
+                matched_logical_size: 4_096,
+                matched_allocated_size: 4_096,
+                file_count: 1,
+                directory_count: 1,
+                matched_file_count: 1,
+            });
+            guard.disk_scope_revision = 1;
+            guard.disk_scope_show_allocated = panel.config.show_allocated_size;
+            guard.disk_scope_max_top_files = panel.config.max_top_files;
+        }
+        let (events, ready_output) = run_disk_frame(&context, &mut panel, 0.3, Vec::new());
+        assert!(events.is_empty());
+        assert!(output_contains_text(&ready_output, "clip.mp4"));
+        assert!(!output_contains_text(&ready_output, "root-huge.iso"));
+
+        panel.set_page("disk_extensions");
+        let (events, ext_output) = run_disk_frame(&context, &mut panel, 0.4, Vec::new());
+        assert!(events.is_empty());
+        assert!(output_contains_text(&ext_output, "mp4"));
+        assert!(!output_contains_text(&ext_output, "iso"));
+
+        // Clicking "返回根目录" resets treemap navigation and immediately restores root view.
+        let back_pos = text_center(&ext_output, &tr("file_tools.scope_back_root"));
+        let _ = click_point(&context, &mut panel, 0.5, back_pos);
+        assert_eq!(panel.tree.current_path(), Some(r"C:\work"));
+        panel.set_page("disk_top_files");
+        let (events, root_output) = run_disk_frame(&context, &mut panel, 0.6, Vec::new());
+        assert!(events.is_empty());
+        assert!(output_contains_text(&root_output, "root-huge.iso"));
+    }
+
+    #[test]
+    fn initial_disk_home_shows_fixed_drives_starts_analysis_on_click_and_toggles_after_scan() {
+        assert_eq!(drive_grid_columns(220.0), 1);
+        assert_eq!(drive_grid_columns(560.0), 2);
+        assert_eq!(drive_grid_columns(840.0), 3);
+        assert_eq!(drive_grid_columns(1400.0), 4);
+
+        let state = Arc::new(Mutex::new(FileToolsState {
+            disk_drives: Some(vec![
+                LocalDrive {
+                    root: r"C:\".into(),
+                    letter: 'C',
+                    label: "系统".into(),
+                    total_bytes: 500 * 1024 * 1024 * 1024,
+                    free_bytes: 120 * 1024 * 1024 * 1024,
+                },
+                LocalDrive {
+                    root: r"D:\".into(),
+                    letter: 'D',
+                    label: String::new(),
+                    total_bytes: 1000 * 1024 * 1024 * 1024,
+                    free_bytes: 600 * 1024 * 1024 * 1024,
+                },
+            ]),
+            ..Default::default()
+        }));
+        let context = egui::Context::default();
+        let mut panel = DiskPanel::new(
+            "disk_analysis",
+            state.clone(),
+            Default::default(),
+            context.clone(),
+        );
+
+        let (events, home_output) = run_disk_frame(&context, &mut panel, 0.0, Vec::new());
+        assert!(events.is_empty());
+        assert!(output_contains_text(&home_output, "系统 (C:)"));
+        let d_title = format!("{} (D:)", tr("file_tools.local_disk"));
+        assert!(output_contains_text(&home_output, &d_title));
+
+        let d_pos = text_center(&home_output, &d_title);
+        let events = click_point(&context, &mut panel, 0.05, d_pos);
+        assert!(matches!(
+            events.as_slice(),
+            [SettingsEvent::FileTools(FileToolsAction::Analyze { target, filter })]
+                if target == r"D:\" && filter.is_empty()
+        ));
+        assert_eq!(panel.target, r"D:\");
+
+        // Once analyzed, the drive list stays collapsed so the treemap keeps full space,
+        // and can be reopened on demand via the toolbar toggle.
+        {
+            let mut guard = state.lock().unwrap();
+            guard.disk = Some(sample_disk_report(r"D:\"));
+            guard.disk_revision = 1;
+        }
+        let (_, analyzed_output) = run_disk_frame(&context, &mut panel, 0.1, Vec::new());
+        assert!(!panel.show_drives);
+        assert!(!output_contains_text(&analyzed_output, "系统 (C:)"));
+
+        let toggle_pos = text_center(&analyzed_output, &tr("file_tools.drives_button"));
+        let _ = click_point(&context, &mut panel, 0.15, toggle_pos);
+        assert!(panel.show_drives);
+        let (_, reopened_output) = run_disk_frame(&context, &mut panel, 0.2, Vec::new());
+        assert!(output_contains_text(&reopened_output, "系统 (C:)"));
+
+        let back_pos = text_center(&reopened_output, &tr("file_tools.drives_back"));
+        let _ = click_point(&context, &mut panel, 0.25, back_pos);
+        assert!(!panel.show_drives);
+    }
+
+    fn run_disk_frame_sized(
+        context: &egui::Context,
+        panel: &mut DiskPanel,
+        time: f64,
+        size: egui::Vec2,
+        input_events: Vec<egui::Event>,
+    ) -> (Vec<SettingsEvent>, egui::FullOutput) {
+        let mut events = Vec::new();
+        let output = context.run(
+            egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                events: input_events,
+                ..Default::default()
+            },
+            |context| {
+                egui::CentralPanel::default().show(context, |ui| {
+                    panel.draw(ui, &mut events);
+                });
+            },
+        );
+        (events, output)
+    }
+
+    fn double_click_point(
+        context: &egui::Context,
+        panel: &mut DiskPanel,
+        time: f64,
+        position: egui::Pos2,
+    ) -> Vec<SettingsEvent> {
+        let mut events = Vec::new();
+        for (step, pressed) in [true, false, true, false].into_iter().enumerate() {
+            let (frame_events, _) = run_disk_frame(
+                context,
+                panel,
+                time + step as f64 * 0.005,
+                vec![
+                    egui::Event::PointerMoved(position),
+                    egui::Event::PointerButton {
+                        pos: position,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            events.extend(frame_events);
+        }
+        events
+    }
+
+    #[test]
+    fn size_compare_scale_and_directory_column_breakpoints_match_linear_rules() {
+        let gib = 1024_u64 * 1024 * 1024;
+        assert_eq!(linear_bar_width(0, 10 * gib, 200.0), 0.0);
+        assert_eq!(linear_bar_width(10 * gib, 10 * gib, 200.0), 200.0);
+        assert!((linear_bar_width(5 * gib, 10 * gib, 200.0) - 100.0).abs() < 0.01);
+        assert_eq!(linear_bar_width(1, 10 * gib, 200.0), 2.0);
+        assert_eq!(linear_bar_width(100, 0, 200.0), 0.0);
+
+        assert_eq!(format_gib_ruler_tick(0), "0 GiB");
+        assert_eq!(format_gib_ruler_tick(4096), "<0.01 GiB");
+        assert_eq!(format_gib_ruler_tick(gib / 2), "0.50 GiB");
+        assert_eq!(format_gib_ruler_tick(12 * gib), "12.0 GiB");
+        assert_eq!(format_gib_ruler_tick(250 * gib), "250 GiB");
+
+        let narrow = directory_column_layout(520.0);
+        assert!(narrow.left_width.is_none());
+        assert!(narrow.right_width.is_none());
+
+        let medium = directory_column_layout(720.0);
+        assert!(medium.left_width.is_some());
+        assert!(medium.right_width.is_none());
+
+        let wide = directory_column_layout(1000.0);
+        assert!(wide.left_width.is_some());
+        assert!(wide.right_width.is_some());
+    }
+
+    #[test]
+    fn mode_b_directory_view_shares_path_and_filter_hides_d2d_canvas_and_navigates() {
+        let gib = 1024_u64 * 1024 * 1024;
+        let treemap = Arc::new(Node {
+            id: r"D:\".into(),
+            label: r"D:\".into(),
+            bytes: 18 * gib,
+            children: vec![
+                Node {
+                    id: r"D:\Games".into(),
+                    label: "Games".into(),
+                    bytes: 12 * gib,
+                    children: vec![
+                        Node {
+                            id: r"D:\Games\pak0.bin".into(),
+                            label: "pak0.bin".into(),
+                            bytes: 8 * gib,
+                            children: Vec::new(),
+                        },
+                        Node {
+                            id: r"D:\Games\textures.dat".into(),
+                            label: "textures.dat".into(),
+                            bytes: 4 * gib,
+                            children: Vec::new(),
+                        },
+                    ],
+                },
+                Node {
+                    id: r"D:\Media".into(),
+                    label: "Media".into(),
+                    bytes: 4 * gib,
+                    children: vec![Node {
+                        id: r"D:\Media\movie.mkv".into(),
+                        label: "movie.mkv".into(),
+                        bytes: 4 * gib,
+                        children: Vec::new(),
+                    }],
+                },
+                Node {
+                    id: r"D:\notes.txt".into(),
+                    label: "notes.txt".into(),
+                    bytes: 2 * gib,
+                    children: Vec::new(),
+                },
+                Node {
+                    id: "orbment:free-space:1".into(),
+                    label: tr("file_tools.free_space"),
+                    bytes: 200 * gib,
+                    children: Vec::new(),
+                },
+            ],
+        });
+        let report = SharedDiskReport {
+            target: r"D:\".into(),
+            treemap,
+            top_files: Vec::new(),
+            extensions: Vec::new(),
+            logical_size: 18 * gib,
+            allocated_size: 18 * gib,
+            file_count: 4,
+            directory_count: 3,
+        };
+        let state = Arc::new(Mutex::new(FileToolsState {
+            disk: Some(report),
+            disk_revision: 1,
+            ..Default::default()
+        }));
+        let context = egui::Context::default();
+        let mut panel = DiskPanel::new("disk_analysis", state, Default::default(), context.clone());
+
+        // Default mode is A (Treemap) and allows D2D canvas.
+        let (_, mode_a_out) = run_disk_frame(&context, &mut panel, 0.0, Vec::new());
+        assert_eq!(panel.view_mode, DiskViewMode::Treemap);
+        assert!(panel.shows_d2d_canvas());
+
+        // Switch to Mode B ("目录"): D2D canvas must be disabled immediately.
+        let dir_btn = text_center(&mode_a_out, &tr("file_tools.view_directory"));
+        let _ = click_point(&context, &mut panel, 0.05, dir_btn);
+        assert_eq!(panel.view_mode, DiskViewMode::Directory);
+        assert!(!panel.shows_d2d_canvas());
+
+        let (_, dir_out) = run_disk_frame(&context, &mut panel, 0.10, Vec::new());
+        assert!(output_contains_text(
+            &dir_out,
+            &tr("file_tools.col_size_compare")
+        ));
+        assert!(output_contains_text(&dir_out, "12.0 GiB"));
+        assert!(!output_contains_text(&dir_out, "%"));
+        // Synthetic free-space entry must not pollute Mode B or inflate the linear max.
+        assert_eq!(panel.dir_cache.max_bytes, 12 * gib);
+        assert!(!output_contains_text(
+            &dir_out,
+            &tr("file_tools.free_space")
+        ));
+
+        // Double-click "Games" in main table to drill down.
+        let games_pos = dir_out
+            .shapes
+            .iter()
+            .filter_map(|clipped| {
+                let egui::Shape::Text(text) = &clipped.shape else {
+                    return None;
+                };
+                (text.galley.text() == "Games")
+                    .then(|| egui::Rect::from_min_size(text.pos, text.galley.size()).center())
+            })
+            .max_by(|a, b| a.x.total_cmp(&b.x))
+            .expect("Games entry in center main table");
+        let _ = double_click_point(&context, &mut panel, 0.15, games_pos);
+        assert_eq!(panel.tree.current_path(), Some(r"D:\Games"));
+
+        // Click file "pak0.bin" and verify right detail panel shows its full path.
+        let (_, games_out) = run_disk_frame(&context, &mut panel, 0.22, Vec::new());
+        let pak_pos = text_center(&games_out, "pak0.bin");
+        let _ = click_point(&context, &mut panel, 0.25, pak_pos);
+        let (_, detail_out) = run_disk_frame(&context, &mut panel, 0.28, Vec::new());
+        assert!(output_contains_text(&detail_out, r"D:\Games\pak0.bin"));
+
+        // On narrow screen, right detail collapses while main table remains visible.
+        let (_, narrow_out) = run_disk_frame_sized(
+            &context,
+            &mut panel,
+            0.30,
+            egui::vec2(520.0, 600.0),
+            Vec::new(),
+        );
+        assert!(output_contains_text(&narrow_out, "pak0.bin"));
+        assert!(!output_contains_text(&narrow_out, r"D:\Games\pak0.bin"));
+
+        // Set a filter, switch back to Mode A ("方格"), and confirm path + filter are preserved.
+        panel.filter = "*.bin".into();
+        panel.tree.set_filter("*.bin".into());
+        let (_, wide_again_out) = run_disk_frame(&context, &mut panel, 0.32, Vec::new());
+        let tree_btn = text_center(&wide_again_out, &tr("file_tools.view_treemap"));
+        let _ = click_point(&context, &mut panel, 0.35, tree_btn);
+        assert_eq!(panel.view_mode, DiskViewMode::Treemap);
+        assert!(panel.shows_d2d_canvas());
+        assert_eq!(panel.tree.current_path(), Some(r"D:\Games"));
+        assert_eq!(panel.filter, "*.bin");
+
+        // Switch back to Mode B and click sibling "Media" in left column.
+        let (_, back_a_out) = run_disk_frame(&context, &mut panel, 0.40, Vec::new());
+        let dir_btn = text_center(&back_a_out, &tr("file_tools.view_directory"));
+        let _ = click_point(&context, &mut panel, 0.45, dir_btn);
+        let (_, sib_out) = run_disk_frame(&context, &mut panel, 0.50, Vec::new());
+        let media_pos = text_center(&sib_out, "Media");
+        let _ = click_point(&context, &mut panel, 0.55, media_pos);
+        assert_eq!(panel.tree.current_path(), Some(r"D:\Media"));
+
+        // Click "↑ 上一级" to return to root.
+        let (_, media_out) = run_disk_frame(&context, &mut panel, 0.60, Vec::new());
+        let up_label = format!("↑ {}", tr("file_tools.nav_up"));
+        let up_pos = text_center(&media_out, &up_label);
+        let _ = click_point(&context, &mut panel, 0.65, up_pos);
+        assert_eq!(panel.tree.current_path(), Some(r"D:\"));
+    }
+
+    #[test]
+    fn top_files_page_uses_shared_linear_size_compare_without_percentages() {
+        let gib = 1024_u64 * 1024 * 1024;
+        let report = SharedDiskReport {
+            target: r"C:\data".into(),
+            treemap: Arc::new(Node {
+                id: r"C:\data".into(),
+                label: "data".into(),
+                bytes: 12 * gib,
+                children: Vec::new(),
+            }),
+            top_files: vec![
+                DiskEntry {
+                    path: r"C:\data\huge.iso".into(),
+                    name: "huge.iso".into(),
+                    logical_size: 8 * gib,
+                    allocated_size: 8 * gib,
+                    is_directory: false,
+                    file_ref_number: 1,
+                    volume_serial: 1,
+                },
+                DiskEntry {
+                    path: r"C:\data\half.iso".into(),
+                    name: "half.iso".into(),
+                    logical_size: 4 * gib,
+                    allocated_size: 4 * gib,
+                    is_directory: false,
+                    file_ref_number: 2,
+                    volume_serial: 1,
+                },
+            ],
+            extensions: Vec::new(),
+            logical_size: 12 * gib,
+            allocated_size: 12 * gib,
+            file_count: 2,
+            directory_count: 1,
+        };
+        let state = Arc::new(Mutex::new(FileToolsState {
+            disk: Some(report),
+            disk_revision: 1,
+            ..Default::default()
+        }));
+        let context = egui::Context::default();
+        let mut panel =
+            DiskPanel::new("disk_top_files", state, Default::default(), context.clone());
+
+        let (_, output) = run_disk_frame(&context, &mut panel, 0.0, Vec::new());
+        assert!(output_contains_text(
+            &output,
+            &tr("file_tools.col_size_compare")
+        ));
+        assert!(output_contains_text(&output, "8.00 GiB"));
+        assert!(output_contains_text(&output, "8.0 GiB"));
+        assert!(output_contains_text(&output, "4.0 GiB"));
+        assert!(!output_contains_text(&output, "%"));
     }
 }

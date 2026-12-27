@@ -68,6 +68,7 @@ enum Work {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DiskQueueEvent {
     Filter,
+    Scope,
     Supersede,
     Barrier,
 }
@@ -93,6 +94,7 @@ fn supersedes_search(action: &FileToolsAction) -> bool {
 fn disk_queue_event(action: &FileToolsAction) -> Option<DiskQueueEvent> {
     match action {
         FileToolsAction::FilterDisk { .. } => Some(DiskQueueEvent::Filter),
+        FileToolsAction::ScopeDisk { .. } => Some(DiskQueueEvent::Scope),
         FileToolsAction::Analyze { .. }
         | FileToolsAction::DiskOpened
         | FileToolsAction::DiskClosed => Some(DiskQueueEvent::Supersede),
@@ -206,6 +208,8 @@ impl FileTools {
             analysis_revision: None,
             analysis_config_dirty: false,
             search_cache: SearchCache::default(),
+            scope_cache: DiskScopeCache::default(),
+            list_drives: disk::list_fixed_drives,
         };
         self.thread = Some(
             std::thread::Builder::new()
@@ -499,6 +503,49 @@ impl OrbmentModule for FileToolsModule {
 }
 
 const MAX_SEARCH_CACHE_ENTRIES: usize = 4;
+const MAX_DISK_SCOPE_CACHE_ENTRIES: usize = 8;
+
+#[derive(Clone, PartialEq, Eq)]
+struct DiskScopeCacheKey {
+    engine_revision: u64,
+    root_target: String,
+    scope_target: String,
+    filter: String,
+    show_allocated_size: bool,
+    max_top_files: u32,
+}
+
+struct DiskScopeCacheEntry {
+    key: DiskScopeCacheKey,
+    summary: disk::DiskScopeSummary,
+}
+
+#[derive(Default)]
+struct DiskScopeCache {
+    entries: Vec<DiskScopeCacheEntry>,
+}
+
+impl DiskScopeCache {
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn get(&self, key: &DiskScopeCacheKey) -> Option<disk::DiskScopeSummary> {
+        self.entries
+            .iter()
+            .find(|entry| entry.key == *key)
+            .map(|entry| entry.summary.clone())
+    }
+
+    fn insert(&mut self, key: DiskScopeCacheKey, summary: disk::DiskScopeSummary) {
+        self.entries
+            .retain(|entry| entry.key.engine_revision == key.engine_revision && entry.key != key);
+        if self.entries.len() >= MAX_DISK_SCOPE_CACHE_ENTRIES {
+            self.entries.remove(0);
+        }
+        self.entries.push(DiskScopeCacheEntry { key, summary });
+    }
+}
 
 struct SearchCacheKey {
     revision: u64,
@@ -579,6 +626,8 @@ struct Worker {
     analysis_config_dirty: bool,
     lock_path: Option<PathBuf>,
     search_cache: SearchCache,
+    scope_cache: DiskScopeCache,
+    list_drives: fn() -> Vec<disk::LocalDrive>,
 }
 
 impl Worker {
@@ -630,6 +679,7 @@ impl Worker {
                 let result = self.engine.tick().map_err(anyhow::Error::msg);
                 if self.engine.tree().is_none() {
                     self.search_cache.clear();
+                    self.scope_cache.clear();
                 }
                 self.publish_status(result.as_ref().err().map(|error| format!("{error:#}")));
                 if let Err(error) = result {
@@ -811,6 +861,18 @@ impl Worker {
         )
     }
 
+    fn disk_scope_superseded(&self) -> bool {
+        matches!(
+            self.queue.lock().unwrap().disk_events.front(),
+            Some(DiskQueueEvent::Scope | DiskQueueEvent::Filter | DiskQueueEvent::Supersede)
+        )
+    }
+
+    fn refresh_drives(&self) {
+        let drives = (self.list_drives)();
+        self.state.lock().unwrap().disk_drives = Some(drives);
+    }
+
     fn search_builtin_cached(
         &mut self,
         database: &rusqlite::Connection,
@@ -907,12 +969,17 @@ impl Worker {
         })
     }
 
-    fn commit_disk_report(&mut self, report: disk::DiskReport, clear_error: bool) {
+    fn commit_disk_report(&mut self, report: disk::DiskReport, filter: &str, clear_error: bool) {
         self.analysis_revision = Some(self.engine.revision());
         self.analysis_config_dirty = false;
         let report = report.into();
         let mut state = self.state.lock().unwrap();
         let old = state.disk.replace(report);
+        let old_scope = state.disk_scope.take();
+        state.disk_filter = filter.to_owned();
+        state.disk_show_allocated = Some(self.disk.show_allocated_size);
+        state.disk_max_top_files = Some(self.disk.max_top_files);
+        state.disk_scope_revision = 0;
         state.disk_revision = state.disk_revision.wrapping_add(1);
         if clear_error {
             state.error = None;
@@ -920,11 +987,12 @@ impl Worker {
         // The previous tree may own millions of strings. Drop it outside the UI lock.
         drop(state);
         drop(old);
+        drop(old_scope);
     }
 
     fn analyze(&mut self, target: &Path, filter: &str, refresh: bool) -> Result<()> {
         let report = self.build_disk_report(target, filter, refresh)?;
-        self.commit_disk_report(report, false);
+        self.commit_disk_report(report, filter, false);
         Ok(())
     }
 
@@ -938,8 +1006,8 @@ impl Worker {
             return Ok(());
         }
         let report = report?;
+        self.commit_disk_report(report, &filter, true);
         self.analysis = Some((target, filter));
-        self.commit_disk_report(report, true);
         Ok(())
     }
 
@@ -955,6 +1023,111 @@ impl Worker {
         }
         let report = self.build_disk_report(&target, &filter, false);
         self.publish_ui_disk_filter(target, filter, report)
+    }
+
+    fn build_disk_scope_cached(
+        &mut self,
+        target: &Path,
+        scope: &Path,
+        filter: &str,
+    ) -> Result<Option<disk::DiskScopeSummary>> {
+        ensure!(self.disk.enabled, "{}", tr("file_tools.error.disabled"));
+        let config = self.disk.clone();
+        self.engine.acquire().map_err(anyhow::Error::msg)?;
+        let result = (|| {
+            self.engine
+                .ensure_target(target)
+                .map_err(anyhow::Error::msg)?;
+            if self.disk_scope_superseded() {
+                return Ok(None);
+            }
+            let key = DiskScopeCacheKey {
+                engine_revision: self.engine.revision(),
+                root_target: normalized_disk_target(target),
+                scope_target: normalized_disk_target(scope),
+                filter: filter.to_owned(),
+                show_allocated_size: config.show_allocated_size,
+                max_top_files: config.max_top_files,
+            };
+            if let Some(cached) = self.scope_cache.get(&key) {
+                return Ok(Some(cached));
+            }
+            let tree = self
+                .engine
+                .tree()
+                .context(tr("file_tools.error.unavailable"))?;
+            let summary = disk::analyze_scope(tree, target, scope, &config, filter)
+                .map_err(anyhow::Error::msg)?;
+            self.scope_cache.insert(key, summary.clone());
+            Ok(Some(summary))
+        })();
+        let release = self.engine.release().map_err(anyhow::Error::msg);
+        match result {
+            Ok(value) => {
+                release?;
+                Ok(value)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn publish_ui_disk_scope(
+        &mut self,
+        target: &Path,
+        filter: String,
+        revision: u64,
+        summary: Result<Option<disk::DiskScopeSummary>>,
+    ) -> Result<()> {
+        if self.disk_scope_superseded() {
+            return Ok(());
+        }
+        let Some((active_target, active_filter)) = &self.analysis else {
+            return Ok(());
+        };
+        if !same_disk_target(active_target, target) || active_filter != &filter {
+            return Ok(());
+        }
+        let Some(summary) = summary? else {
+            return Ok(());
+        };
+        let mut state = self.state.lock().unwrap();
+        if state.disk_revision != revision {
+            return Ok(());
+        }
+        let old_scope = state.disk_scope.replace(summary);
+        state.disk_scope_revision = revision;
+        state.disk_scope_filter = filter;
+        state.disk_scope_show_allocated = self.disk.show_allocated_size;
+        state.disk_scope_max_top_files = self.disk.max_top_files;
+        state.error = None;
+        drop(state);
+        drop(old_scope);
+        Ok(())
+    }
+
+    fn scope_disk_ui(
+        &mut self,
+        target: String,
+        scope: String,
+        filter: String,
+        revision: u64,
+    ) -> Result<()> {
+        if self.disk_scope_superseded() {
+            return Ok(());
+        }
+        let target = checked_path(&target)?;
+        let scope = checked_path(&scope)?;
+        let Some((active_target, active_filter)) = &self.analysis else {
+            return Ok(());
+        };
+        if !same_disk_target(active_target, &target) || active_filter != &filter {
+            return Ok(());
+        }
+        if self.state.lock().unwrap().disk_revision != revision {
+            return Ok(());
+        }
+        let summary = self.build_disk_scope_cached(&target, &scope, &filter);
+        self.publish_ui_disk_scope(&target, filter, revision, summary)
     }
 
     fn execute(
@@ -1078,6 +1251,9 @@ impl Worker {
             FileToolsAction::DiskOpened => {
                 self.disk_open = true;
                 self.sync_refs()?;
+                if self.disk.enabled {
+                    self.refresh_drives();
+                }
                 if self.disk.enabled
                     && self.analysis_revision.is_none()
                     && !self.disk_filter_superseded()
@@ -1091,21 +1267,44 @@ impl Worker {
                 let old = {
                     let mut state = self.state.lock().unwrap();
                     state.disk_revision = state.disk_revision.wrapping_add(1);
-                    (state.disk.take(), std::mem::take(&mut state.duplicates))
+                    state.disk_scope_revision = 0;
+                    state.disk_filter.clear();
+                    state.disk_show_allocated = None;
+                    state.disk_max_top_files = None;
+                    state.disk_drives = None;
+                    (
+                        state.disk.take(),
+                        state.disk_scope.take(),
+                        std::mem::take(&mut state.duplicates),
+                    )
                 };
                 drop(old);
+                self.scope_cache.clear();
                 self.analysis_revision = None;
                 self.sync_refs()?;
+            }
+            FileToolsAction::RefreshDrives => {
+                ensure!(self.disk.enabled, "{}", tr("file_tools.error.disabled"));
+                self.refresh_drives();
             }
             FileToolsAction::Search { query } => self.search_ui(database, query)?,
             FileToolsAction::Analyze { target, filter } => {
                 let target = checked_path(&target)?;
+                self.scope_cache.clear();
                 self.analyze(&target, &filter, true)?;
                 self.analysis = Some((target, filter));
                 self.state.lock().unwrap().duplicates.clear();
             }
             FileToolsAction::FilterDisk { target, filter } => {
                 self.filter_disk_ui(target, filter)?;
+            }
+            FileToolsAction::ScopeDisk {
+                target,
+                scope,
+                filter,
+                revision,
+            } => {
+                self.scope_disk_ui(target, scope, filter, revision)?;
             }
             FileToolsAction::Duplicates => {
                 ensure!(self.disk.enabled, "{}", tr("file_tools.error.disabled"));
@@ -1506,6 +1705,8 @@ mod tests {
             analysis_config_dirty: false,
             lock_path: None,
             search_cache: SearchCache::default(),
+            scope_cache: DiskScopeCache::default(),
+            list_drives: Vec::new,
         }
     }
 
@@ -2189,5 +2390,207 @@ mod tests {
                 .is_err()
         );
         assert_eq!(worker.analysis.as_ref().unwrap().1, "final");
+    }
+
+    fn sample_scope_summary(root: &str, scope: &str) -> disk::DiskScopeSummary {
+        disk::DiskScopeSummary {
+            root_target: root.into(),
+            scope_target: scope.into(),
+            top_files: Vec::new(),
+            extensions: Vec::new(),
+            logical_size: 1024,
+            allocated_size: 4096,
+            matched_logical_size: 1024,
+            matched_allocated_size: 4096,
+            file_count: 1,
+            directory_count: 1,
+            matched_file_count: 1,
+        }
+    }
+
+    #[test]
+    fn disk_scope_cache_hits_on_matching_key_and_evicts_stale_revisions() {
+        let mut cache = DiskScopeCache::default();
+        let key = DiskScopeCacheKey {
+            engine_revision: 5,
+            root_target: "c:".into(),
+            scope_target: r"c:\work".into(),
+            filter: "*.mp4".into(),
+            show_allocated_size: true,
+            max_top_files: 100,
+        };
+        let summary = sample_scope_summary(r"C:\", r"C:\work");
+        cache.insert(key.clone(), summary);
+        assert!(cache.get(&key).is_some());
+
+        // Any change in revision, scope, filter, or accounting mode misses.
+        let mut diff_scope = key.clone();
+        diff_scope.scope_target = r"c:\other".into();
+        assert!(cache.get(&diff_scope).is_none());
+
+        let mut diff_filter = key.clone();
+        diff_filter.filter = "*.rs".into();
+        assert!(cache.get(&diff_filter).is_none());
+
+        let mut diff_mode = key.clone();
+        diff_mode.show_allocated_size = false;
+        assert!(cache.get(&diff_mode).is_none());
+
+        // Newer engine revision evicts older entries and bounds cache length.
+        for i in 0..MAX_DISK_SCOPE_CACHE_ENTRIES + 2 {
+            let next_key = DiskScopeCacheKey {
+                engine_revision: 6,
+                scope_target: format!(r"c:\dir-{i}"),
+                ..key.clone()
+            };
+            cache.insert(next_key, sample_scope_summary(r"C:\", r"C:\work"));
+        }
+        assert_eq!(cache.entries.len(), MAX_DISK_SCOPE_CACHE_ENTRIES);
+        assert!(
+            cache
+                .entries
+                .iter()
+                .all(|entry| entry.key.engine_revision == 6)
+        );
+    }
+
+    #[test]
+    fn disk_scope_queue_supersedes_old_scopes_without_skipping_filters() {
+        assert_eq!(
+            disk_queue_event(&FileToolsAction::ScopeDisk {
+                target: r"C:\".into(),
+                scope: r"C:\work".into(),
+                filter: String::new(),
+                revision: 1,
+            }),
+            Some(DiskQueueEvent::Scope)
+        );
+        assert_eq!(disk_queue_event(&FileToolsAction::RefreshDrives), None);
+
+        let worker = test_worker();
+        // A queued ScopeDisk must not cause a preceding FilterDisk to be skipped.
+        worker.queue.lock().unwrap().disk_events = VecDeque::from([DiskQueueEvent::Scope]);
+        assert!(!worker.disk_filter_superseded());
+        assert!(worker.disk_scope_superseded());
+
+        // A queued FilterDisk or Supersede supersedes an older ScopeDisk.
+        for event in [DiskQueueEvent::Filter, DiskQueueEvent::Supersede] {
+            worker.queue.lock().unwrap().disk_events = VecDeque::from([event]);
+            assert!(worker.disk_scope_superseded());
+        }
+        // Duplicates barrier does not supersede ScopeDisk.
+        worker.queue.lock().unwrap().disk_events = VecDeque::from([DiskQueueEvent::Barrier]);
+        assert!(!worker.disk_scope_superseded());
+    }
+
+    #[test]
+    fn stale_disk_scope_results_and_mismatched_revisions_never_pollute_active_state() {
+        let mut worker = test_worker();
+        worker.analysis = Some((PathBuf::from(r"C:\active"), "mp4".into()));
+        worker.state.lock().unwrap().disk = Some(sample_report(r"C:\active").into());
+
+        // Superseded scope results and errors are dropped.
+        worker.queue.lock().unwrap().disk_events = VecDeque::from([DiskQueueEvent::Scope]);
+        worker
+            .publish_ui_disk_scope(
+                Path::new(r"C:\active"),
+                "mp4".into(),
+                42,
+                Ok(Some(sample_scope_summary(r"C:\active", r"C:\active\old"))),
+            )
+            .unwrap();
+        worker
+            .publish_ui_disk_scope(
+                Path::new(r"C:\active"),
+                "mp4".into(),
+                42,
+                Err(anyhow!("stale scope failure")),
+            )
+            .unwrap();
+        assert!(worker.state.lock().unwrap().disk_scope.is_none());
+
+        // Mismatched revision, target, or filter are ignored even when queue is clear.
+        worker.queue.lock().unwrap().disk_events.clear();
+        for (target, filter, rev) in [
+            (r"D:\other", "mp4", 42),
+            (r"C:\active", "old", 42),
+            (r"C:\active", "mp4", 41),
+        ] {
+            worker
+                .publish_ui_disk_scope(
+                    Path::new(target),
+                    filter.into(),
+                    rev,
+                    Ok(Some(sample_scope_summary(target, target))),
+                )
+                .unwrap();
+            assert!(worker.state.lock().unwrap().disk_scope.is_none());
+        }
+
+        // Exact matching scope commits cleanly and is cleared by a newer disk report.
+        worker
+            .publish_ui_disk_scope(
+                Path::new(r"C:\active"),
+                "mp4".into(),
+                42,
+                Ok(Some(sample_scope_summary(r"C:\active", r"C:\active\sub"))),
+            )
+            .unwrap();
+        {
+            let state = worker.state.lock().unwrap();
+            assert_eq!(
+                state.disk_scope.as_ref().unwrap().scope_target,
+                r"C:\active\sub"
+            );
+            assert_eq!(state.disk_scope_revision, 42);
+            assert_eq!(state.disk_scope_filter, "mp4");
+        }
+        worker.commit_disk_report(sample_report(r"C:\active"), "mp4", true);
+        let state = worker.state.lock().unwrap();
+        assert!(state.disk_scope.is_none());
+        assert_eq!(state.disk_revision, 43);
+    }
+
+    #[test]
+    fn disk_open_and_refresh_drives_populate_and_close_clears_drive_cache() {
+        fn mock_drives() -> Vec<disk::LocalDrive> {
+            vec![disk::LocalDrive {
+                root: r"C:\".into(),
+                letter: 'C',
+                label: "System".into(),
+                total_bytes: 500_000,
+                free_bytes: 200_000,
+            }]
+        }
+
+        let mut worker = test_worker();
+        worker.analysis = None;
+        worker.list_drives = mock_drives;
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+
+        worker.ui(&db, FileToolsAction::DiskOpened).unwrap();
+        assert_eq!(
+            worker
+                .state
+                .lock()
+                .unwrap()
+                .disk_drives
+                .as_ref()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        worker.state.lock().unwrap().disk_drives = None;
+        worker.ui(&db, FileToolsAction::RefreshDrives).unwrap();
+        assert_eq!(
+            worker.state.lock().unwrap().disk_drives.as_ref().unwrap()[0].root,
+            r"C:\"
+        );
+
+        worker.ui(&db, FileToolsAction::DiskClosed).unwrap();
+        let state = worker.state.lock().unwrap();
+        assert!(state.disk_drives.is_none());
+        assert!(state.disk_scope.is_none());
     }
 }

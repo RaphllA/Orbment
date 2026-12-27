@@ -1,10 +1,10 @@
 use crate::{
-    CapturedImage, PinHistoryEntry, Point, Rect,
+    CapturedImage, PinHistoryEntry, Point, PrivacyApply, PrivacyNotice, PrivacySession, Rect,
     arrow_comment::{ArrowComment, ArrowCommentEditor, EditResult, FontStyle, Orientation},
-    canvas_mark::{Mark, MarkKind, MarkStyle, MosaicMode, Scene},
+    canvas_mark::{Mark, MarkKind, MarkStyle, MosaicMode, MosaicSettings, Scene},
     capture_overlay::{
         CaptureSource, CaptureStream, Dib, FRAME_MESSAGE, PresentTarget, ToolbarIcon, UiCanvas,
-        ui_rect, wide,
+        composite_image, ui_rect, wide,
     },
     pin_text_select::{PinTextSelection, PointerAction},
     save_template::{self, SaveTemplateContext},
@@ -626,6 +626,9 @@ impl Drop for PinVisibilityGuard {
 const REFINE_TIMER_ID: usize = 3;
 const REFINE_DELAY_MS: u32 = 120;
 const REFINE_READY_MESSAGE: u32 = WM_APP + 163;
+const PRIVACY_NOTICE_TIMER_ID: usize = 4;
+const PRIVACY_READY_MESSAGE: u32 = WM_APP + 165;
+const MENU_PRIVACY_MASK: usize = 51;
 const ASYNC_REFINE_MIN_PIXELS: u64 = 250_000;
 // Large previews use nearest sampling only while the wheel is active.
 // Both paths converge to the same triangle-filtered image on settle.
@@ -900,7 +903,16 @@ fn refine_worker_loop(shared: Arc<Mutex<RefineShared>>, worker_id: u64, hwnd_raw
 struct MarkEditDrag {
     origin: Point,
     handle: Option<usize>,
+    active_handle: Option<usize>,
     original: Mark,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PinPrivacySnapshot {
+    image_revision: u64,
+    scene_revision: u64,
+    width: u32,
+    height: u32,
 }
 
 struct PinState {
@@ -919,6 +931,7 @@ struct PinState {
     render_cache: Option<PinRenderCache>,
     refine: RefineWorker,
     refine_generation: u64,
+    privacy: PrivacySession<PinPrivacySnapshot>,
     capture_excluded: bool,
     stream: Option<CaptureStream>,
     events: Rc<RefCell<Vec<Pending>>>,
@@ -937,6 +950,7 @@ struct PinState {
     edit_drag: Option<MarkEditDrag>,
     wake: Option<isize>,
     mark_config: VisionMarkConfig,
+    mosaic_settings: MosaicSettings,
     pending_auto_mosaics: Vec<Rect>,
     host: HWND,
     toolbar: HWND,
@@ -1002,13 +1016,15 @@ impl PinWindow {
 impl Drop for PinWindow {
     fn drop(&mut self) {
         {
-            let state = self.state.borrow();
+            let mut state = self.state.borrow_mut();
             state.temporary_visibility.alive.set(false);
             state.refine.shutdown();
+            state.privacy.cancel();
         }
         unsafe {
             if !self.hwnd.is_invalid() {
                 let _ = KillTimer(Some(self.hwnd), REFINE_TIMER_ID);
+                let _ = KillTimer(Some(self.hwnd), PRIVACY_NOTICE_TIMER_ID);
             }
             for hwnd in [self.toolbar, self.hwnd] {
                 if !hwnd.is_invalid() {
@@ -1055,6 +1071,7 @@ impl PinManager {
             state.text_popup = config.pin.show_text_popup_menu;
             state.comments = config.mark.arrow.double_click_comment;
             state.mark_config = config.mark.clone();
+            state.mosaic_settings.apply_config(&config.mark.mosaic);
             if !state.mark_points.is_empty() {
                 state.invalidate_render_caches();
             }
@@ -1310,6 +1327,7 @@ impl PinManager {
         let pin = self.pins.get(id).context("Pin not found")?;
         {
             let mut state = pin.state.borrow_mut();
+            state.cancel_privacy(pin.hwnd);
             state.scene = scene;
             state.invalidate_render_caches();
             state.draw(pin.hwnd)?;
@@ -1544,6 +1562,7 @@ impl PinManager {
                 render_cache: None,
                 refine: RefineWorker::default(),
                 refine_generation: 0,
+                privacy: PrivacySession::default(),
                 capture_excluded: false,
                 stream,
                 events: self.events.clone(),
@@ -1562,6 +1581,7 @@ impl PinManager {
                 edit_drag: None,
                 wake: self.wake,
                 mark_config: self.config.mark.clone(),
+                mosaic_settings: MosaicSettings::from_config(&self.config.mark.mosaic),
                 pending_auto_mosaics: Vec::new(),
                 host: hwnd,
                 toolbar: HWND::default(),
@@ -2986,6 +3006,7 @@ impl PinState {
     }
 
     fn replace_image(&mut self, image: CapturedImage) {
+        self.cancel_privacy(self.host);
         self.stream = None;
         if self.target.take().is_some() {
             // UpdateLayeredWindow requires clearing the attribute-based live presentation mode.
@@ -3012,6 +3033,7 @@ impl PinState {
         if !dimensions_changed && frame.pixels == self.image.pixels {
             return false;
         }
+        self.cancel_privacy(self.host);
         if dimensions_changed {
             self.clear_image_geometry();
         }
@@ -3521,7 +3543,221 @@ impl PinState {
         Ok(())
     }
 
+    fn current_privacy_snapshot(&self) -> Option<PinPrivacySnapshot> {
+        if self.closing
+            || self.edit_drag.is_some()
+            || !self.mark_points.is_empty()
+            || self.editor.is_some()
+        {
+            return None;
+        }
+        Some(PinPrivacySnapshot {
+            image_revision: self.image_revision,
+            scene_revision: self.scene.revision(),
+            width: self.image.width,
+            height: self.image.height,
+        })
+    }
+
+    fn arm_privacy_notice_timer(&self, hwnd: HWND) {
+        if !hwnd.is_invalid() {
+            unsafe {
+                SetTimer(
+                    Some(hwnd),
+                    PRIVACY_NOTICE_TIMER_ID,
+                    crate::PRIVACY_NOTICE_DURATION_MS,
+                    None,
+                );
+            }
+        }
+    }
+
+    fn kill_privacy_notice_timer(&self, hwnd: HWND) {
+        if !hwnd.is_invalid() {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), PRIVACY_NOTICE_TIMER_ID);
+            }
+        }
+    }
+
+    fn cancel_privacy(&mut self, hwnd: HWND) {
+        self.kill_privacy_notice_timer(hwnd);
+        self.privacy.cancel();
+    }
+
+    fn invalidate_stale_privacy(&mut self) {
+        if self.privacy.is_in_flight()
+            && !self
+                .current_privacy_snapshot()
+                .is_some_and(|snapshot| self.privacy.is_active_for(&snapshot))
+        {
+            self.privacy.cancel();
+        }
+    }
+
+    fn privacy_notice(&self) -> Option<PrivacyNotice> {
+        if self.closing || self.collapsed {
+            return None;
+        }
+        self.privacy
+            .notice_for(self.current_privacy_snapshot().as_ref())
+    }
+
+    fn request_privacy(&mut self, hwnd: HWND) -> Result<()> {
+        if self.closing {
+            return Ok(());
+        }
+        self.finish_editor(hwnd)?;
+        self.finish_mark_edit();
+        self.mark_points.clear();
+        let was_collapsed = self.collapsed;
+        self.collapsed = false;
+        let Some(snapshot) = self.current_privacy_snapshot() else {
+            return Ok(());
+        };
+        if self.privacy.is_active_for(&snapshot) {
+            if was_collapsed {
+                self.styles(hwnd)?;
+                self.draw(hwnd)?;
+            }
+            return Ok(());
+        }
+        let Ok(source) = self.scene.render(&self.image) else {
+            self.privacy.cancel();
+            self.privacy.set_notice(Some(PrivacyNotice::Failed));
+            self.arm_privacy_notice_timer(hwnd);
+            self.styles(hwnd)?;
+            self.draw(hwnd)?;
+            return Ok(());
+        };
+        self.kill_privacy_notice_timer(hwnd);
+        self.privacy.styles = self.mark_config.privacy_masks.clone();
+        if self
+            .privacy
+            .begin(
+                snapshot,
+                source,
+                Point::default(),
+                hwnd.0 as isize,
+                PRIVACY_READY_MESSAGE,
+            )
+            .is_err()
+        {
+            self.arm_privacy_notice_timer(hwnd);
+        }
+        self.styles(hwnd)?;
+        self.draw(hwnd)
+    }
+
+    fn handle_privacy_ready(&mut self, hwnd: HWND) -> Result<()> {
+        if self.closing {
+            return Ok(());
+        }
+        let mut redraw = false;
+        for result in self.privacy.drain() {
+            let current = self.current_privacy_snapshot();
+            match self
+                .privacy
+                .accept(result, current.as_ref(), &mut self.scene)
+            {
+                PrivacyApply::Ignored => {}
+                PrivacyApply::Stale => {
+                    self.kill_privacy_notice_timer(hwnd);
+                    redraw = true;
+                }
+                PrivacyApply::Applied(_) => {
+                    // Clear OCR text cache and bump image revision so masked text cannot leak
+                    // through text selection or a stale in-flight PinOcr callback.
+                    self.ocr = None;
+                    self.pending_auto_mosaics.clear();
+                    self.image_revision = next_image_revision();
+                    self.invalidate_render_caches();
+                    self.kill_privacy_notice_timer(hwnd);
+                    self.queue_dirty();
+                    redraw = true;
+                }
+                PrivacyApply::Empty | PrivacyApply::Failed => {
+                    self.arm_privacy_notice_timer(hwnd);
+                    redraw = true;
+                }
+            }
+        }
+        if redraw {
+            self.draw(hwnd)?;
+        }
+        Ok(())
+    }
+
+    fn handle_privacy_notice_timer(&mut self, hwnd: HWND) -> Result<()> {
+        self.kill_privacy_notice_timer(hwnd);
+        if self.privacy.clear_transient_notice() {
+            self.draw(hwnd)?;
+        }
+        Ok(())
+    }
+
+    fn paint_privacy_notice(&self, image: &mut CapturedImage, notice: PrivacyNotice) -> Result<()> {
+        let w = f64::from(image.width);
+        let h = f64::from(image.height);
+        if w < 28.0 || h < 20.0 {
+            return Ok(());
+        }
+        let scale = self.bar_scale();
+        let (dot_color, border_color) = match notice {
+            PrivacyNotice::Detecting => (THEME_ACCENT, THEME_ACCENT),
+            PrivacyNotice::Empty => (THEME_TEXT_MUTED, THEME_BORDER),
+            PrivacyNotice::Failed => (THEME_DANGER, THEME_DANGER),
+        };
+        let pad_x = (10.0 * scale).min(w * 0.12);
+        let dot_area = 12.0 * scale;
+        let max_badge_w = (w - 8.0 * scale).max(24.0).min(w);
+        let max_text_w = (max_badge_w - pad_x * 2.0 - dot_area).floor().max(8.0) as u32;
+        let (_, text) = elide_ui_text(notice.label(), 13.0 * scale, THEME_TEXT, max_text_w)?;
+        let badge_w = (pad_x * 2.0 + dot_area + f64::from(text.width()))
+            .min(max_badge_w)
+            .max(1.0);
+        let badge_h = (f64::from(text.height()) + 12.0 * scale)
+            .max(28.0 * scale)
+            .min((h - 4.0).max(1.0));
+        let canvas_w = badge_w.ceil().max(1.0) as u32;
+        let canvas_h = badge_h.ceil().max(1.0) as u32;
+        let mut ui = UiCanvas::new(canvas_w, canvas_h)?;
+        let inset = 0.5 * scale;
+        let rect = ui_rect(
+            inset,
+            inset,
+            (f64::from(canvas_w) - inset * 2.0).max(0.0),
+            (f64::from(canvas_h) - inset * 2.0).max(0.0),
+        );
+        let radius = (THEME_RADIUS * scale).min(rect.height / 2.0);
+        ui.rounded(rect, radius, THEME_PANEL, None);
+        ui.rounded(rect, radius, border_color, Some(scale as f32));
+        ui.circle(
+            pad_x + 3.0 * scale,
+            f64::from(canvas_h) / 2.0,
+            3.0 * scale,
+            dot_color,
+            None,
+        );
+        ui.pixmap(
+            &text,
+            pad_x + dot_area,
+            (f64::from(canvas_h) - f64::from(text.height())) / 2.0,
+        );
+        let x = ((w - f64::from(canvas_w)) / 2.0)
+            .clamp(0.0, (w - f64::from(canvas_w)).max(0.0))
+            .round() as i32;
+        let y = (10.0 * scale)
+            .min((h - f64::from(canvas_h)).max(0.0))
+            .round() as i32;
+        composite_image(image, &ui.image(), x, y);
+        Ok(())
+    }
+
     fn draw_opacity(&mut self, hwnd: HWND) -> Result<()> {
+        if self.privacy_notice().is_some() {
+            return self.draw(hwnd);
+        }
         if !self.collapsed && self.target.is_none() {
             let key = self.current_render_key();
             if let Some(preview) = &self.preview_cache
@@ -3536,7 +3772,7 @@ impl PinState {
     }
 
     fn draw_interactive(&mut self, hwnd: HWND) -> Result<()> {
-        if self.collapsed || self.target.is_some() {
+        if self.collapsed || self.target.is_some() || self.privacy_notice().is_some() {
             return self.draw(hwnd);
         }
         let (expanded_width, expanded_height) = self.expanded_display_size();
@@ -3733,10 +3969,15 @@ impl PinState {
             image: result.image,
             dib: Some(dib),
         });
+        if self.privacy_notice().is_some() {
+            return self.draw(hwnd);
+        }
         Ok(())
     }
 
     fn draw(&mut self, hwnd: HWND) -> Result<()> {
+        self.invalidate_stale_privacy();
+        let notice = self.privacy_notice();
         let (expanded_width, expanded_height) = self.expanded_display_size();
         self.info.bounds.width = f64::from(expanded_width);
         self.info.bounds.height = f64::from(expanded_height);
@@ -3772,7 +4013,7 @@ impl PinState {
             return Ok(());
         }
         self.reposition_editor(hwnd);
-        if self.target.is_none() {
+        if self.target.is_none() && notice.is_none() {
             let key = self.current_render_key();
             if let Some(preview) = &self.preview_cache
                 && !preview.needs_refine
@@ -3799,6 +4040,19 @@ impl PinState {
         };
         self.info.bounds.width = width as f64;
         self.info.bounds.height = height as f64;
+        let overlaid = if let Some(notice) = notice {
+            let mut frame = self
+                .render_cache
+                .as_ref()
+                .expect("prepared pin render cache")
+                .image
+                .as_ref()
+                .clone();
+            self.paint_privacy_notice(&mut frame, notice)?;
+            Some(frame)
+        } else {
+            None
+        };
         if let Some(target) = &mut self.target {
             unsafe {
                 SetWindowPos(
@@ -3812,14 +4066,21 @@ impl PinState {
                 )?;
                 SetLayeredWindowAttributes(hwnd, COLORREF(0), (opacity * 255.0) as u8, LWA_ALPHA)?;
             }
-            let image = Arc::clone(
-                &self
-                    .render_cache
-                    .as_ref()
-                    .expect("prepared pin render cache")
-                    .image,
-            );
-            target.draw(&image)?;
+            if let Some(frame) = &overlaid {
+                target.draw(frame)?;
+            } else {
+                let image = Arc::clone(
+                    &self
+                        .render_cache
+                        .as_ref()
+                        .expect("prepared pin render cache")
+                        .image,
+                );
+                target.draw(&image)?;
+            }
+        } else if let Some(frame) = &overlaid {
+            let dib = premultiplied_dib(frame)?;
+            self.present_static_dib(hwnd, &dib, opacity)?;
         } else {
             let dib = self
                 .render_cache
@@ -4008,6 +4269,7 @@ impl PinState {
         self.toolbar_pressed = None;
         self.temporary_visibility.visible.set([false; 2]);
         self.cancel_refine();
+        self.cancel_privacy(self.host);
         unsafe {
             let _ = KillTimer(Some(self.host), 2);
             let _ = ShowWindow(self.toolbar, SW_HIDE);
@@ -4164,15 +4426,17 @@ impl PinState {
         self.edit_drag = Some(MarkEditDrag {
             origin: point,
             handle,
+            active_handle: handle,
             original: mark,
         });
         true
     }
 
     fn drag_mark(&mut self, point: Point) -> bool {
-        let Some(drag) = &self.edit_drag else {
+        let Some(drag) = &mut self.edit_drag else {
             return false;
         };
+        let mut active_handle = drag.handle;
         self.scene.edit_selected(|mark| {
             // Resize from the press snapshot so crossing a handle's opposite edge stays stable.
             *mark = drag.original.clone();
@@ -4180,18 +4444,20 @@ impl PinState {
                 return;
             }
             if let Some(handle) = drag.handle {
-                let anchor = drag.original.control_points()[handle];
-                mark.resize_by_handle(
-                    handle,
-                    Point {
+                let target = drag
+                    .original
+                    .control_points()
+                    .get(handle)
+                    .map_or(point, |anchor| Point {
                         x: anchor.x + point.x - drag.origin.x,
                         y: anchor.y + point.y - drag.origin.y,
-                    },
-                );
+                    });
+                active_handle = Some(mark.resize_by_handle_tracking(handle, target));
             } else {
                 mark.translate(point.x - drag.origin.x, point.y - drag.origin.y);
             }
         });
+        drag.active_handle = active_handle;
         true
     }
 
@@ -4257,6 +4523,20 @@ impl PinState {
             }
             "sequence" => self.mark_config.serial.text = text,
             "spotlight" => self.mark_config.high_light.border_width = mark.style.width as f32,
+            "mosaic" => {
+                if let MarkKind::Mosaic { mode, strength, .. } = mark.kind {
+                    self.mosaic_settings.mode = mode;
+                    self.mosaic_settings.set_strength_for(mode, strength);
+                    self.mark_config.mosaic.mode = mode.config_key().into();
+                    self.mark_config.mosaic.strength = strength as f32;
+                }
+            }
+            "auto_mosaic" => {
+                if let MarkKind::AutoMosaic { mode, strength, .. } = mark.kind {
+                    self.mark_config.auto_mosaic.mode = mode.config_key().into();
+                    self.mark_config.auto_mosaic.strength = strength as f32;
+                }
+            }
             _ => {}
         }
         self.tool = tool.into();
@@ -4293,7 +4573,7 @@ impl PinState {
 
     fn pointer_cursor(&self, point: Point, alt: bool) -> PCWSTR {
         if let Some(drag) = &self.edit_drag {
-            return drag.handle.map_or(IDC_SIZEALL, |handle| {
+            return drag.active_handle.map_or(IDC_SIZEALL, |handle| {
                 self.mark_handle_cursor(&drag.original, handle)
             });
         }
@@ -4375,6 +4655,7 @@ impl PinState {
                     (65, "vision.pin_invert"),
                     (66, "vision.pin_reset_transforms"),
                     (20, "vision.ocr"),
+                    (MENU_PRIVACY_MASK, ""),
                     (21, "vision.quick_ask"),
                     (22, "vision.record"),
                     (23, "vision.long_capture"),
@@ -4415,6 +4696,48 @@ impl PinState {
                 entries.extend(tools.into_iter().map(|(id, key, _)| (id, key)));
             }
             for (id, key) in entries {
+                if id == 48 {
+                    let submenu = match CreatePopupMenu() {
+                        Ok(submenu) => submenu,
+                        Err(e) => {
+                            let _ = DestroyMenu(menu);
+                            return Err(e.into());
+                        }
+                    };
+                    let populate = (|| -> Result<()> {
+                        for (index, mode) in MosaicMode::ALL.into_iter().enumerate() {
+                            let label =
+                                wide(&tr(&format!("settings.option.{}", mode.config_key())));
+                            let flags = if self.mosaic_settings.mode == mode {
+                                MF_STRING | MF_CHECKED
+                            } else {
+                                MF_STRING
+                            };
+                            AppendMenuW(submenu, flags, 70 + index, PCWSTR(label.as_ptr()))?;
+                        }
+                        AppendMenuW(submenu, MF_SEPARATOR, 0, PCWSTR::null())?;
+                        for (cmd, delta, symbol) in [(77usize, 1, "+"), (78usize, -1, "−")] {
+                            let label =
+                                wide(&format!("{} ({symbol})", tr("settings.field.strength")));
+                            let flags = if self.mosaic_settings.can_step(delta) {
+                                MF_STRING
+                            } else {
+                                MF_STRING | MF_GRAYED
+                            };
+                            AppendMenuW(submenu, flags, cmd, PCWSTR(label.as_ptr()))?;
+                        }
+                        let title = wide(&tr(key));
+                        AppendMenuW(menu, MF_POPUP, submenu.0 as usize, PCWSTR(title.as_ptr()))?;
+
+                        Ok(())
+                    })();
+                    if let Err(e) = populate {
+                        let _ = DestroyMenu(submenu);
+                        let _ = DestroyMenu(menu);
+                        return Err(e);
+                    }
+                    continue;
+                }
                 let title = match id {
                     10 => "关闭贴图 (Esc)".into(),
                     16 => if self.collapsed {
@@ -4425,6 +4748,7 @@ impl PinState {
                     .into(),
                     17 => "隐藏此贴图".into(),
                     25 => "另存为...".into(),
+                    MENU_PRIVACY_MASK => "隐私遮挡".into(),
                     _ => tr(key),
                 };
                 let shortcut = match id {
@@ -4470,7 +4794,60 @@ impl PinState {
             Ok(Some((menu, cursor)))
         }
     }
+    fn apply_mosaic_menu_command(&mut self, command: usize) -> bool {
+        match command {
+            70..=76 => {
+                let mode = MosaicMode::ALL[command - 70];
+                self.collapsed = false;
+                self.tool = "mosaic".into();
+                self.mosaic_settings.mode = mode;
+                self.mark_config.mosaic.mode = mode.config_key().into();
+                self.mark_config.mosaic.strength = self.mosaic_settings.strength() as f32;
+            }
+            77 | 78 => {
+                let delta = if command == 77 { 1 } else { -1 };
+                if !self.mosaic_settings.step(delta) {
+                    return false;
+                }
+                self.mark_config.mosaic.strength = self.mosaic_settings.strength() as f32;
+            }
+            _ => return false,
+        }
+        let is_selected_mosaic = self.scene.selected_mark().is_some_and(|mark| {
+            matches!(
+                mark.kind,
+                MarkKind::Mosaic { .. } | MarkKind::AutoMosaic { .. }
+            )
+        });
+        if !is_selected_mosaic {
+            return false;
+        }
+        let mode = self.mosaic_settings.mode;
+        let strength = self.mosaic_settings.strength();
+        self.scene.begin_edit();
+        self.scene.edit_selected(|mark| match &mut mark.kind {
+            MarkKind::Mosaic {
+                mode: current_mode,
+                strength: current_strength,
+                ..
+            }
+            | MarkKind::AutoMosaic {
+                mode: current_mode,
+                strength: current_strength,
+                ..
+            } => {
+                if (70..=76).contains(&command) {
+                    *current_mode = mode;
+                }
+                *current_strength = strength;
+            }
+            _ => {}
+        });
+        self.scene.commit_edit();
+        true
+    }
     fn apply_menu_command(&mut self, hwnd: HWND, command: usize) -> Result<()> {
+        let mut updated_scene = false;
         match command {
             1 => {
                 if let Some(ocr) = &self.ocr {
@@ -4579,6 +4956,10 @@ impl PinState {
                 self.collapsed = false;
                 self.tool = "eraser".into();
             }
+            MENU_PRIVACY_MASK => {
+                self.request_privacy(hwnd)?;
+                return Ok(());
+            }
             60..=66 => {
                 let action = match command {
                     60 => TransformAction::RotateRight,
@@ -4591,11 +4972,14 @@ impl PinState {
                 };
                 return self.change_transform(action);
             }
+            70..=78 => {
+                updated_scene = self.apply_mosaic_menu_command(command);
+            }
             _ => {}
         }
         self.styles(hwnd)?;
         self.draw(hwnd)?;
-        if matches!(command, 3 | 34 | 35) {
+        if matches!(command, 3 | 34 | 35) || updated_scene {
             self.queue_dirty();
         } else if matches!(command, 11..=14) {
             self.queue_dirty_meta();
@@ -4702,8 +5086,8 @@ impl PinState {
             }
             "mosaic" => MarkKind::Mosaic {
                 bounds,
-                mode: mosaic_mode(&self.mark_config.mosaic.mode),
-                strength: self.mark_config.mosaic.strength as f64,
+                mode: self.mosaic_settings.mode,
+                strength: self.mosaic_settings.strength(),
             },
             "auto_mosaic" => MarkKind::AutoMosaic {
                 regions: self.auto_mosaic_regions(bounds),
@@ -5002,11 +5386,25 @@ unsafe extern "system" fn pin_proc(
                         state.start_background_refine(hwnd)?;
                     }
                 }
+                WM_TIMER if wparam.0 == PRIVACY_NOTICE_TIMER_ID => {
+                    state.handle_privacy_notice_timer(hwnd)?;
+                }
                 REFINE_READY_MESSAGE => {
                     state.apply_ready_refine(hwnd)?;
                 }
+                PRIVACY_READY_MESSAGE => {
+                    state.handle_privacy_ready(hwnd)?;
+                }
                 WM_RBUTTONUP => {
-                    deferred_menu = state.build_menu(hwnd, false)?;
+                    if state.edit_drag.take().is_some() {
+                        state.scene.cancel_edit();
+                        if GetCapture() == hwnd {
+                            let _ = ReleaseCapture();
+                        }
+                        state.draw(hwnd)?;
+                    } else {
+                        deferred_menu = state.build_menu(hwnd, false)?;
+                    }
                 }
                 WM_LBUTTONDBLCLK => {
                     if state.collapsed {
@@ -5364,11 +5762,7 @@ unsafe extern "system" fn pin_proc(
 }
 
 fn mosaic_mode(value: &str) -> MosaicMode {
-    match value {
-        "Pixel" => MosaicMode::Pixel,
-        "Blur" => MosaicMode::Gaussian,
-        _ => unreachable!("validated mosaic mode"),
-    }
+    MosaicMode::from_config_key(value).unwrap_or(MosaicMode::Pixel)
 }
 
 unsafe extern "system" fn pin_toolbar_proc(
@@ -6069,6 +6463,43 @@ mod tests {
         std::fs::remove_dir_all(directory)?;
         Ok(())
     }
+
+    #[test]
+    fn pin_mosaic_modes_map_all_config_strings_and_keep_independent_strengths() {
+        for (key, expected) in [
+            ("Pixel", MosaicMode::Pixel),
+            ("Blur", MosaicMode::Gaussian),
+            ("Solid", MosaicMode::Solid),
+            ("Stripe", MosaicMode::Stripe),
+            ("Dot", MosaicMode::Dot),
+            ("Grid", MosaicMode::Grid),
+            ("Sticker", MosaicMode::Sticker),
+            ("LegacyUnknown", MosaicMode::Pixel),
+        ] {
+            assert_eq!(mosaic_mode(key), expected);
+        }
+
+        let mut cfg = orbment_core::config::VisionMosaicConfig {
+            mode: "Blur".into(),
+            strength: 15.7,
+        };
+        let mut settings = MosaicSettings::from_config(&cfg);
+        assert_eq!(settings.mode, MosaicMode::Gaussian);
+        assert!((settings.strength() - 15.7).abs() < 1e-4);
+        assert!(settings.step(1));
+        let blur_after = settings.strength();
+        settings.mode = MosaicMode::Pixel;
+        assert_eq!(settings.strength(), 16.0);
+        assert!(settings.step(-1));
+        assert_eq!(settings.strength(), 12.0);
+        settings.mode = MosaicMode::Gaussian;
+        assert_eq!(settings.strength(), blur_after);
+        cfg.mode = "Sticker".into();
+        cfg.strength = 22.0;
+        settings.apply_config(&cfg);
+        assert_eq!(settings.mode, MosaicMode::Sticker);
+        assert_eq!(settings.strength(), 22.0);
+    }
 }
 
 #[cfg(test)]
@@ -6090,6 +6521,239 @@ mod regression_tests {
         )?;
         manager.pins[&id].state.borrow_mut().info.scale_pct = 100.;
         Ok((directory, manager, id))
+    }
+
+    #[test]
+    fn pin_privacy_mask_preserves_original_coords_transforms_single_undo_and_clears_ocr_cache()
+    -> Result<()> {
+        let _desktop = NATIVE_WINDOW_TEST_LOCK.lock().unwrap();
+        let (directory, mut manager, id) = annotation_pin()?;
+        let hwnd = manager.pins[&id].hwnd;
+
+        // Context menu exposes 隐私遮挡 while keeping manual auto_mosaic intact.
+        {
+            let mut state = manager.pins[&id].state.borrow_mut();
+            let (menu, _) = state.build_menu(hwnd, false)?.unwrap();
+            let mut label = [0u16; 64];
+            let len = unsafe {
+                GetMenuStringW(
+                    menu,
+                    MENU_PRIVACY_MASK as u32,
+                    Some(&mut label),
+                    MF_BYCOMMAND,
+                )
+            };
+            assert!(len > 0);
+            assert_eq!(String::from_utf16_lossy(&label[..len as usize]), "隐私遮挡");
+            let mut auto_label = [0u16; 64];
+            let auto_len = unsafe { GetMenuStringW(menu, 49, Some(&mut auto_label), MF_BYCOMMAND) };
+            assert!(auto_len > 0);
+            unsafe {
+                let _ = DestroyMenu(menu);
+            }
+            state.menu_open = false;
+        }
+
+        // Apply rotation, flip, grayscale, and a cached OCR text selection with sensitive text.
+        let initial_revision = manager.image_revision(&id)?;
+        let ocr_seed = OcrResult {
+            text: "Alice".into(),
+            lines: vec![OcrLine {
+                text: "Alice".into(),
+                bounding_box: OcrBoundingBox {
+                    x: 60.0,
+                    y: 24.0,
+                    width: 80.0,
+                    height: 20.0,
+                },
+                words: vec![OcrWord {
+                    text: "Alice".into(),
+                    bounding_box: OcrBoundingBox {
+                        x: 60.0,
+                        y: 24.0,
+                        width: 80.0,
+                        height: 20.0,
+                    },
+                }],
+            }],
+        };
+        manager.set_ocr(&id, ocr_seed.clone())?;
+        {
+            let mut state = manager.pins[&id].state.borrow_mut();
+            state.change_transform(TransformAction::RotateRight)?;
+            state.change_transform(TransformAction::FlipHorizontal)?;
+            state.change_transform(TransformAction::Grayscale)?;
+            let snapshot = state.current_privacy_snapshot().unwrap();
+            let size = (state.image.width, state.image.height);
+            let job_id = state
+                .privacy
+                .begin_synthetic(snapshot, size, Point::default())
+                .unwrap();
+            // Duplicate trigger for unchanged state is ignored.
+            assert!(
+                state
+                    .privacy
+                    .begin_synthetic(snapshot, size, Point::default())
+                    .is_none()
+            );
+            assert_eq!(state.privacy_notice(), Some(PrivacyNotice::Detecting));
+            state.draw(hwnd)?;
+            let mut display_frame = state.full_resolution_image()?;
+            state.paint_privacy_notice(&mut display_frame, PrivacyNotice::Detecting)?;
+            assert!(display_frame.pixels.iter().any(|&channel| channel != 255));
+            // Notice overlays only the presented frame, never the exported or OCR image.
+            let exported = state.full_resolution_image()?;
+            assert!(exported.pixels.iter().all(|&channel| channel == 255));
+            let ocr_img = state
+                .scene
+                .render_preview(&state.image, state.editor.as_ref())?;
+            assert!(ocr_img.pixels.iter().all(|&channel| channel == 255));
+            state.privacy.push_synthetic_result(
+                job_id,
+                Ok(vec![
+                    crate::PrivacyMaskRegion {
+                        bounds: ui_rect(12., 16., 36., 36.),
+                        avatar: true,
+                    },
+                    crate::PrivacyMaskRegion {
+                        bounds: ui_rect(60., 24., 80., 20.),
+                        avatar: false,
+                    },
+                ]),
+            );
+        }
+        unsafe {
+            SendMessageW(
+                hwnd,
+                PRIVACY_READY_MESSAGE,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            );
+        }
+
+        // Verify original-coordinate marks, cleared OCR cache, bumped revision, transform hit-test,
+        // independent editing, and single-step batch undo.
+        {
+            let mut state = manager.pins[&id].state.borrow_mut();
+            assert_eq!(state.privacy_notice(), None);
+            assert!(state.ocr.is_none());
+            assert_ne!(state.image_revision, initial_revision);
+            assert_eq!(state.scene.marks().len(), 2);
+            assert!(matches!(
+                state.scene.marks()[0].kind,
+                MarkKind::Mosaic {
+                    bounds,
+                    mode: MosaicMode::Sticker,
+                    ..
+                } if bounds == ui_rect(12., 16., 36., 36.)
+            ));
+            assert!(matches!(
+                state.scene.marks()[1].kind,
+                MarkKind::Mosaic {
+                    bounds,
+                    mode: MosaicMode::Stripe,
+                    ..
+                } if bounds == ui_rect(60., 24., 80., 20.)
+            ));
+            // Display coordinates map back to original image coordinates under active transform.
+            let display_avatar = state.transform.map_point(
+                Point { x: 30., y: 34. },
+                state.image.width as f64,
+                state.image.height as f64,
+            );
+            let mapped = state.source_point(display_avatar);
+            assert_eq!(
+                state.scene.select(mapped, 4.0),
+                Some(state.scene.marks()[0].id)
+            );
+            state.scene.delete_selected();
+            assert_eq!(state.scene.marks().len(), 1);
+            assert!(state.scene.undo());
+            assert_eq!(state.scene.marks().len(), 2);
+            // Single undo removes the whole privacy batch.
+            assert!(state.scene.undo());
+            assert!(state.scene.marks().is_empty());
+        }
+
+        // Empty result preserves existing OCR cache, shows Empty notice, and clears on timer.
+        manager.set_ocr(&id, ocr_seed)?;
+        {
+            let mut state = manager.pins[&id].state.borrow_mut();
+            let snapshot = state.current_privacy_snapshot().unwrap();
+            let size = (state.image.width, state.image.height);
+            let empty_id = state
+                .privacy
+                .begin_synthetic(snapshot, size, Point::default())
+                .unwrap();
+            state
+                .privacy
+                .push_synthetic_result(empty_id, Ok(Vec::new()));
+        }
+        unsafe {
+            SendMessageW(
+                hwnd,
+                PRIVACY_READY_MESSAGE,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            );
+        }
+        {
+            let state = manager.pins[&id].state.borrow();
+            assert!(state.ocr.is_some());
+            assert_eq!(state.privacy_notice(), Some(PrivacyNotice::Empty));
+        }
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_TIMER,
+                Some(WPARAM(PRIVACY_NOTICE_TIMER_ID)),
+                Some(LPARAM(0)),
+            );
+        }
+        assert_eq!(manager.pins[&id].state.borrow().privacy_notice(), None);
+
+        // Existing manual auto_mosaic keeps working, and image replacement rejects stale privacy.
+        {
+            let mut state = manager.pins[&id].state.borrow_mut();
+            state.add_auto_mosaic(ui_rect(0., 0., 256., 192.));
+            assert_eq!(state.scene.marks().len(), 1);
+            assert!(matches!(
+                state.scene.marks()[0].kind,
+                MarkKind::AutoMosaic { .. }
+            ));
+
+            let snapshot = state.current_privacy_snapshot().unwrap();
+            let size = (state.image.width, state.image.height);
+            let stale_id = state
+                .privacy
+                .begin_synthetic(snapshot, size, Point::default())
+                .unwrap();
+            state.replace_image(CapturedImage {
+                width: 128,
+                height: 96,
+                pixels: vec![128; 128 * 96 * 4],
+            });
+            state.privacy.push_synthetic_result(
+                stale_id,
+                Ok(vec![crate::PrivacyMaskRegion {
+                    bounds: ui_rect(10., 10., 40., 40.),
+                    avatar: true,
+                }]),
+            );
+        }
+        unsafe {
+            SendMessageW(
+                hwnd,
+                PRIVACY_READY_MESSAGE,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            );
+        }
+        assert!(manager.pins[&id].state.borrow().scene.marks().is_empty());
+
+        drop(manager);
+        std::fs::remove_dir_all(directory)?;
+        Ok(())
     }
 
     #[test]
@@ -6406,6 +7070,130 @@ mod regression_tests {
                 state.render_cache.as_ref().unwrap().image.pixels,
                 state.full_resolution_image()?.pixels
             );
+        }
+        drop(manager);
+        std::fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn pin_mark_handles_flip_across_axes_with_transformed_cursors_one_undo_and_cancel() -> Result<()>
+    {
+        let _desktop = NATIVE_WINDOW_TEST_LOCK.lock().unwrap();
+        let (directory, manager, id) = annotation_pin()?;
+        let pin = &manager.pins[&id];
+        let initial = ui_rect(40., 40., 80., 60.); // x: [40, 120], y: [40, 100]
+
+        for kind in [
+            MarkKind::Rectangle { bounds: initial },
+            MarkKind::RoundedRectangle {
+                bounds: initial,
+                radius: 10.,
+            },
+            MarkKind::Ellipse { bounds: initial },
+            MarkKind::Mosaic {
+                bounds: initial,
+                mode: MosaicMode::Pixel,
+                strength: 8.,
+            },
+        ] {
+            let mark_id = {
+                let mut state = pin.state.borrow_mut();
+                state.scene = Scene::default();
+                state.transform = PinTransform::default();
+                state.scene.add(kind, MarkStyle::default())
+            };
+            // Pull bottom-left handle (6) across right and top edges, checking cursors and anchor (120, 40).
+            let sw = Point { x: 40., y: 100. };
+            {
+                let mut state = pin.state.borrow_mut();
+                assert_eq!(state.pointer_cursor(sw, false), IDC_SIZENESW);
+                assert!(state.begin_mark_edit(sw));
+                state.drag_mark(Point { x: 160., y: 90. });
+                assert_eq!(
+                    state.scene.mark(mark_id).unwrap().bounds(),
+                    ui_rect(120., 40., 40., 50.)
+                );
+                assert_eq!(
+                    state.pointer_cursor(Point { x: 160., y: 90. }, false),
+                    IDC_SIZENWSE
+                );
+                // Rotated 90° clockwise swaps NWSE <-> NESW for the active flipped handle.
+                state.transform.quarter_turns = 1;
+                assert_eq!(
+                    state.pointer_cursor(Point { x: 160., y: 90. }, false),
+                    IDC_SIZENESW
+                );
+                state.transform.quarter_turns = 0;
+
+                state.drag_mark(Point { x: 160., y: 10. });
+                assert_eq!(
+                    state.scene.mark(mark_id).unwrap().bounds(),
+                    ui_rect(120., 10., 40., 30.)
+                );
+                assert_eq!(
+                    state.pointer_cursor(Point { x: 160., y: 10. }, false),
+                    IDC_SIZENESW
+                );
+
+                // Oscillate around the minimum size without moving anchor (120, 40).
+                state.drag_mark(Point { x: 120.5, y: 40.5 });
+                assert_eq!(
+                    state.scene.mark(mark_id).unwrap().bounds(),
+                    ui_rect(120., 40., 2., 2.)
+                );
+                state.drag_mark(Point { x: 119.5, y: 39.5 });
+                assert_eq!(
+                    state.scene.mark(mark_id).unwrap().bounds(),
+                    ui_rect(118., 38., 2., 2.)
+                );
+                state.drag_mark(Point { x: 150., y: 20. });
+                assert!(state.finish_mark_edit());
+                assert_eq!(
+                    state.scene.mark(mark_id).unwrap().bounds(),
+                    ui_rect(120., 20., 30., 20.)
+                );
+                assert_eq!(
+                    state
+                        .scene
+                        .mark(mark_id)
+                        .unwrap()
+                        .handle_at(Point { x: 150., y: 20. }, 8.),
+                    Some(2)
+                );
+                assert_eq!(
+                    state
+                        .scene
+                        .hit_test_or_selected(Point { x: 135., y: 30. }, 8.),
+                    Some(mark_id)
+                );
+                assert!(state.scene.undo());
+                assert_eq!(state.scene.mark(mark_id).unwrap().bounds(), initial);
+            }
+
+            // Edge handles only change one axis and WM_CANCELMODE / WM_RBUTTONUP restore original bounds.
+            let right_mid = Point { x: 120., y: 70. };
+            for cancel_msg in [WM_CANCELMODE, WM_RBUTTONUP] {
+                mark_pointer(pin.hwnd, WM_LBUTTONDOWN, right_mid);
+                mark_pointer(pin.hwnd, WM_MOUSEMOVE, Point { x: 10., y: 150. });
+                {
+                    let state = pin.state.borrow();
+                    assert_eq!(
+                        state.scene.mark(mark_id).unwrap().bounds(),
+                        ui_rect(10., 40., 30., 60.)
+                    );
+                    assert_eq!(
+                        state.pointer_cursor(Point { x: 10., y: 150. }, false),
+                        IDC_SIZEWE
+                    );
+                }
+                mark_pointer(pin.hwnd, cancel_msg, Point::default());
+                {
+                    let state = pin.state.borrow();
+                    assert!(state.edit_drag.is_none());
+                    assert_eq!(state.scene.mark(mark_id).unwrap().bounds(), initial);
+                }
+            }
         }
         drop(manager);
         std::fs::remove_dir_all(directory)?;

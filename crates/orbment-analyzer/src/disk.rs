@@ -16,6 +16,45 @@ use std::{
 const DIRECTORY: u16 = 1;
 const REPARSE_POINT: u16 = 16;
 const RECORD_MASK: u64 = 0x0000_ffff_ffff_ffff;
+const DRIVE_FIXED: u32 = 3;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LocalDrive {
+    pub root: String,
+    pub letter: char,
+    pub label: String,
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+}
+
+impl LocalDrive {
+    pub fn used_bytes(&self) -> u64 {
+        self.total_bytes.saturating_sub(self.free_bytes)
+    }
+
+    pub fn used_ratio(&self) -> f32 {
+        if self.total_bytes == 0 {
+            0.0
+        } else {
+            (self.used_bytes() as f64 / self.total_bytes as f64).clamp(0.0, 1.0) as f32
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DiskScopeSummary {
+    pub root_target: String,
+    pub scope_target: String,
+    pub top_files: Vec<DiskEntry>,
+    pub extensions: Vec<ExtensionStat>,
+    pub logical_size: u64,
+    pub allocated_size: u64,
+    pub matched_logical_size: u64,
+    pub matched_allocated_size: u64,
+    pub file_count: u64,
+    pub directory_count: u64,
+    pub matched_file_count: u64,
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct DiskEntry {
@@ -260,6 +299,17 @@ impl TopFiles {
             limit,
             heap: BinaryHeap::with_capacity(limit.min(1024)),
         }
+    }
+
+    fn might_accept(&self, size: u64) -> bool {
+        if self.limit == 0 {
+            return false;
+        }
+        self.heap.len() < self.limit
+            || self
+                .heap
+                .peek()
+                .is_some_and(|(Reverse(min_size), _, _)| size >= *min_size)
     }
 
     fn consider(&mut self, size: u64, path: &str, position: usize) {
@@ -636,6 +686,360 @@ pub fn analyze(
         file_count,
         directory_count,
     })
+}
+
+fn scoped_node_path<'a>(
+    tree: &MftTree,
+    subtree: &'a SubtreeIndex,
+    node: &SubtreeNode,
+    name: &str,
+    path_stack: &[(usize, String)],
+    path_buf: &'a mut String,
+) -> &'a str {
+    if node.parent.is_some() {
+        let parent_path = &path_stack
+            .last()
+            .expect("Active ancestor path must be on stack")
+            .1;
+        if !join_child_path_into(parent_path, name, path_buf) {
+            path_buf.clear();
+            path_buf.push_str(&tree.path(node.source).to_string_lossy());
+        }
+        path_buf.as_str()
+    } else {
+        subtree.root_path.as_str()
+    }
+}
+
+pub fn analyze_scope(
+    tree: &MftTree,
+    root_target: &Path,
+    scope_target: &Path,
+    config: &DiskAnalyzerConfig,
+    filter: &str,
+) -> Result<DiskScopeSummary, String> {
+    let mut query = DiskQuery::parse(filter)?;
+    let subtree = walk_subtree(tree, scope_target)?;
+    let root_norm = normalized_path(&root_target.to_string_lossy());
+    if root_norm.is_empty() {
+        return Err("A disk analysis target is required".into());
+    }
+    let scope_norm = normalized_path(&subtree.root_path);
+    let needs_path = query.needs_path();
+    let (root_path, ancestor_matched) = if scope_norm == root_norm {
+        (subtree.root_path.clone(), false)
+    } else {
+        let mut current = tree.nodes[subtree.nodes[0].source].parent_index;
+        let mut remaining = tree.nodes.len();
+        let mut matched_root = None;
+        let mut inherited = false;
+        while current != u32::MAX && remaining > 0 {
+            remaining -= 1;
+            let index = current as usize;
+            let Some(source) = tree.nodes.get(index) else {
+                break;
+            };
+            let path = tree.path(index).to_string_lossy().into_owned();
+            if !query.is_empty() && !inherited {
+                let name = tree.name(index);
+                if query.matches_disk_without_path(name, 0, source.modified_time_ns100, true)
+                    && (!needs_path || query.matches_disk_path_terms(&path))
+                {
+                    inherited = true;
+                }
+            }
+            if normalized_path(&path) == root_norm {
+                matched_root = Some(path);
+                break;
+            }
+            current = source.parent_index;
+        }
+        let root_path = matched_root.ok_or_else(|| {
+            format!(
+                "Scope is outside the active disk target: {}",
+                scope_target.display()
+            )
+        })?;
+        (root_path, inherited)
+    };
+
+    let mut extensions = HashMap::<String, ExtensionStat>::new();
+    let mut ext_buf = String::new();
+    let mut top_files = TopFiles::new(config.max_top_files as usize);
+    let mut file_count = 0u64;
+    let mut directory_count = 0u64;
+    let mut matched_file_count = 0u64;
+    let mut matched_logical_size = 0u64;
+    let mut matched_allocated_size = 0u64;
+    let mut path_stack: Vec<(usize, String)> = Vec::with_capacity(32);
+    let mut path_buf = String::new();
+    let len = subtree.nodes.len();
+
+    if query.is_empty() || ancestor_matched {
+        for (position, node) in subtree.nodes.iter().enumerate() {
+            let name = tree.name(node.source);
+            if let Some(parent) = node.parent {
+                while path_stack.last().is_some_and(|(pos, _)| *pos != parent) {
+                    path_stack.pop();
+                }
+            }
+            if node.is_directory {
+                directory_count += 1;
+                let has_children = subtree
+                    .nodes
+                    .get(position + 1)
+                    .is_some_and(|next| next.parent == Some(position));
+                if has_children {
+                    let dir_path =
+                        scoped_node_path(tree, &subtree, node, name, &path_stack, &mut path_buf)
+                            .to_owned();
+                    path_stack.push((position, dir_path));
+                }
+            } else {
+                file_count += 1;
+                matched_file_count += 1;
+                matched_logical_size += node.logical_size;
+                matched_allocated_size += node.allocated_size;
+                record_extension(
+                    &mut extensions,
+                    &mut ext_buf,
+                    name,
+                    node.logical_size,
+                    node.allocated_size,
+                );
+                let size = if config.show_allocated_size {
+                    node.allocated_size
+                } else {
+                    node.logical_size
+                };
+                if top_files.might_accept(size) {
+                    let file_path =
+                        scoped_node_path(tree, &subtree, node, name, &path_stack, &mut path_buf);
+                    top_files.consider(size, file_path, position);
+                }
+            }
+        }
+    } else {
+        let mut inherited_match = vec![false; len];
+        for (position, node) in subtree.nodes.iter().enumerate() {
+            let name = tree.name(node.source);
+            if let Some(parent) = node.parent {
+                while path_stack.last().is_some_and(|(pos, _)| *pos != parent) {
+                    path_stack.pop();
+                }
+            }
+            let parent_matches = node.parent.is_some_and(|parent| inherited_match[parent]);
+            let mut path_ready = false;
+            let matches = if parent_matches {
+                true
+            } else {
+                let source = &tree.nodes[node.source];
+                if !query.matches_disk_without_path(
+                    name,
+                    node.logical_size,
+                    source.modified_time_ns100,
+                    node.is_directory,
+                ) {
+                    false
+                } else if !needs_path {
+                    true
+                } else {
+                    let candidate_path =
+                        scoped_node_path(tree, &subtree, node, name, &path_stack, &mut path_buf);
+                    path_ready = true;
+                    query.matches_disk_path_terms(candidate_path)
+                }
+            };
+            if node.is_directory {
+                directory_count += 1;
+                inherited_match[position] = matches;
+                let has_children = subtree
+                    .nodes
+                    .get(position + 1)
+                    .is_some_and(|next| next.parent == Some(position));
+                if has_children {
+                    let dir_path = if path_ready {
+                        if node.parent.is_some() {
+                            path_buf.clone()
+                        } else {
+                            subtree.root_path.clone()
+                        }
+                    } else {
+                        scoped_node_path(tree, &subtree, node, name, &path_stack, &mut path_buf)
+                            .to_owned()
+                    };
+                    path_stack.push((position, dir_path));
+                }
+            } else {
+                file_count += 1;
+                if matches {
+                    matched_file_count += 1;
+                    matched_logical_size += node.logical_size;
+                    matched_allocated_size += node.allocated_size;
+                    record_extension(
+                        &mut extensions,
+                        &mut ext_buf,
+                        name,
+                        node.logical_size,
+                        node.allocated_size,
+                    );
+                    let size = if config.show_allocated_size {
+                        node.allocated_size
+                    } else {
+                        node.logical_size
+                    };
+                    if top_files.might_accept(size) {
+                        let file_path = if path_ready {
+                            if node.parent.is_some() {
+                                path_buf.as_str()
+                            } else {
+                                subtree.root_path.as_str()
+                            }
+                        } else {
+                            scoped_node_path(tree, &subtree, node, name, &path_stack, &mut path_buf)
+                        };
+                        top_files.consider(size, file_path, position);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut extensions: Vec<_> = extensions.into_values().collect();
+    extensions.sort_unstable_by(|a, b| {
+        let a_size = if config.show_allocated_size {
+            a.allocated_size
+        } else {
+            a.logical_size
+        };
+        let b_size = if config.show_allocated_size {
+            b.allocated_size
+        } else {
+            b.logical_size
+        };
+        b_size
+            .cmp(&a_size)
+            .then_with(|| a.extension.cmp(&b.extension))
+    });
+    let root = &subtree.nodes[0];
+    Ok(DiskScopeSummary {
+        root_target: root_path,
+        scope_target: subtree.root_path.clone(),
+        top_files: top_files.into_entries(tree, &subtree),
+        extensions,
+        logical_size: root.logical_size,
+        allocated_size: root.allocated_size,
+        matched_logical_size,
+        matched_allocated_size,
+        file_count,
+        directory_count,
+        matched_file_count,
+    })
+}
+
+fn collect_fixed_drives<FType, FSpace, FLabel>(
+    drive_mask: u32,
+    mut drive_type: FType,
+    mut disk_space: FSpace,
+    mut volume_label: FLabel,
+) -> Vec<LocalDrive>
+where
+    FType: FnMut(&str) -> u32,
+    FSpace: FnMut(&str) -> Option<(u64, u64)>,
+    FLabel: FnMut(&str) -> Option<String>,
+{
+    let mut drives = Vec::new();
+    for offset in 0..26u8 {
+        if drive_mask & (1u32 << offset) == 0 {
+            continue;
+        }
+        let letter = (b'A' + offset) as char;
+        let root = format!("{letter}:\\");
+        if drive_type(&root) != DRIVE_FIXED {
+            continue;
+        }
+        let Some((total_bytes, free_bytes)) = disk_space(&root) else {
+            continue;
+        };
+        if total_bytes == 0 {
+            continue;
+        }
+        let free_bytes = free_bytes.min(total_bytes);
+        let label = volume_label(&root)
+            .map(|value| value.trim().to_owned())
+            .unwrap_or_default();
+        drives.push(LocalDrive {
+            root,
+            letter,
+            label,
+            total_bytes,
+            free_bytes,
+        });
+    }
+    drives
+}
+
+pub fn list_fixed_drives() -> Vec<LocalDrive> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{
+        Win32::Storage::FileSystem::{
+            GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
+        },
+        core::PCWSTR,
+    };
+
+    let mask = unsafe { GetLogicalDrives() };
+    if mask == 0 {
+        return Vec::new();
+    }
+    let to_wide = |root: &str| -> Vec<u16> {
+        std::ffi::OsStr::new(root)
+            .encode_wide()
+            .chain(Some(0))
+            .collect()
+    };
+    collect_fixed_drives(
+        mask,
+        |root| {
+            let wide = to_wide(root);
+            unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) }
+        },
+        |root| {
+            let wide = to_wide(root);
+            let mut available = 0u64;
+            let mut total = 0u64;
+            unsafe {
+                GetDiskFreeSpaceExW(
+                    PCWSTR(wide.as_ptr()),
+                    Some(&mut available),
+                    Some(&mut total),
+                    None,
+                )
+            }
+            .ok()?;
+            Some((total, available))
+        },
+        |root| {
+            let wide = to_wide(root);
+            let mut buffer = [0u16; 261];
+            unsafe {
+                GetVolumeInformationW(
+                    PCWSTR(wide.as_ptr()),
+                    Some(&mut buffer),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .ok()?;
+            let length = buffer
+                .iter()
+                .position(|&ch| ch == 0)
+                .unwrap_or(buffer.len());
+            Some(String::from_utf16_lossy(&buffer[..length]))
+        },
+    )
 }
 
 pub fn top_consumers(
@@ -1107,5 +1511,147 @@ mod tests {
         assert_eq!(single.treemap.id, r"C:\other\note.TXT");
         assert_eq!(single.treemap.bytes, 0);
         assert!(single.top_files.is_empty());
+    }
+
+    #[test]
+    fn analyze_scope_computes_true_subtree_top_files_and_matching_extensions() {
+        let tree = build_tree(
+            11,
+            b'C' as u16,
+            &[
+                (r"C:\", u32::MAX, 5, DIRECTORY, 0, 0),
+                ("huge.iso", 0, 6, 0, 10_000, 16_384),
+                ("projects", 0, 7, DIRECTORY, 0, 0),
+                ("app", 2, 8, DIRECTORY, 0, 0),
+                ("video.mp4", 3, 9, 0, 500, 4_096),
+                ("clip.mp4", 3, 10, 0, 300, 8_192),
+                ("notes.txt", 3, 11, 0, 900, 4_096),
+            ],
+        );
+        let mut config = DiskAnalyzerConfig {
+            show_free_space: false,
+            show_allocated_size: false,
+            max_top_files: 1,
+            ..Default::default()
+        };
+
+        // Full-drive Top-1 only contains huge.iso, yet scoped Top-1 inside C:\projects\app must find notes.txt.
+        let root_report = analyze(&tree, Path::new(r"C:\"), &config, "").unwrap();
+        assert_eq!(root_report.top_files.len(), 1);
+        assert_eq!(root_report.top_files[0].path, r"C:\huge.iso");
+
+        let scope = analyze_scope(
+            &tree,
+            Path::new(r"C:\"),
+            Path::new(r"C:\projects\app"),
+            &config,
+            "",
+        )
+        .unwrap();
+        assert_eq!(scope.root_target, r"C:\");
+        assert_eq!(scope.scope_target, r"C:\projects\app");
+        assert_eq!(scope.top_files.len(), 1);
+        assert_eq!(scope.top_files[0].path, r"C:\projects\app\notes.txt");
+        assert_eq!(scope.file_count, 3);
+        assert_eq!(scope.matched_file_count, 3);
+        assert_eq!(scope.matched_logical_size, 1_700);
+        assert_eq!(scope.extensions.len(), 2);
+
+        // Filtering limits both top_files and extension stats to matching files in the scope.
+        let filtered = analyze_scope(
+            &tree,
+            Path::new(r"C:\"),
+            Path::new(r"C:\projects\app"),
+            &config,
+            "*.mp4",
+        )
+        .unwrap();
+        assert_eq!(filtered.top_files.len(), 1);
+        assert_eq!(filtered.top_files[0].path, r"C:\projects\app\video.mp4");
+        assert_eq!(filtered.matched_file_count, 2);
+        assert_eq!(filtered.matched_logical_size, 800);
+        assert_eq!(filtered.extensions.len(), 1);
+        assert_eq!(filtered.extensions[0].extension, "mp4");
+        assert_eq!(filtered.extensions[0].file_count, 2);
+
+        // Switching to allocated size re-ranks clip.mp4 above video.mp4.
+        config.show_allocated_size = true;
+        let allocated = analyze_scope(
+            &tree,
+            Path::new(r"C:\"),
+            Path::new(r"C:\projects\app"),
+            &config,
+            "*.mp4",
+        )
+        .unwrap();
+        assert_eq!(allocated.top_files[0].path, r"C:\projects\app\clip.mp4");
+
+        // Matching an ancestor directory ("projects") inherits down into its drilled descendant ("app").
+        let inherited = analyze_scope(
+            &tree,
+            Path::new(r"C:\"),
+            Path::new(r"C:\projects\app"),
+            &config,
+            "projects",
+        )
+        .unwrap();
+        assert_eq!(inherited.matched_file_count, 3);
+        assert_eq!(inherited.extensions.len(), 2);
+
+        // Rejects a scope outside the active root target.
+        assert!(
+            analyze_scope(
+                &tree,
+                Path::new(r"C:\projects"),
+                Path::new(r"C:\"),
+                &config,
+                "",
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn collect_fixed_drives_skips_remote_removable_and_zero_capacity_volumes() {
+        let mask = (1u32 << (b'C' - b'A'))
+            | (1u32 << (b'D' - b'A'))
+            | (1u32 << (b'E' - b'A'))
+            | (1u32 << (b'F' - b'A'))
+            | (1u32 << (b'Z' - b'A'));
+        let mut probed_space = Vec::new();
+        let drives = collect_fixed_drives(
+            mask,
+            |root| match root {
+                r"C:\" | r"D:\" | r"F:\" => DRIVE_FIXED,
+                r"E:\" => 2, // DRIVE_REMOVABLE
+                r"Z:\" => 4, // DRIVE_REMOTE
+                _ => 0,
+            },
+            |root| {
+                probed_space.push(root.to_owned());
+                match root {
+                    r"C:\" => Some((1000, 250)),
+                    r"D:\" => Some((2000, 2500)),
+                    r"F:\" => Some((0, 0)),
+                    _ => None,
+                }
+            },
+            |root| match root {
+                r"C:\" => Some(" 系统 ".into()),
+                _ => None,
+            },
+        );
+        // Removable and network drives must never be probed for free space.
+        assert_eq!(probed_space, vec![r"C:\", r"D:\", r"F:\"]);
+        assert_eq!(drives.len(), 2);
+        assert_eq!(drives[0].root, r"C:\");
+        assert_eq!(drives[0].letter, 'C');
+        assert_eq!(drives[0].label, "系统");
+        assert_eq!(drives[0].used_bytes(), 750);
+        assert!((drives[0].used_ratio() - 0.75).abs() < 0.001);
+        assert_eq!(drives[1].root, r"D:\");
+        assert!(drives[1].label.is_empty());
+        assert_eq!(drives[1].free_bytes, 2000);
+        assert_eq!(drives[1].used_bytes(), 0);
     }
 }

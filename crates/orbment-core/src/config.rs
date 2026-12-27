@@ -1008,6 +1008,106 @@ config_section!(MouseGestureBinding {
     gesture: String = "drag".into(),
     action: String = "vision.pin_last".into(),
 });
+pub const CAPTURE_TOOLBAR_DEFAULT_PRIMARY: &[&str] = &[
+    "rectangle",
+    "pen",
+    "arrow",
+    "text",
+    "mosaic",
+    "privacy",
+    "undo",
+    "longshot",
+    "record",
+    "ocr",
+    "quick_ask",
+    "pin",
+    "save",
+    "copy",
+    "cancel",
+];
+
+pub const CAPTURE_TOOLBAR_DEFAULT_MORE: &[&str] = &["circle", "serial", "eraser"];
+
+pub const CAPTURE_TOOLBAR_PINNED_PRIMARY: &[&str] = &["copy", "cancel", "record"];
+
+config_section!(VisionCaptureToolbarConfig {
+    primary: Vec<String> = CAPTURE_TOOLBAR_DEFAULT_PRIMARY
+        .iter()
+        .map(|&id| id.to_owned())
+        .collect(),
+    more: Vec<String> = CAPTURE_TOOLBAR_DEFAULT_MORE
+        .iter()
+        .map(|&id| id.to_owned())
+        .collect(),
+});
+
+impl VisionCaptureToolbarConfig {
+    pub fn is_known_tool(id: &str) -> bool {
+        CAPTURE_TOOLBAR_DEFAULT_PRIMARY.contains(&id) || CAPTURE_TOOLBAR_DEFAULT_MORE.contains(&id)
+    }
+
+    pub fn is_pinned_primary(id: &str) -> bool {
+        CAPTURE_TOOLBAR_PINNED_PRIMARY.contains(&id)
+    }
+
+    /// Returns deduplicated `(primary, more)` containing every known tool, keeping pinned
+    /// tools in `primary` and inserting omitted tools beside their default neighbors.
+    pub fn resolved(&self) -> (Vec<&'static str>, Vec<&'static str>) {
+        let mut primary = Vec::with_capacity(
+            CAPTURE_TOOLBAR_DEFAULT_PRIMARY.len() + CAPTURE_TOOLBAR_DEFAULT_MORE.len(),
+        );
+        let mut more = Vec::with_capacity(CAPTURE_TOOLBAR_DEFAULT_MORE.len());
+        let mut seen = std::collections::BTreeSet::new();
+
+        let canonical = |id: &str| {
+            CAPTURE_TOOLBAR_DEFAULT_PRIMARY
+                .iter()
+                .chain(CAPTURE_TOOLBAR_DEFAULT_MORE.iter())
+                .copied()
+                .find(|&known| known == id)
+        };
+
+        for raw in &self.primary {
+            if let Some(id) = canonical(raw)
+                && seen.insert(id)
+            {
+                primary.push(id);
+            }
+        }
+        for raw in &self.more {
+            if let Some(id) = canonical(raw)
+                && seen.insert(id)
+            {
+                if Self::is_pinned_primary(id) {
+                    primary.push(id);
+                } else {
+                    more.push(id);
+                }
+            }
+        }
+        for (idx, &id) in CAPTURE_TOOLBAR_DEFAULT_PRIMARY.iter().enumerate() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if idx > 0
+                && let Some(pos) = primary
+                    .iter()
+                    .position(|&item| item == CAPTURE_TOOLBAR_DEFAULT_PRIMARY[idx - 1])
+            {
+                primary.insert(pos + 1, id);
+            } else {
+                primary.push(id);
+            }
+        }
+        for &id in CAPTURE_TOOLBAR_DEFAULT_MORE {
+            if seen.insert(id) {
+                more.push(id);
+            }
+        }
+        (primary, more)
+    }
+}
+
 config_section!(VisionScreenshotConfig {
     confirm_on_close_by_key: bool = false,
     select_mode: String = "Smart".into(),
@@ -1017,6 +1117,7 @@ config_section!(VisionScreenshotConfig {
     unselected_mask_color: String = "80000000".into(),
     border_color: String = "ff5e91e6".into(),
     action_bar_buttons: u32 = 127,
+    toolbar: VisionCaptureToolbarConfig = Default::default(),
 });
 config_section!(VisionMarkConfig {
     edit_item_order: Vec<Vec<String>> = [
@@ -1030,6 +1131,7 @@ config_section!(VisionMarkConfig {
     geometry: VisionStrokeConfig = Default::default(),
     pencil: VisionStrokeConfig = Default::default(),
     marker: VisionStrokeConfig = VisionStrokeConfig { width: 16.0, ..Default::default() },
+    privacy_masks: VisionPrivacyMaskConfig = Default::default(),
     mosaic: VisionMosaicConfig = Default::default(),
     auto_mosaic: VisionMosaicConfig = VisionMosaicConfig { strength: 15.7, ..Default::default() },
     serial: VisionSerialConfig = Default::default(),
@@ -1048,6 +1150,15 @@ config_section!(VisionStrokeConfig {
     text_direction: String = "Auto".into(),
     text: VisionTextConfig = Default::default(),
 });
+pub const PRIVACY_MODES: &[&str] = &["Solid", "Stripe", "Dot", "Grid", "Sticker"];
+config_section!(VisionPrivacyMaskConfig {
+    identity_mode: String = "Stripe".into(),
+    avatar_mode: String = "Sticker".into(),
+    identity_color_argb: String = "ff26594f".into(),
+    avatar_color_argb: String = "ff186a5b".into(),
+});
+pub const MOSAIC_MODES: &[&str] = &["Pixel", "Blur", "Solid", "Stripe", "Dot", "Grid", "Sticker"];
+
 config_section!(VisionMosaicConfig {
     mode: String = "Pixel".into(),
     strength: f32 = 21.24,
@@ -2083,6 +2194,24 @@ impl VisionConfig {
                 tr("config.invalid_value")
             );
         }
+        let mut toolbar_tools = std::collections::BTreeSet::new();
+        for tool in &self.screenshot.toolbar.primary {
+            ensure!(
+                VisionCaptureToolbarConfig::is_known_tool(tool)
+                    && toolbar_tools.insert(tool.as_str()),
+                "{}: vision.screenshot.toolbar",
+                tr("config.invalid_value")
+            );
+        }
+        for tool in &self.screenshot.toolbar.more {
+            ensure!(
+                VisionCaptureToolbarConfig::is_known_tool(tool)
+                    && !VisionCaptureToolbarConfig::is_pinned_primary(tool)
+                    && toolbar_tools.insert(tool.as_str()),
+                "{}: vision.screenshot.toolbar",
+                tr("config.invalid_value")
+            );
+        }
         let mut tools = std::collections::BTreeSet::new();
         for group in &self.mark.edit_item_order {
             ensure!(
@@ -2128,9 +2257,18 @@ impl VisionConfig {
                 tr("config.invalid_value")
             );
         }
+        let privacy = &self.mark.privacy_masks;
+        ensure!(
+            PRIVACY_MODES.contains(&privacy.identity_mode.as_str())
+                && PRIVACY_MODES.contains(&privacy.avatar_mode.as_str())
+                && color(&privacy.identity_color_argb)
+                && color(&privacy.avatar_color_argb),
+            "{}: vision.mark.privacy_masks",
+            tr("config.invalid_value")
+        );
         for mosaic in [&self.mark.mosaic, &self.mark.auto_mosaic] {
             ensure!(
-                ["Pixel", "Blur"].contains(&mosaic.mode.as_str())
+                MOSAIC_MODES.contains(&mosaic.mode.as_str())
                     && mosaic.strength.is_finite()
                     && mosaic.strength > 0.0,
                 "{}: vision.mark.mosaic",
@@ -3718,6 +3856,85 @@ max_tokens = 2048
     }
 
     #[test]
+    fn capture_toolbar_config_keeps_legacy_toml_and_enforces_pinned_tools() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "orbment-capture-toolbar-config-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir)?;
+        fs::write(
+            dir.join("config.toml"),
+            "[vision.screenshot]\naction_bar_buttons = 99\n",
+        )?;
+        let mut store = ConfigStore::load(&dir)?;
+        assert_eq!(store.config.vision.screenshot.action_bar_buttons, 99);
+        let (primary, more) = store.config.vision.screenshot.toolbar.resolved();
+        let mosaic_idx = primary.iter().position(|&id| id == "mosaic").unwrap();
+        assert_eq!(primary.get(mosaic_idx + 1), Some(&"privacy"));
+        let longshot_idx = primary.iter().position(|&id| id == "longshot").unwrap();
+        assert_eq!(primary.get(longshot_idx + 1), Some(&"record"));
+        assert_eq!(more, vec!["circle", "serial", "eraser"]);
+
+        let partial = VisionCaptureToolbarConfig {
+            primary: vec![
+                "rectangle".into(),
+                "mosaic".into(),
+                "longshot".into(),
+                "copy".into(),
+                "cancel".into(),
+            ],
+            more: vec!["eraser".into()],
+        };
+        let (resolved_primary, resolved_more) = partial.resolved();
+        let m_idx = resolved_primary
+            .iter()
+            .position(|&id| id == "mosaic")
+            .unwrap();
+        assert_eq!(resolved_primary.get(m_idx + 1), Some(&"privacy"));
+        let l_idx = resolved_primary
+            .iter()
+            .position(|&id| id == "longshot")
+            .unwrap();
+        assert_eq!(resolved_primary.get(l_idx + 1), Some(&"record"));
+        assert!(resolved_more.contains(&"eraser"));
+
+        let custom = serde_json::json!({
+            "primary": [
+                "record", "rectangle", "pen", "arrow", "text", "mosaic", "undo", "longshot",
+                "ocr", "quick_ask", "pin", "save", "eraser", "copy", "cancel"
+            ],
+            "more": ["privacy", "circle", "serial"]
+        });
+        store.set_json("vision.screenshot.toolbar", custom)?;
+        let reloaded = ConfigStore::load(&dir)?;
+        assert_eq!(reloaded.config.vision.screenshot.action_bar_buttons, 99);
+        assert_eq!(
+            reloaded.config.vision.screenshot.toolbar.primary[0],
+            "record"
+        );
+        assert_eq!(
+            reloaded.config.vision.screenshot.toolbar.more,
+            vec!["privacy", "circle", "serial"]
+        );
+
+        for invalid in [
+            serde_json::json!({"primary": ["copy", "cancel"], "more": ["record"]}),
+            serde_json::json!({"primary": ["record", "cancel"], "more": ["copy"]}),
+            serde_json::json!({"primary": ["record", "copy"], "more": ["cancel"]}),
+            serde_json::json!({"primary": ["record", "unknown_tool"], "more": []}),
+            serde_json::json!({"primary": ["record", "pen"], "more": ["pen"]}),
+        ] {
+            assert!(
+                store
+                    .set_json("vision.screenshot.toolbar", invalid)
+                    .is_err()
+            );
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn clipboard_deletion_checks_protection_before_confirmation() {
         use ClipboardDeletePolicy::{Allowed, ConfirmationRequired, Protected};
         let mut config = ClipboardContentConfig::default();
@@ -3983,6 +4200,48 @@ max_tokens = 2048
         assert!(!explicit.transparent_background);
         assert!(explicit.horizontal_arrange);
         assert_eq!(explicit.item_order, vec![4, 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn vision_mosaic_modes_accept_opaque_styles_and_preserve_legacy_configs() -> Result<()> {
+        for mode in MOSAIC_MODES {
+            let config = VisionConfig {
+                mark: VisionMarkConfig {
+                    mosaic: VisionMosaicConfig {
+                        mode: (*mode).into(),
+                        ..Default::default()
+                    },
+                    auto_mosaic: VisionMosaicConfig {
+                        mode: (*mode).into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            config.validate()?;
+        }
+        let invalid = VisionConfig {
+            mark: VisionMarkConfig {
+                mosaic: VisionMosaicConfig {
+                    mode: "Unknown".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(invalid.validate().is_err());
+
+        let legacy: VisionMarkConfig = serde_json::from_value(serde_json::json!({
+            "mosaic": { "mode": "Blur", "strength": 14.5 },
+            "auto_mosaic": { "mode": "Pixel", "strength": 18.0 }
+        }))?;
+        assert_eq!(legacy.mosaic.mode, "Blur");
+        assert_eq!(legacy.mosaic.strength, 14.5);
+        assert_eq!(legacy.auto_mosaic.mode, "Pixel");
+        assert_eq!(legacy.auto_mosaic.strength, 18.0);
         Ok(())
     }
 }

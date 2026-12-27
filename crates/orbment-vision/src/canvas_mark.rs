@@ -21,6 +21,148 @@ use windows::{
 pub enum MosaicMode {
     Pixel,
     Gaussian,
+    Solid,
+    Stripe,
+    Dot,
+    Grid,
+    Sticker,
+}
+
+impl MosaicMode {
+    pub const ALL: [Self; 7] = [
+        Self::Pixel,
+        Self::Gaussian,
+        Self::Solid,
+        Self::Stripe,
+        Self::Dot,
+        Self::Grid,
+        Self::Sticker,
+    ];
+
+    pub fn from_config_key(value: &str) -> Option<Self> {
+        Some(match value {
+            "Pixel" => Self::Pixel,
+            "Blur" | "Gaussian" => Self::Gaussian,
+            "Solid" => Self::Solid,
+            "Stripe" => Self::Stripe,
+            "Dot" => Self::Dot,
+            "Grid" => Self::Grid,
+            "Sticker" => Self::Sticker,
+            _ => return None,
+        })
+    }
+
+    pub fn config_key(self) -> &'static str {
+        match self {
+            Self::Pixel => "Pixel",
+            Self::Gaussian => "Blur",
+            Self::Solid => "Solid",
+            Self::Stripe => "Stripe",
+            Self::Dot => "Dot",
+            Self::Grid => "Grid",
+            Self::Sticker => "Sticker",
+        }
+    }
+
+    pub fn is_opaque_mask(self) -> bool {
+        !matches!(self, Self::Pixel | Self::Gaussian)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MosaicSettings {
+    pub(crate) mode: MosaicMode,
+    pub(crate) pixel_strength: f64,
+    pub(crate) blur_strength: f64,
+    pub(crate) pattern_strength: f64,
+}
+
+impl Default for MosaicSettings {
+    fn default() -> Self {
+        Self {
+            mode: MosaicMode::Pixel,
+            pixel_strength: 16.0,
+            blur_strength: 12.0,
+            pattern_strength: 20.0,
+        }
+    }
+}
+
+impl MosaicSettings {
+    pub(crate) fn from_config(config: &orbment_core::config::VisionMosaicConfig) -> Self {
+        let mut settings = Self::default();
+        settings.apply_config(config);
+        settings
+    }
+
+    pub(crate) fn apply_config(&mut self, config: &orbment_core::config::VisionMosaicConfig) {
+        let mode = MosaicMode::from_config_key(&config.mode).unwrap_or(MosaicMode::Pixel);
+        self.mode = mode;
+        let strength = f64::from(config.strength);
+        if strength.is_finite() && strength > 0.0 {
+            self.set_strength_for(mode, strength);
+        }
+    }
+
+    pub(crate) fn strength_for(self, mode: MosaicMode) -> f64 {
+        match mode {
+            MosaicMode::Pixel => self.pixel_strength,
+            MosaicMode::Gaussian => self.blur_strength,
+            _ => self.pattern_strength,
+        }
+    }
+
+    pub(crate) fn strength(self) -> f64 {
+        self.strength_for(self.mode)
+    }
+
+    pub(crate) fn set_strength_for(&mut self, mode: MosaicMode, strength: f64) {
+        if !strength.is_finite() {
+            return;
+        }
+        match mode {
+            MosaicMode::Pixel => self.pixel_strength = strength.clamp(4.0, 64.0),
+            MosaicMode::Gaussian => self.blur_strength = strength.clamp(2.0, 48.0),
+            MosaicMode::Solid => {}
+            _ => self.pattern_strength = strength.clamp(12.0, 48.0),
+        }
+    }
+
+    fn step_bounds(mode: MosaicMode) -> Option<(f64, f64, f64)> {
+        match mode {
+            MosaicMode::Pixel => Some((4.0, 64.0, 4.0)),
+            MosaicMode::Gaussian => Some((2.0, 48.0, 2.0)),
+            MosaicMode::Solid => None,
+            _ => Some((12.0, 48.0, 4.0)),
+        }
+    }
+
+    pub(crate) fn can_step(self, delta: i32) -> bool {
+        let Some((min, max, _)) = Self::step_bounds(self.mode) else {
+            return false;
+        };
+        let current = self.strength();
+        if delta < 0 {
+            current > min + 1e-6
+        } else if delta > 0 {
+            current < max - 1e-6
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn step(&mut self, delta: i32) -> bool {
+        let Some((min, max, step)) = Self::step_bounds(self.mode) else {
+            return false;
+        };
+        let current = self.strength();
+        let next = (current.round() + f64::from(delta) * step).clamp(min, max);
+        if (next - current).abs() < 1e-6 {
+            return false;
+        }
+        self.set_strength_for(self.mode, next);
+        true
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -277,30 +419,37 @@ impl Mark {
             .map(|(index, _)| index)
     }
     pub fn resize_by_handle(&mut self, handle: usize, point: Point) {
+        let _ = self.resize_by_handle_tracking(handle, point);
+    }
+    pub(crate) fn resize_by_handle_tracking(&mut self, handle: usize, point: Point) -> usize {
         let before = self.bounds();
         match &mut self.kind {
             MarkKind::Arrow { points, .. } | MarkKind::Polyline { points, .. } => {
                 if let Some(vertex) = points.get_mut(handle) {
                     *vertex = point;
                 }
+                handle
             }
             MarkKind::Magnifier { center, radius, .. }
             | MarkKind::Sequence { center, radius, .. } => {
                 if handle == 0 {
                     *radius = distance(*center, point).clamp(8.0, 400.0);
                 }
+                handle
             }
-            _ if handle >= 8 => {}
+            _ if handle >= 8 => handle,
             MarkKind::Rectangle { bounds }
             | MarkKind::RoundedRectangle { bounds, .. }
             | MarkKind::Ellipse { bounds }
             | MarkKind::Mosaic { bounds, .. }
             | MarkKind::Spotlight { bounds, .. }
             | MarkKind::Watermark { bounds, .. } => {
-                *bounds = resized_bounds(*bounds, handle, point);
+                let (next, active) = resize_rect_by_handle(*bounds, handle, point, 2.0, None);
+                *bounds = next;
+                active
             }
             MarkKind::Text { position, text, .. } => {
-                let target = resized_bounds(before, handle, point);
+                let target = resized_bounds_clamped(before, handle, point);
                 let scale = match handle {
                     1 | 5 => target.height / before.height.max(1.0),
                     3 | 7 => target.width / before.width.max(1.0),
@@ -320,17 +469,19 @@ impl Mark {
                 } else {
                     before.y
                 };
+                handle
             }
             MarkKind::Brush { points }
             | MarkKind::Highlighter { points }
             | MarkKind::Eraser { points } => {
-                let target = resized_bounds(before, handle, point);
+                let target = resized_bounds_clamped(before, handle, point);
                 for vertex in points {
                     *vertex = remap_point(*vertex, before, target);
                 }
+                handle
             }
             MarkKind::AutoMosaic { regions, .. } => {
-                let target = resized_bounds(before, handle, point);
+                let target = resized_bounds_clamped(before, handle, point);
                 for region in regions {
                     let origin = remap_point(
                         Point {
@@ -345,6 +496,7 @@ impl Mark {
                     region.width *= target.width / before.width.max(1.0);
                     region.height *= target.height / before.height.max(1.0);
                 }
+                handle
             }
         }
     }
@@ -994,7 +1146,133 @@ pub(crate) fn draw_mark_preview_bgra(
     )
 }
 
-fn resized_bounds(bounds: Rect, handle: usize, point: Point) -> Rect {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AxisSide {
+    Min,
+    None,
+    Max,
+}
+
+fn handle_sides(handle: usize) -> (AxisSide, AxisSide) {
+    match handle {
+        0 => (AxisSide::Min, AxisSide::Min),
+        1 => (AxisSide::None, AxisSide::Min),
+        2 => (AxisSide::Max, AxisSide::Min),
+        3 => (AxisSide::Max, AxisSide::None),
+        4 => (AxisSide::Max, AxisSide::Max),
+        5 => (AxisSide::None, AxisSide::Max),
+        6 => (AxisSide::Min, AxisSide::Max),
+        7 => (AxisSide::Min, AxisSide::None),
+        _ => (AxisSide::None, AxisSide::None),
+    }
+}
+
+fn sides_to_handle(x: AxisSide, y: AxisSide) -> usize {
+    match (x, y) {
+        (AxisSide::Min, AxisSide::Min) => 0,
+        (AxisSide::None, AxisSide::Min) => 1,
+        (AxisSide::Max, AxisSide::Min) => 2,
+        (AxisSide::Max, AxisSide::None) => 3,
+        (AxisSide::Max, AxisSide::Max) => 4,
+        (AxisSide::None, AxisSide::Max) => 5,
+        (AxisSide::Min, AxisSide::Max) => 6,
+        (AxisSide::Min, AxisSide::None) => 7,
+        (AxisSide::None, AxisSide::None) => 0,
+    }
+}
+
+fn resize_axis(
+    min: f64,
+    max: f64,
+    side: AxisSide,
+    target: f64,
+    min_size: f64,
+    limits: Option<(f64, f64)>,
+) -> (f64, f64, AxisSide) {
+    let (anchor, initial_max) = match side {
+        AxisSide::None => return (min, max, AxisSide::None),
+        AxisSide::Min => (max, false),
+        AxisSide::Max => (min, true),
+    };
+    let target = match limits {
+        Some((d_min, d_max)) => target.clamp(d_min, d_max),
+        None => target,
+    };
+    let want_max = if target > anchor {
+        true
+    } else if target < anchor {
+        false
+    } else {
+        initial_max
+    };
+    let go_max = match limits {
+        Some((d_min, d_max)) => {
+            if want_max {
+                anchor + min_size <= d_max || anchor - min_size < d_min
+            } else {
+                anchor - min_size < d_min && anchor + min_size <= d_max
+            }
+        }
+        None => want_max,
+    };
+    if go_max {
+        let mut end = target.max(anchor + min_size);
+        let mut start = anchor;
+        if let Some((d_min, d_max)) = limits {
+            end = end.min(d_max);
+            start = start.min(end - min_size).max(d_min);
+        }
+        (start, end, AxisSide::Max)
+    } else {
+        let mut start = target.min(anchor - min_size);
+        let mut end = anchor;
+        if let Some((d_min, d_max)) = limits {
+            start = start.max(d_min);
+            end = end.max(start + min_size).min(d_max);
+        }
+        (start, end, AxisSide::Min)
+    }
+}
+
+pub(crate) fn resize_rect_by_handle(
+    bounds: Rect,
+    handle: usize,
+    point: Point,
+    min_size: f64,
+    limits: Option<Rect>,
+) -> (Rect, usize) {
+    if handle >= 8 {
+        return (bounds, handle);
+    }
+    let (x_side, y_side) = handle_sides(handle);
+    let (left, right, next_x) = resize_axis(
+        bounds.x,
+        bounds.x + bounds.width,
+        x_side,
+        point.x,
+        min_size,
+        limits.map(|r| (r.x, r.x + r.width)),
+    );
+    let (top, bottom, next_y) = resize_axis(
+        bounds.y,
+        bounds.y + bounds.height,
+        y_side,
+        point.y,
+        min_size,
+        limits.map(|r| (r.y, r.y + r.height)),
+    );
+    (
+        Rect {
+            x: left,
+            y: top,
+            width: right - left,
+            height: bottom - top,
+        },
+        sides_to_handle(next_x, next_y),
+    )
+}
+
+fn resized_bounds_clamped(bounds: Rect, handle: usize, point: Point) -> Rect {
     let mut left = bounds.x;
     let mut top = bounds.y;
     let mut right = left + bounds.width;
@@ -1395,14 +1673,18 @@ fn draw_mark(
             bounds,
             mode,
             strength,
-        } => mosaic(canvas, *bounds, *mode, *strength, clip_size),
+        } => mosaic(
+            canvas, *bounds, *mode, *strength, style.argb, clip_size, swap_rb,
+        ),
         MarkKind::AutoMosaic {
             regions,
             mode,
             strength,
         } => {
             for bounds in regions {
-                mosaic(canvas, *bounds, *mode, *strength, clip_size);
+                mosaic(
+                    canvas, *bounds, *mode, *strength, style.argb, clip_size, swap_rb,
+                );
             }
         }
     }
@@ -1758,22 +2040,582 @@ fn pixel_bounds(rect: Rect, width: u32, height: u32) -> (usize, usize, usize, us
         (rect.y + rect.height).ceil().clamp(0.0, height as f64) as usize,
     )
 }
+#[derive(Clone, Copy)]
+struct PixelRect {
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+}
+
+impl PixelRect {
+    fn width(self) -> usize {
+        self.x1 - self.x0
+    }
+    fn height(self) -> usize {
+        self.y1 - self.y0
+    }
+}
+
+fn adaptive_mosaic_factor(width: usize, height: usize) -> f64 {
+    let short_side = width.min(height) as f64;
+    if short_side > 160.0 {
+        (1.0 + (short_side - 160.0) / 480.0).min(2.5)
+    } else {
+        1.0
+    }
+}
+
+fn pack_opaque_pixel(rgb: [u8; 3], swap_rb: bool) -> [u8; 4] {
+    if swap_rb {
+        [rgb[2], rgb[1], rgb[0], 255]
+    } else {
+        [rgb[0], rgb[1], rgb[2], 255]
+    }
+}
+
+fn mix_rgb(a: [u8; 3], b: [u8; 3], t_256: u32) -> [u8; 3] {
+    let inv = 256 - t_256;
+    [
+        ((u32::from(a[0]) * inv + u32::from(b[0]) * t_256 + 128) >> 8) as u8,
+        ((u32::from(a[1]) * inv + u32::from(b[1]) * t_256 + 128) >> 8) as u8,
+        ((u32::from(a[2]) * inv + u32::from(b[2]) * t_256 + 128) >> 8) as u8,
+    ]
+}
+
+fn color_distance_sq(a: [u8; 3], b: [u8; 3]) -> i32 {
+    let dr = i32::from(a[0]) - i32::from(b[0]);
+    let dg = i32::from(a[1]) - i32::from(b[1]);
+    let db = i32::from(a[2]) - i32::from(b[2]);
+    dr * dr + dg * dg + db * db
+}
+
+fn blit_tiled_pattern(
+    pixels: &mut [[u8; 4]],
+    stride: usize,
+    rect: PixelRect,
+    tile: &[[u8; 4]],
+    tile_size: (usize, usize),
+) {
+    let (tile_w, tile_h) = tile_size;
+    for y in rect.y0..rect.y1 {
+        let ty = y % tile_h;
+        let tile_row = &tile[ty * tile_w..(ty + 1) * tile_w];
+        let dst_row = &mut pixels[y * stride + rect.x0..y * stride + rect.x1];
+        let mut x = rect.x0;
+        let mut written = 0;
+        while x < rect.x1 {
+            let tx = x % tile_w;
+            let chunk = (tile_w - tx).min(rect.x1 - x);
+            dst_row[written..written + chunk].copy_from_slice(&tile_row[tx..tx + chunk]);
+            x += chunk;
+            written += chunk;
+        }
+    }
+}
+
+fn star5_sdf(dx: f64, dy: f64, r_out: f64, r_in: f64) -> f64 {
+    let r = dx.hypot(dy);
+    let half_sector = std::f64::consts::PI / 5.0;
+    if r <= 1e-9 {
+        return -r_in * half_sector.cos();
+    }
+    let sector = std::f64::consts::TAU / 5.0;
+    let mut angle = (dy.atan2(dx) + std::f64::consts::FRAC_PI_2).rem_euclid(sector);
+    if angle > half_sector {
+        angle = sector - angle;
+    }
+    let qx = r * angle.cos();
+    let qy = r * angle.sin();
+    let ax = r_out;
+    let ay = 0.0;
+    let bx = r_in * half_sector.cos();
+    let by = r_in * half_sector.sin();
+    let ex = bx - ax;
+    let ey = by - ay;
+    let wx = qx - ax;
+    let wy = qy - ay;
+    let t = ((wx * ex + wy * ey) / (ex * ex + ey * ey)).clamp(0.0, 1.0);
+    let dist = (wx - ex * t).hypot(wy - ey * t);
+    let cross = ex * wy - ey * wx;
+    if cross >= 0.0 { -dist } else { dist }
+}
+
+fn fill_opaque_pattern(
+    pixels: &mut [[u8; 4]],
+    stride: usize,
+    rect: PixelRect,
+    mode: MosaicMode,
+    strength: f64,
+    argb: u32,
+    swap_rb: bool,
+) {
+    let base = [
+        ((argb >> 16) & 0xff) as u8,
+        ((argb >> 8) & 0xff) as u8,
+        (argb & 0xff) as u8,
+    ];
+    let base_px = pack_opaque_pixel(base, swap_rb);
+    if mode == MosaicMode::Solid {
+        for y in rect.y0..rect.y1 {
+            pixels[y * stride + rect.x0..y * stride + rect.x1].fill(base_px);
+        }
+        return;
+    }
+    let luma =
+        (u32::from(base[0]) * 299 + u32::from(base[1]) * 587 + u32::from(base[2]) * 114) / 1000;
+    let contrast = if luma >= 145 {
+        [29u8, 36, 33]
+    } else {
+        [252u8, 250, 245]
+    };
+    match mode {
+        MosaicMode::Stripe => {
+            let period = strength.round().clamp(10.0, 48.0) as usize;
+            let band = (period * 3 / 8).max(3);
+            let stripe_px = pack_opaque_pixel(mix_rgb(base, contrast, 88), swap_rb);
+            for y in rect.y0..rect.y1 {
+                let row = &mut pixels[y * stride + rect.x0..y * stride + rect.x1];
+                let mut rem = (rect.x0 + y) % period;
+                for px in row {
+                    *px = if rem < band { stripe_px } else { base_px };
+                    rem += 1;
+                    if rem == period {
+                        rem = 0;
+                    }
+                }
+            }
+        }
+        MosaicMode::Dot => {
+            let step = ((strength.round().clamp(10.0, 48.0) as usize + 1) & !1).max(10);
+            let tile_w = step;
+            let tile_h = step * 2;
+            let dot_rgb = mix_rgb(base, contrast, 118);
+            let radius = (step as f64 * 0.27).max(2.2);
+            let half = step as f64 * 0.5;
+            let mut tile = vec![base_px; tile_w * tile_h];
+            for ty in 0..tile_h {
+                let shifted = ty >= step;
+                let cy = if shifted { half + step as f64 } else { half };
+                for tx in 0..tile_w {
+                    let px = tx as f64 + 0.5;
+                    let py = ty as f64 + 0.5;
+                    let dx = if shifted {
+                        if px > half { step as f64 - px } else { px }
+                    } else {
+                        px - half
+                    };
+                    let dist = dx.hypot(py - cy);
+                    let coverage = ((radius + 0.6 - dist) / 1.2).clamp(0.0, 1.0);
+                    if coverage > 0.0 {
+                        let t = (coverage * 256.0).round() as u32;
+                        tile[ty * tile_w + tx] =
+                            pack_opaque_pixel(mix_rgb(base, dot_rgb, t), swap_rb);
+                    }
+                }
+            }
+            blit_tiled_pattern(pixels, stride, rect, &tile, (tile_w, tile_h));
+        }
+        MosaicMode::Grid => {
+            let cell = strength.round().clamp(10.0, 48.0) as usize;
+            let line = (cell / 7).clamp(1, 3);
+            let line_px = pack_opaque_pixel(mix_rgb(base, contrast, 74), swap_rb);
+            let cross_px = pack_opaque_pixel(mix_rgb(base, contrast, 132), swap_rb);
+            let mut tile = vec![base_px; cell * cell];
+            for ty in 0..cell {
+                let on_h = ty < line;
+                for tx in 0..cell {
+                    let on_v = tx < line;
+                    tile[ty * cell + tx] = match (on_h, on_v) {
+                        (true, true) => cross_px,
+                        (true, false) | (false, true) => line_px,
+                        (false, false) => base_px,
+                    };
+                }
+            }
+            blit_tiled_pattern(pixels, stride, rect, &tile, (cell, cell));
+        }
+        MosaicMode::Sticker => {
+            let cell = (((strength * 1.4).round().clamp(22.0, 56.0) as usize) + 1) & !1;
+            let tile_w = cell * 2;
+            let tile_h = cell * 2;
+            let primary_star = if luma < 145 {
+                [255u8, 224, 122]
+            } else {
+                [245u8, 176, 52]
+            };
+            let star_rgb = if color_distance_sq(base, primary_star) >= 8_100 {
+                primary_star
+            } else if luma < 145 {
+                [255u8, 246, 214]
+            } else {
+                [38u8, 152, 136]
+            };
+            let outline_rgb = mix_rgb(star_rgb, contrast, 88);
+            let spark_rgb = mix_rgb(base, star_rgb, 180);
+            let half = cell as f64 * 0.5;
+            let r_out = cell as f64 * 0.34;
+            let r_in = r_out * 0.50;
+            let round = (r_out * 0.12).max(0.6);
+            let hole_r = (r_out * 0.21).max(1.2);
+            let r_spark = (cell as f64 * 0.17).max(2.6);
+            let stars = [(half, half), (cell as f64 + half, cell as f64 + half)];
+            let sparks = [(cell as f64 + half, half), (half, cell as f64 + half)];
+            let mut tile = vec![base_px; tile_w * tile_h];
+            for ty in 0..tile_h {
+                let py = ty as f64 + 0.5;
+                for tx in 0..tile_w {
+                    let px = tx as f64 + 0.5;
+                    let mut rgb = base;
+                    for (cx, cy) in stars {
+                        let dx = px - cx;
+                        let dy = py - cy;
+                        if dx.abs() > r_out + 2.0 || dy.abs() > r_out + 2.0 {
+                            continue;
+                        }
+                        let sdf = star5_sdf(dx, dy, r_out - round, r_in - round) - round;
+                        if sdf <= 0.8 {
+                            let outer = ((0.8 - sdf) / 1.6).clamp(0.0, 1.0);
+                            let inner = ((-0.6 - sdf) / 1.2).clamp(0.0, 1.0);
+                            let star_tone =
+                                mix_rgb(outline_rgb, star_rgb, (inner * 256.0).round() as u32);
+                            // Keep any decorative inner cutout filled with the opaque base color.
+                            let hole_t = ((hole_r + 0.6 - dx.hypot(dy)) / 1.2).clamp(0.0, 1.0);
+                            let sticker_rgb =
+                                mix_rgb(star_tone, base, (hole_t * 256.0).round() as u32);
+                            rgb = mix_rgb(rgb, sticker_rgb, (outer * 256.0).round() as u32);
+                        }
+                    }
+                    for (cx, cy) in sparks {
+                        let dx = (px - cx).abs();
+                        let dy = (py - cy).abs();
+                        if dx > r_spark + 1.0 || dy > r_spark + 1.0 {
+                            continue;
+                        }
+                        let metric = (dx / r_spark).sqrt() + (dy / r_spark).sqrt();
+                        let cov = ((1.06 - metric) / 0.24).clamp(0.0, 1.0);
+                        if cov > 0.0 {
+                            rgb = mix_rgb(rgb, spark_rgb, (cov * 256.0).round() as u32);
+                        }
+                    }
+                    tile[ty * tile_w + tx] = pack_opaque_pixel(rgb, swap_rb);
+                }
+            }
+            blit_tiled_pattern(pixels, stride, rect, &tile, (tile_w, tile_h));
+        }
+        _ => {}
+    }
+}
+
+fn box_radii_for_sigma(sigma: f64) -> [usize; 3] {
+    let n = 3.0;
+    let w_ideal = (12.0 * sigma * sigma / n + 1.0).sqrt();
+    let mut wl = w_ideal.floor() as usize;
+    if (wl & 1) == 0 {
+        wl = wl.saturating_sub(1);
+    }
+    let wl = wl.max(1);
+    let wu = wl + 2;
+    let m_ideal = (12.0 * sigma * sigma - n * (wl * wl) as f64 - 4.0 * n * wl as f64 - 3.0 * n)
+        / (-4.0 * wl as f64 - 4.0);
+    let m = m_ideal.round().clamp(0.0, n) as usize;
+    let mut radii = [0usize; 3];
+    for (i, slot) in radii.iter_mut().enumerate() {
+        let w = if i < m { wl } else { wu };
+        *slot = w / 2;
+    }
+    if radii == [0, 0, 0] {
+        radii[0] = 1;
+    }
+    radii
+}
+
+fn box_blur_horizontal(
+    src: &[[u8; 4]],
+    dst: &mut [[u8; 4]],
+    width: usize,
+    height: usize,
+    radius: usize,
+) {
+    if radius == 0 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let window = (radius * 2 + 1) as u32;
+    let half = window / 2;
+    let last = width - 1;
+    let init_left = (radius + 1) as u32;
+    for y in 0..height {
+        let row = &src[y * width..(y + 1) * width];
+        let out = &mut dst[y * width..(y + 1) * width];
+        let first = row[0];
+        let mut sum = [
+            u32::from(first[0]) * init_left,
+            u32::from(first[1]) * init_left,
+            u32::from(first[2]) * init_left,
+            u32::from(first[3]) * init_left,
+        ];
+        for k in 1..=radius {
+            let p = row[k.min(last)];
+            sum[0] += u32::from(p[0]);
+            sum[1] += u32::from(p[1]);
+            sum[2] += u32::from(p[2]);
+            sum[3] += u32::from(p[3]);
+        }
+        for x in 0..width {
+            out[x] = [
+                ((sum[0] + half) / window) as u8,
+                ((sum[1] + half) / window) as u8,
+                ((sum[2] + half) / window) as u8,
+                ((sum[3] + half) / window) as u8,
+            ];
+            if x + 1 < width {
+                let remove = row[x.saturating_sub(radius)];
+                let add = row[(x + 1 + radius).min(last)];
+                sum[0] = sum[0] + u32::from(add[0]) - u32::from(remove[0]);
+                sum[1] = sum[1] + u32::from(add[1]) - u32::from(remove[1]);
+                sum[2] = sum[2] + u32::from(add[2]) - u32::from(remove[2]);
+                sum[3] = sum[3] + u32::from(add[3]) - u32::from(remove[3]);
+            }
+        }
+    }
+}
+
+fn box_blur_vertical(
+    src: &[[u8; 4]],
+    dst: &mut [[u8; 4]],
+    sum_row: &mut [[u32; 4]],
+    size: (usize, usize),
+    radius: usize,
+) {
+    if radius == 0 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let (width, height) = size;
+    let window = (radius * 2 + 1) as u32;
+    let half = window / 2;
+    let last_y = height - 1;
+    let init_top = (radius + 1) as u32;
+    let first_row = &src[..width];
+    for (acc, &p) in sum_row.iter_mut().zip(first_row) {
+        *acc = [
+            u32::from(p[0]) * init_top,
+            u32::from(p[1]) * init_top,
+            u32::from(p[2]) * init_top,
+            u32::from(p[3]) * init_top,
+        ];
+    }
+    for k in 1..=radius {
+        let row = &src[k.min(last_y) * width..(k.min(last_y) + 1) * width];
+        for (acc, &p) in sum_row.iter_mut().zip(row) {
+            acc[0] += u32::from(p[0]);
+            acc[1] += u32::from(p[1]);
+            acc[2] += u32::from(p[2]);
+            acc[3] += u32::from(p[3]);
+        }
+    }
+    for y in 0..height {
+        let out_row = &mut dst[y * width..(y + 1) * width];
+        for (out, acc) in out_row.iter_mut().zip(sum_row.iter()) {
+            *out = [
+                ((acc[0] + half) / window) as u8,
+                ((acc[1] + half) / window) as u8,
+                ((acc[2] + half) / window) as u8,
+                ((acc[3] + half) / window) as u8,
+            ];
+        }
+        if y + 1 < height {
+            let remove_y = y.saturating_sub(radius);
+            let remove_row = &src[remove_y * width..(remove_y + 1) * width];
+            let add_y = (y + 1 + radius).min(last_y);
+            let add_row = &src[add_y * width..(add_y + 1) * width];
+            for ((acc, &remove), &add) in sum_row.iter_mut().zip(remove_row).zip(add_row) {
+                acc[0] = acc[0] + u32::from(add[0]) - u32::from(remove[0]);
+                acc[1] = acc[1] + u32::from(add[1]) - u32::from(remove[1]);
+                acc[2] = acc[2] + u32::from(add[2]) - u32::from(remove[2]);
+                acc[3] = acc[3] + u32::from(add[3]) - u32::from(remove[3]);
+            }
+        }
+    }
+}
+
+fn box_blur_3pass(buf: &mut [[u8; 4]], width: usize, height: usize, sigma: f64) {
+    let radii = box_radii_for_sigma(sigma);
+    let mut tmp = vec![[0u8; 4]; width * height];
+    let mut sum_row = vec![[0u32; 4]; width];
+    for radius in radii {
+        if radius == 0 {
+            continue;
+        }
+        box_blur_horizontal(buf, &mut tmp, width, height, radius);
+        box_blur_vertical(&tmp, buf, &mut sum_row, (width, height), radius);
+    }
+}
+
+fn downsample_box(
+    pixels: &[[u8; 4]],
+    stride: usize,
+    rect: PixelRect,
+    scale: usize,
+) -> (Vec<[u8; 4]>, usize, usize) {
+    let dw = rect.width().div_ceil(scale);
+    let dh = rect.height().div_ceil(scale);
+    let mut small = vec![[0u8; 4]; dw * dh];
+    for dy in 0..dh {
+        let sy0 = rect.y0 + dy * scale;
+        let sy1 = (sy0 + scale).min(rect.y1);
+        for dx in 0..dw {
+            let sx0 = rect.x0 + dx * scale;
+            let sx1 = (sx0 + scale).min(rect.x1);
+            let mut sum = [0u32; 4];
+            for sy in sy0..sy1 {
+                for &p in &pixels[sy * stride + sx0..sy * stride + sx1] {
+                    sum[0] += u32::from(p[0]);
+                    sum[1] += u32::from(p[1]);
+                    sum[2] += u32::from(p[2]);
+                    sum[3] += u32::from(p[3]);
+                }
+            }
+            let count = ((sx1 - sx0) * (sy1 - sy0)) as u32;
+            let half = count / 2;
+            small[dy * dw + dx] = [
+                ((sum[0] + half) / count) as u8,
+                ((sum[1] + half) / count) as u8,
+                ((sum[2] + half) / count) as u8,
+                ((sum[3] + half) / count) as u8,
+            ];
+        }
+    }
+    (small, dw, dh)
+}
+
+fn upsample_bilinear(
+    src: &[[u8; 4]],
+    src_size: (usize, usize),
+    pixels: &mut [[u8; 4]],
+    stride: usize,
+    rect: PixelRect,
+    scale: usize,
+) {
+    let (dw, dh) = src_size;
+    let width = rect.width();
+    let height = rect.height();
+    let scale_f = scale as f64;
+    let max_x = (dw - 1) as f64;
+    let max_y = (dh - 1) as f64;
+    let x_lut: Vec<(usize, usize, u32, u32)> = (0..width)
+        .map(|x| {
+            let fx = ((x as f64 + 0.5) / scale_f - 0.5).clamp(0.0, max_x);
+            let ix0 = fx.floor() as usize;
+            let ix1 = (ix0 + 1).min(dw - 1);
+            let wx1 = ((fx - ix0 as f64) * 256.0).round().clamp(0.0, 256.0) as u32;
+            (ix0, ix1, 256 - wx1, wx1)
+        })
+        .collect();
+    for y in 0..height {
+        let fy = ((y as f64 + 0.5) / scale_f - 0.5).clamp(0.0, max_y);
+        let iy0 = fy.floor() as usize;
+        let iy1 = (iy0 + 1).min(dh - 1);
+        let wy1 = ((fy - iy0 as f64) * 256.0).round().clamp(0.0, 256.0) as u32;
+        let wy0 = 256 - wy1;
+        let row0 = &src[iy0 * dw..(iy0 + 1) * dw];
+        let row1 = &src[iy1 * dw..(iy1 + 1) * dw];
+        let row_start = (rect.y0 + y) * stride;
+        let dst_row = &mut pixels[row_start + rect.x0..row_start + rect.x1];
+        for (dst, &(ix0, ix1, wx0, wx1)) in dst_row.iter_mut().zip(&x_lut) {
+            let p00 = row0[ix0];
+            let p01 = row0[ix1];
+            let p10 = row1[ix0];
+            let p11 = row1[ix1];
+            let w00 = wx0 * wy0;
+            let w01 = wx1 * wy0;
+            let w10 = wx0 * wy1;
+            let w11 = wx1 * wy1;
+            *dst = [
+                ((u32::from(p00[0]) * w00
+                    + u32::from(p01[0]) * w01
+                    + u32::from(p10[0]) * w10
+                    + u32::from(p11[0]) * w11
+                    + 32_768)
+                    >> 16) as u8,
+                ((u32::from(p00[1]) * w00
+                    + u32::from(p01[1]) * w01
+                    + u32::from(p10[1]) * w10
+                    + u32::from(p11[1]) * w11
+                    + 32_768)
+                    >> 16) as u8,
+                ((u32::from(p00[2]) * w00
+                    + u32::from(p01[2]) * w01
+                    + u32::from(p10[2]) * w10
+                    + u32::from(p11[2]) * w11
+                    + 32_768)
+                    >> 16) as u8,
+                ((u32::from(p00[3]) * w00
+                    + u32::from(p01[3]) * w01
+                    + u32::from(p10[3]) * w10
+                    + u32::from(p11[3]) * w11
+                    + 32_768)
+                    >> 16) as u8,
+            ];
+        }
+    }
+}
+
+fn gaussian_blur_region(pixels: &mut [[u8; 4]], stride: usize, rect: PixelRect, sigma: f64) {
+    let width = rect.width();
+    let height = rect.height();
+    if sigma >= 10.0 && width >= 64 && height >= 64 {
+        let scale = if sigma >= 24.0 && width >= 128 && height >= 128 {
+            4
+        } else {
+            2
+        };
+        let (mut small, dw, dh) = downsample_box(pixels, stride, rect, scale);
+        box_blur_3pass(&mut small, dw, dh, sigma / scale as f64);
+        upsample_bilinear(&small, (dw, dh), pixels, stride, rect, scale);
+        return;
+    }
+    let mut region = Vec::with_capacity(width * height);
+    for y in rect.y0..rect.y1 {
+        region.extend_from_slice(&pixels[y * stride + rect.x0..y * stride + rect.x1]);
+    }
+    box_blur_3pass(&mut region, width, height, sigma);
+    for (dy, y) in (rect.y0..rect.y1).enumerate() {
+        let src = &region[dy * width..(dy + 1) * width];
+        pixels[y * stride + rect.x0..y * stride + rect.x1].copy_from_slice(src);
+    }
+}
+
 fn mosaic(
     canvas: &mut PixmapMut<'_>,
     bounds: Rect,
     mode: MosaicMode,
     strength: f64,
+    argb: u32,
     clip_size: (u32, u32),
+    swap_rb: bool,
 ) {
-    let (x0, y0, x1, y1) = pixel_bounds(bounds, clip_size.0, clip_size.1);
+    let max_w = clip_size.0.min(canvas.width());
+    let max_h = clip_size.1.min(canvas.height());
+    let (x0, y0, x1, y1) = pixel_bounds(bounds, max_w, max_h);
     if x1 <= x0 || y1 <= y0 {
         return;
     }
+    let rect = PixelRect { x0, y0, x1, y1 };
     let stride = canvas.width() as usize;
+    let pixels = canvas.data_mut().as_chunks_mut::<4>().0;
+    let strength = if strength.is_finite() { strength } else { 12.0 };
+    if mode.is_opaque_mask() {
+        fill_opaque_pattern(pixels, stride, rect, mode, strength, argb, swap_rb);
+        return;
+    }
+    let factor = adaptive_mosaic_factor(rect.width(), rect.height());
     match mode {
         MosaicMode::Pixel => {
-            let size = strength.round().clamp(2.0, 256.0) as usize;
-            let pixels = canvas.data_mut().as_chunks_mut::<4>().0;
+            let size = (strength.clamp(2.0, 256.0) * factor)
+                .round()
+                .clamp(2.0, 256.0) as usize;
             for y in (y0..y1).step_by(size) {
                 for x in (x0..x1).step_by(size) {
                     let end_x = (x + size).min(x1);
@@ -1796,49 +2638,10 @@ fn mosaic(
             }
         }
         MosaicMode::Gaussian => {
-            let sigma = strength.clamp(0.5, 64.0);
-            let radius = (sigma * 3.0).ceil() as isize;
-            let mut kernel: Vec<f64> = (-radius..=radius)
-                .map(|i| (-0.5 * (i as f64 / sigma).powi(2)).exp())
-                .collect();
-            let total: f64 = kernel.iter().sum();
-            for k in &mut kernel {
-                *k /= total;
-            }
-            let width = x1 - x0;
-            let height = y1 - y0;
-            let mut temp = vec![[0.0f64; 4]; width * height];
-            let source = canvas.data_mut();
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    for (offset, weight) in (-radius..=radius).zip(&kernel) {
-                        let sx = (x as isize + offset).clamp(x0 as isize, x1 as isize - 1) as usize;
-                        let pixel = &source[(y * stride + sx) * 4..];
-                        let dst = &mut temp[(y - y0) * width + x - x0];
-                        for c in 0..4 {
-                            dst[c] += pixel[c] as f64 * weight;
-                        }
-                    }
-                }
-            }
-            let data = canvas.data_mut();
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    let mut value = [0.0f64; 4];
-                    for (offset, weight) in (-radius..=radius).zip(&kernel) {
-                        let sy = (y as isize + offset).clamp(y0 as isize, y1 as isize - 1) as usize;
-                        let src = &temp[(sy - y0) * width + x - x0];
-                        for c in 0..4 {
-                            value[c] += src[c] * weight;
-                        }
-                    }
-                    let dst = &mut data[(y * stride + x) * 4..];
-                    for (c, value) in value.iter().enumerate() {
-                        dst[c] = value.round().clamp(0.0, 255.0) as u8;
-                    }
-                }
-            }
+            let sigma = (strength.clamp(0.5, 64.0) * factor).clamp(0.5, 80.0);
+            gaussian_blur_region(pixels, stride, rect, sigma);
         }
+        _ => {}
     }
 }
 fn segment_distance(p: Point, a: Point, b: Point) -> f64 {
@@ -2116,20 +2919,236 @@ mod editing_tests {
                     }
                 );
             }
-            let mut clamped = original.clone();
-            clamped.resize_by_handle(0, Point { x: 500.0, y: 500.0 });
+            let mut flipped = original.clone();
             assert_eq!(
-                clamped.bounds(),
+                flipped.resize_by_handle_tracking(0, Point { x: 500.0, y: 500.0 }),
+                4
+            );
+            assert_eq!(
+                flipped.bounds(),
                 Rect {
-                    x: 98.0,
-                    y: 88.0,
-                    width: 2.0,
-                    height: 2.0
+                    x: 100.0,
+                    y: 90.0,
+                    width: 400.0,
+                    height: 410.0
                 }
             );
-            clamped.resize_by_handle(99, Point::default());
-            assert_eq!(clamped.bounds().width, 2.0);
+            assert_eq!(flipped.resize_by_handle_tracking(99, Point::default()), 99);
+            assert_eq!(flipped.bounds().width, 400.0);
         }
+    }
+
+    #[test]
+    fn area_marks_flip_across_all_eight_handles_without_anchor_drift() {
+        let original_bounds = bounds(); // x: [20, 100], y: [30, 90]
+        let kinds = [
+            MarkKind::Rectangle {
+                bounds: original_bounds,
+            },
+            MarkKind::RoundedRectangle {
+                bounds: original_bounds,
+                radius: 12.0,
+            },
+            MarkKind::Ellipse {
+                bounds: original_bounds,
+            },
+            MarkKind::Spotlight {
+                bounds: original_bounds,
+                outside_argb: 0x80000000,
+            },
+            MarkKind::Mosaic {
+                bounds: original_bounds,
+                mode: MosaicMode::Pixel,
+                strength: 8.0,
+            },
+            MarkKind::Watermark {
+                bounds: original_bounds,
+                text: "test".into(),
+                angle: 0.0,
+                spacing: 10.0,
+            },
+        ];
+        for kind in kinds {
+            let base = mark(kind);
+            // Bottom-left handle (6) keeps top-right anchor (100, 30) fixed across quadrants.
+            for (target, expected_rect, expected_handle) in [
+                (
+                    Point { x: 140.0, y: 80.0 },
+                    Rect {
+                        x: 100.0,
+                        y: 30.0,
+                        width: 40.0,
+                        height: 50.0,
+                    },
+                    4,
+                ),
+                (
+                    Point { x: 140.0, y: 10.0 },
+                    Rect {
+                        x: 100.0,
+                        y: 10.0,
+                        width: 40.0,
+                        height: 20.0,
+                    },
+                    2,
+                ),
+                (
+                    Point { x: 50.0, y: 10.0 },
+                    Rect {
+                        x: 50.0,
+                        y: 10.0,
+                        width: 50.0,
+                        height: 20.0,
+                    },
+                    0,
+                ),
+                (
+                    Point { x: 100.5, y: 30.5 },
+                    Rect {
+                        x: 100.0,
+                        y: 30.0,
+                        width: 2.0,
+                        height: 2.0,
+                    },
+                    4,
+                ),
+                (
+                    Point { x: 99.5, y: 29.5 },
+                    Rect {
+                        x: 98.0,
+                        y: 28.0,
+                        width: 2.0,
+                        height: 2.0,
+                    },
+                    0,
+                ),
+                (
+                    Point { x: 100.0, y: 30.0 },
+                    Rect {
+                        x: 98.0,
+                        y: 30.0,
+                        width: 2.0,
+                        height: 2.0,
+                    },
+                    6,
+                ),
+                (Point { x: 20.0, y: 90.0 }, original_bounds, 6),
+            ] {
+                let mut resized = base.clone();
+                assert_eq!(
+                    resized.resize_by_handle_tracking(6, target),
+                    expected_handle
+                );
+                assert_eq!(resized.bounds(), expected_rect);
+                assert_eq!(
+                    resized.handle_at(resized.control_points()[expected_handle], 8.0),
+                    Some(expected_handle)
+                );
+            }
+
+            // Repeated crossings across every corner and edge handle keep opposite anchors fixed.
+            for handle in 0..8 {
+                let (x_side, y_side) = handle_sides(handle);
+                let anchor_x = match x_side {
+                    AxisSide::Min => 100.0,
+                    AxisSide::Max => 20.0,
+                    AxisSide::None => 0.0,
+                };
+                let anchor_y = match y_side {
+                    AxisSide::Min => 90.0,
+                    AxisSide::Max => 30.0,
+                    AxisSide::None => 0.0,
+                };
+                for (dx, dy) in [
+                    (-45.0, -35.0),
+                    (-0.5, -0.5),
+                    (0.0, 0.0),
+                    (0.5, 0.5),
+                    (45.0, 35.0),
+                    (-0.25, 40.0),
+                    (40.0, -0.25),
+                    (-25.0, 25.0),
+                ] {
+                    let point = Point {
+                        x: if x_side == AxisSide::None {
+                            dx * 10.0
+                        } else {
+                            anchor_x + dx
+                        },
+                        y: if y_side == AxisSide::None {
+                            dy * 10.0
+                        } else {
+                            anchor_y + dy
+                        },
+                    };
+                    let mut resized = base.clone();
+                    let active = resized.resize_by_handle_tracking(handle, point);
+                    let r = resized.bounds();
+                    assert!(r.width >= 2.0 && r.height >= 2.0);
+                    let (ax, ay) = handle_sides(active);
+                    match x_side {
+                        AxisSide::None => {
+                            assert_eq!((r.x, r.width), (20.0, 80.0));
+                            assert_eq!(ax, AxisSide::None);
+                        }
+                        _ => {
+                            let fixed_edge = if ax == AxisSide::Max {
+                                r.x
+                            } else {
+                                r.x + r.width
+                            };
+                            assert_eq!(fixed_edge, anchor_x);
+                        }
+                    }
+                    match y_side {
+                        AxisSide::None => {
+                            assert_eq!((r.y, r.height), (30.0, 60.0));
+                            assert_eq!(ay, AxisSide::None);
+                        }
+                        _ => {
+                            let fixed_edge = if ay == AxisSide::Max {
+                                r.y
+                            } else {
+                                r.y + r.height
+                            };
+                            assert_eq!(fixed_edge, anchor_y);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Arrow endpoints remain free vertices and text remains upright when pulled past opposite corner.
+        let mut arrow = mark(MarkKind::Arrow {
+            points: vec![Point { x: 20.0, y: 30.0 }, Point { x: 80.0, y: 90.0 }],
+            comment: None,
+        });
+        assert_eq!(
+            arrow.resize_by_handle_tracking(1, Point { x: 5.0, y: 10.0 }),
+            1
+        );
+        assert_eq!(
+            arrow.points().unwrap(),
+            &[Point { x: 20.0, y: 30.0 }, Point { x: 5.0, y: 10.0 }]
+        );
+
+        let mut text = mark(MarkKind::Text {
+            position: Point { x: 20.0, y: 30.0 },
+            text: "Hello".into(),
+            angle: 0.0,
+        });
+        let text_before = text.bounds();
+        assert_eq!(
+            text.resize_by_handle_tracking(6, Point { x: 300.0, y: 0.0 }),
+            6
+        );
+        assert!(text.style.font.size >= 2.0);
+        assert!(text.bounds().width > 0.0 && text.bounds().height > 0.0);
+        assert_eq!(
+            text.bounds().x + text.bounds().width,
+            text_before.x + text_before.width
+        );
+        assert_eq!(text.bounds().y, text_before.y);
     }
 
     #[test]
@@ -2502,5 +3521,396 @@ mod bgra_preview_tests {
             assert!(!mark.supports_preview_overlay());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod mosaic_tests {
+    use super::*;
+
+    #[test]
+    fn mosaic_mode_serialization_preserves_legacy_and_supports_opaque_modes() -> Result<()> {
+        assert_eq!(serde_json::to_string(&MosaicMode::Pixel)?, "\"Pixel\"");
+        assert_eq!(
+            serde_json::to_string(&MosaicMode::Gaussian)?,
+            "\"Gaussian\""
+        );
+        for mode in [
+            MosaicMode::Pixel,
+            MosaicMode::Gaussian,
+            MosaicMode::Solid,
+            MosaicMode::Stripe,
+            MosaicMode::Dot,
+            MosaicMode::Grid,
+            MosaicMode::Sticker,
+        ] {
+            let encoded = serde_json::to_string(&mode)?;
+            let decoded: MosaicMode = serde_json::from_str(&encoded)?;
+            assert_eq!(decoded, mode);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn opaque_mosaic_and_auto_mosaic_cover_backdrop_completely_and_repeat_uniformly() -> Result<()>
+    {
+        let (width, height) = (120u32, 96u32);
+        let backdrop_a = CapturedImage {
+            width,
+            height,
+            pixels: (0u32..width * height)
+                .flat_map(|i| {
+                    let alpha = match i % 4 {
+                        0 => 0,
+                        1 => 64,
+                        2 => 180,
+                        _ => 255,
+                    };
+                    [
+                        (i * 13) as u8,
+                        (i * 29 + 7) as u8,
+                        (i * 43 + 91) as u8,
+                        alpha,
+                    ]
+                })
+                .collect(),
+        };
+        let backdrop_b = CapturedImage {
+            width,
+            height,
+            pixels: vec![0; (width * height) as usize * 4],
+        };
+        let bounds = Rect {
+            x: 12.0,
+            y: 10.0,
+            width: 96.0,
+            height: 76.0,
+        };
+        // Low alpha in style.argb must still produce a fully opaque mask.
+        let style = MarkStyle {
+            argb: 0x35186a5b,
+            ..Default::default()
+        };
+        let expected_base = [0x5bu8, 0x6a, 0x18, 255];
+
+        for mode in [
+            MosaicMode::Solid,
+            MosaicMode::Stripe,
+            MosaicMode::Dot,
+            MosaicMode::Grid,
+            MosaicMode::Sticker,
+        ] {
+            let mut single = Scene::default();
+            single.add(
+                MarkKind::Mosaic {
+                    bounds,
+                    mode,
+                    strength: 18.0,
+                },
+                style.clone(),
+            );
+            let out_a = single.render(&backdrop_a)?;
+            let out_b = single.render(&backdrop_b)?;
+            let mut auto = Scene::default();
+            auto.add(
+                MarkKind::AutoMosaic {
+                    regions: vec![bounds],
+                    mode,
+                    strength: 18.0,
+                },
+                style.clone(),
+            );
+            let out_auto = auto.render(&backdrop_a)?;
+            assert_eq!(out_auto.pixels, out_a.pixels, "mode={mode:?}");
+
+            let mut left_non_base = 0usize;
+            let mut right_non_base = 0usize;
+            for y in 0..height as usize {
+                for x in 0..width as usize {
+                    let i = (y * width as usize + x) * 4;
+                    let pa = &out_a.pixels[i..i + 4];
+                    let pb = &out_b.pixels[i..i + 4];
+                    if (12..108).contains(&x) && (10..86).contains(&y) {
+                        assert_eq!(pa, pb, "backdrop leaked at ({x},{y}) mode={mode:?}");
+                        assert_eq!(pa[3], 255, "alpha not opaque at ({x},{y}) mode={mode:?}");
+                        if mode == MosaicMode::Solid {
+                            assert_eq!(pa, expected_base);
+                        } else if pa != expected_base {
+                            if x < 60 {
+                                left_non_base += 1;
+                            } else {
+                                right_non_base += 1;
+                            }
+                        }
+                    } else {
+                        // Compare the visible premultiplied colors. Fully transparent RGB
+                        // is discarded by the compositor, even outside the mark.
+                        let src = &backdrop_a.pixels[i..i + 4];
+                        assert_eq!(pa[3], src[3]);
+                        let premul = |v: u8| (u32::from(v) * u32::from(src[3]) + 127) / 255;
+                        for ch in 0..3 {
+                            assert_eq!(premul(pa[ch]), premul(src[ch]));
+                        }
+                        if pa[3] == 0 {
+                            assert_eq!(pa, [0; 4]);
+                        }
+                    }
+                }
+            }
+            if mode != MosaicMode::Solid {
+                assert!(left_non_base > 0 && right_non_base > 0, "mode={mode:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gaussian_blur_preserves_alpha_invariants_and_adapts_for_large_regions() -> Result<()> {
+        let (width, height) = (268u32, 140u32);
+        let mut pixels = Vec::with_capacity((width * height) as usize * 4);
+        for y in 0..height {
+            for x in 0..width {
+                if x < 140 {
+                    // Transparent pixels with high hidden RGB must not bleed into neighbors.
+                    pixels.extend_from_slice(&[240, 15, 250, 0]);
+                } else if x < 200 {
+                    pixels.extend_from_slice(&[30, 120, 40, 120]);
+                } else {
+                    let stripe = if (x + y) % 8 < 4 { 20 } else { 220 };
+                    pixels.extend_from_slice(&[stripe, 180, 60, 255]);
+                }
+            }
+        }
+        let image = CapturedImage {
+            width,
+            height,
+            pixels,
+        };
+        for strength in [4.0, 26.0] {
+            let mut scene = Scene::default();
+            scene.add(
+                MarkKind::Mosaic {
+                    bounds: Rect {
+                        x: 10.0,
+                        y: 10.0,
+                        width: 248.0,
+                        height: 120.0,
+                    },
+                    mode: MosaicMode::Gaussian,
+                    strength,
+                },
+                MarkStyle::default(),
+            );
+            let out = scene.render(&image)?;
+            // Pixels far inside the transparent left zone stay transparent.
+            let left_idx = (70 * width as usize + 12) * 4;
+            assert_eq!(out.pixels[left_idx + 3], 0);
+            // Boundary between transparent (dirty red=250) and semi-transparent (red=40)
+            // must not pick up the hidden dirty red channel.
+            let edge_idx = (70 * width as usize + 142) * 4;
+            assert!(
+                out.pixels[edge_idx + 2] < 100,
+                "dirty transparent RGB leaked: {:?}",
+                &out.pixels[edge_idx..edge_idx + 4]
+            );
+            // A transparent pixel stays invisible and its hidden color is sanitized.
+            assert_eq!(&out.pixels[..4], &[0; 4]);
+            let last = image.pixels.len() - 4;
+            assert_eq!(&out.pixels[last..], &image.pixels[last..]);
+        }
+
+        // Large-region adaptive boost enlarges pixel blocks relative to a small region.
+        let checker = |w: u32, h: u32| CapturedImage {
+            width: w,
+            height: h,
+            pixels: (0..w * h)
+                .flat_map(|i| {
+                    let x = i % w;
+                    let v = if ((x / 8) & 1) == 0 { 20 } else { 230 };
+                    [v, v, v, 255]
+                })
+                .collect(),
+        };
+        let small_img = checker(80, 60);
+        let mut small_scene = Scene::default();
+        small_scene.add(
+            MarkKind::Mosaic {
+                bounds: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 80.0,
+                    height: 60.0,
+                },
+                mode: MosaicMode::Pixel,
+                strength: 8.0,
+            },
+            MarkStyle::default(),
+        );
+        let small_out = small_scene.render(&small_img)?;
+        assert_ne!(small_out.pixels[0], small_out.pixels[8 * 4]);
+
+        let large_img = checker(360, 320);
+        let mut large_scene = Scene::default();
+        large_scene.add(
+            MarkKind::Mosaic {
+                bounds: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 360.0,
+                    height: 320.0,
+                },
+                mode: MosaicMode::Pixel,
+                strength: 8.0,
+            },
+            MarkStyle::default(),
+        );
+        let large_out = large_scene.render(&large_img)?;
+        // With adaptive factor > 1.0, block width > 8 so pixels at x=0 and x=8 share one block.
+        assert_eq!(large_out.pixels[0], large_out.pixels[8 * 4]);
+        Ok(())
+    }
+
+    #[test]
+    fn mosaic_is_cross_boundary_safe_and_matches_incremental_preview() -> Result<()> {
+        let base = CapturedImage {
+            width: 84,
+            height: 68,
+            pixels: (0u32..84 * 68)
+                .flat_map(|i| [(i * 5) as u8, (i * 11 + 23) as u8, (i * 7 + 61) as u8, 255])
+                .collect(),
+        };
+        let style = MarkStyle {
+            argb: 0xffd9483b,
+            ..Default::default()
+        };
+        let rects = [
+            Rect {
+                x: -14.0,
+                y: -9.0,
+                width: 48.0,
+                height: 36.0,
+            },
+            Rect {
+                x: 56.0,
+                y: 44.0,
+                width: 60.0,
+                height: 50.0,
+            },
+            Rect {
+                x: -40.0,
+                y: -40.0,
+                width: 12.0,
+                height: 12.0,
+            },
+            Rect {
+                x: 20.0,
+                y: 20.0,
+                width: 0.0,
+                height: 10.0,
+            },
+        ];
+        for mode in [
+            MosaicMode::Pixel,
+            MosaicMode::Gaussian,
+            MosaicMode::Solid,
+            MosaicMode::Stripe,
+            MosaicMode::Dot,
+            MosaicMode::Grid,
+            MosaicMode::Sticker,
+        ] {
+            for bounds in rects {
+                let mut scene = Scene::default();
+                let id = scene.add(
+                    MarkKind::Mosaic {
+                        bounds,
+                        mode,
+                        strength: 14.0,
+                    },
+                    style.clone(),
+                );
+                let mark = scene.mark(id).unwrap().clone();
+                let exported = scene.render(&base)?;
+                let mut preview = base.clone();
+                draw_mark_preview_bgra(
+                    &mut preview,
+                    (base.width, base.height),
+                    &mark,
+                    None,
+                    false,
+                )?;
+                assert_eq!(
+                    preview.pixels, exported.pixels,
+                    "mode={mode:?} bounds={bounds:?}"
+                );
+
+                let selected_export = scene.render_with_selection(&base, None)?;
+                let mut selected_preview = base.clone();
+                draw_mark_preview_bgra(
+                    &mut selected_preview,
+                    (base.width, base.height),
+                    &mark,
+                    None,
+                    true,
+                )?;
+                assert_eq!(
+                    selected_preview.pixels, selected_export.pixels,
+                    "selected mode={mode:?} bounds={bounds:?}"
+                );
+            }
+            // Non-finite strength is clamped safely without panicking.
+            let mut scene = Scene::default();
+            scene.add(
+                MarkKind::Mosaic {
+                    bounds: Rect {
+                        x: 4.0,
+                        y: 4.0,
+                        width: 30.0,
+                        height: 24.0,
+                    },
+                    mode,
+                    strength: f64::NAN,
+                },
+                style.clone(),
+            );
+            let _ = scene.render(&base)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn opaque_mosaic_marks_are_individually_selectable_and_deletable() {
+        let mut scene = Scene::default();
+        let a = scene.add(
+            MarkKind::Mosaic {
+                bounds: Rect {
+                    x: 10.0,
+                    y: 10.0,
+                    width: 40.0,
+                    height: 30.0,
+                },
+                mode: MosaicMode::Solid,
+                strength: 16.0,
+            },
+            MarkStyle::default(),
+        );
+        let b = scene.add(
+            MarkKind::Mosaic {
+                bounds: Rect {
+                    x: 80.0,
+                    y: 10.0,
+                    width: 40.0,
+                    height: 30.0,
+                },
+                mode: MosaicMode::Sticker,
+                strength: 20.0,
+            },
+            MarkStyle::default(),
+        );
+        assert_eq!(scene.select(Point { x: 25.0, y: 20.0 }, 4.0), Some(a));
+        scene.delete_selected();
+        assert_eq!(scene.marks().len(), 1);
+        assert_eq!(scene.marks()[0].id, b);
+        assert!(scene.undo());
+        assert_eq!(scene.marks().len(), 2);
     }
 }
