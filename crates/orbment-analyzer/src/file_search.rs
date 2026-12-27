@@ -1,7 +1,8 @@
 use crate::mft_engine::MftTree;
 use orbment_core::config::FileSearchConfig;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct SearchResult {
@@ -14,13 +15,72 @@ pub struct SearchResult {
     pub score: u64,
 }
 
+fn push_lowercase(src: &str, out: &mut String) {
+    if src.is_ascii() {
+        out.reserve(src.len());
+        for &byte in src.as_bytes() {
+            out.push(byte.to_ascii_lowercase() as char);
+        }
+        return;
+    }
+    if src.contains('\u{03A3}') {
+        out.push_str(&src.to_lowercase());
+        return;
+    }
+    out.reserve(src.len());
+    for ch in src.chars() {
+        if ch.is_ascii() {
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+        }
+    }
+}
+
+fn normalize_path_into(path: &str, out: &mut String) {
+    out.clear();
+    if path.is_ascii() {
+        out.reserve(path.len());
+        for &byte in path.as_bytes() {
+            let mapped = if byte == b'/' {
+                b'\\'
+            } else {
+                byte.to_ascii_lowercase()
+            };
+            out.push(mapped as char);
+        }
+    } else if path.contains('\u{03A3}') {
+        let lower = path.replace('/', "\\").to_lowercase();
+        out.push_str(&lower);
+    } else {
+        out.reserve(path.len());
+        for ch in path.chars() {
+            if ch == '/' {
+                out.push('\\');
+            } else if ch.is_ascii() {
+                out.push(ch.to_ascii_lowercase());
+            } else {
+                for lc in ch.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+        }
+    }
+    if out.starts_with("\\\\?\\unc\\") {
+        out.drain(2..8);
+    } else if out.starts_with("\\\\?\\") {
+        out.drain(..4);
+    }
+    let trimmed = out.trim_end_matches('\\').len();
+    out.truncate(trimmed);
+}
+
 pub(crate) fn normalized_path(path: &str) -> String {
-    let path = path.replace('/', "\\").to_lowercase();
-    let path = path
-        .strip_prefix("\\\\?\\unc\\")
-        .map(|p| format!("\\\\{p}"))
-        .unwrap_or_else(|| path.strip_prefix("\\\\?\\").unwrap_or(&path).to_owned());
-    path.trim_end_matches('\\').to_owned()
+    let mut out = String::new();
+    normalize_path_into(path, &mut out);
+    out
 }
 
 pub(crate) fn within_path(path: &str, parent: &str) -> bool {
@@ -463,6 +523,1182 @@ pub fn query_builtin_cancellable(
     ))
 }
 
+const STATE_UNKNOWN: u8 = 0;
+const STATE_PRUNED: u8 = 1;
+const STATE_HISTORY_ONLY: u8 = 2;
+const STATE_ACTIVE: u8 = 3;
+const STATE_BROKEN: u8 = 4;
+const STATE_IN_PROGRESS: u8 = 5;
+
+#[derive(Clone, Copy)]
+enum MetaTerm {
+    Directory { negate: bool, expected: bool },
+    Size { negate: bool, bounds: Bounds },
+    Modified { negate: bool, bounds: Bounds },
+}
+
+impl MetaTerm {
+    #[inline]
+    fn matches(self, size: u64, modified: i64, directory: bool) -> bool {
+        let (matched, negate) = match self {
+            Self::Directory { negate, expected } => (directory == expected, negate),
+            Self::Size { negate, bounds } => {
+                (!directory && bounds.contains(i128::from(size)), negate)
+            }
+            Self::Modified { negate, bounds } => (bounds.contains(i128::from(modified)), negate),
+        };
+        matched != negate
+    }
+}
+
+struct CompiledExt {
+    negate: bool,
+    extensions: Vec<String>,
+    all_ascii_simple: bool,
+    max_len: usize,
+}
+
+impl CompiledExt {
+    fn new(negate: bool, extensions: Vec<String>) -> Self {
+        let all_ascii_simple = extensions
+            .iter()
+            .all(|ext| ext.is_ascii() && !ext.as_bytes().contains(&b'.'));
+        let max_len = extensions.iter().map(String::len).max().unwrap_or(0);
+        Self {
+            negate,
+            extensions,
+            all_ascii_simple,
+            max_len,
+        }
+    }
+
+    #[inline]
+    fn matches(
+        &self,
+        name_bytes: &[u8],
+        is_directory: bool,
+        lower_buf: &mut String,
+        lower_ready: &mut bool,
+    ) -> bool {
+        let matched = if is_directory {
+            false
+        } else if self.all_ascii_simple {
+            let tail_start = name_bytes.len().saturating_sub(self.max_len + 1);
+            let tail = &name_bytes[tail_start..];
+            if tail.is_ascii() {
+                if let Some(dot) = tail.iter().rposition(|&byte| byte == b'.') {
+                    let ext = &tail[dot + 1..];
+                    self.extensions
+                        .iter()
+                        .any(|candidate| ext.eq_ignore_ascii_case(candidate.as_bytes()))
+                        && (name_bytes.is_ascii() || std::str::from_utf8(name_bytes).is_ok())
+                } else {
+                    false
+                }
+            } else {
+                ensure_lower_name(name_bytes, lower_buf, lower_ready);
+                lower_buf.rsplit_once('.').is_some_and(|(_, ext)| {
+                    self.extensions.iter().any(|candidate| candidate == ext)
+                })
+            }
+        } else {
+            ensure_lower_name(name_bytes, lower_buf, lower_ready);
+            lower_buf
+                .rsplit_once('.')
+                .is_some_and(|(_, ext)| self.extensions.iter().any(|candidate| candidate == ext))
+        };
+        matched != self.negate
+    }
+}
+
+struct CompiledText {
+    negate: bool,
+    text: String,
+    is_ascii: bool,
+    has_wildcard: bool,
+    pattern_chars: Vec<char>,
+    first_lo: u8,
+    first_is_alpha: bool,
+    last_lo: u8,
+    last_is_alpha: bool,
+}
+
+impl CompiledText {
+    fn new(negate: bool, text: String) -> Self {
+        let is_ascii = text.is_ascii();
+        let has_wildcard = text.contains(['*', '?']);
+        let pattern_chars = if has_wildcard {
+            text.chars().collect()
+        } else {
+            Vec::new()
+        };
+        let bytes = text.as_bytes();
+        let first_lo = bytes.first().copied().unwrap_or(0);
+        let last_lo = bytes.last().copied().unwrap_or(0);
+        Self {
+            negate,
+            text,
+            is_ascii,
+            has_wildcard,
+            pattern_chars,
+            first_lo,
+            first_is_alpha: first_lo.is_ascii_lowercase(),
+            last_lo,
+            last_is_alpha: last_lo.is_ascii_lowercase(),
+        }
+    }
+
+    fn max_score(&self) -> u64 {
+        if self.negate {
+            0
+        } else if self.has_wildcard {
+            200
+        } else {
+            1000
+        }
+    }
+
+    #[inline]
+    fn match_ascii_bytes(&self, hay: &[u8]) -> Option<u64> {
+        if !self.is_ascii {
+            return None;
+        }
+        let needle = self.text.as_bytes();
+        if self.has_wildcard {
+            return wildcard_ascii_ci(needle, hay).then_some(200);
+        }
+        let needle_len = needle.len();
+        if needle_len == 0 {
+            return Some(if hay.is_empty() { 1000 } else { 500 });
+        }
+        if hay.len() < needle_len {
+            return None;
+        }
+        if needle_len == 1 {
+            let matches_byte = |byte: u8| {
+                if self.first_is_alpha {
+                    (byte | 0x20) == self.first_lo
+                } else {
+                    byte == self.first_lo
+                }
+            };
+            if matches_byte(hay[0]) {
+                return Some(if hay.len() == 1 { 1000 } else { 500 });
+            }
+            return hay[1..].iter().copied().any(matches_byte).then_some(100);
+        }
+        let limit = hay.len() - needle_len;
+        let last_offset = needle_len - 1;
+        for index in 0..=limit {
+            let first = hay[index];
+            let first_ok = if self.first_is_alpha {
+                (first | 0x20) == self.first_lo
+            } else {
+                first == self.first_lo
+            };
+            if !first_ok {
+                continue;
+            }
+            let last = hay[index + last_offset];
+            let last_ok = if self.last_is_alpha {
+                (last | 0x20) == self.last_lo
+            } else {
+                last == self.last_lo
+            };
+            if !last_ok {
+                continue;
+            }
+            if hay[index + 1..index + last_offset].eq_ignore_ascii_case(&needle[1..last_offset]) {
+                return Some(if index == 0 {
+                    if hay.len() == needle_len { 1000 } else { 500 }
+                } else {
+                    100
+                });
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn match_lower_str(&self, haystack: &str, chars_buf: &mut Vec<char>) -> Option<u64> {
+        if self.has_wildcard {
+            let matched = if self.is_ascii && haystack.is_ascii() {
+                wildcard_ascii_ci(self.text.as_bytes(), haystack.as_bytes())
+            } else {
+                chars_buf.clear();
+                chars_buf.extend(haystack.chars());
+                wildcard_chars(&self.pattern_chars, chars_buf)
+            };
+            matched.then_some(200)
+        } else if haystack == self.text {
+            Some(1000)
+        } else if haystack.starts_with(&self.text) {
+            Some(500)
+        } else if haystack.contains(&self.text) {
+            Some(100)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn eval_name(
+        &self,
+        name_bytes: &[u8],
+        lower_buf: &mut String,
+        lower_ready: &mut bool,
+        chars_buf: &mut Vec<char>,
+    ) -> Option<u64> {
+        let hit = if name_bytes.is_ascii() {
+            self.match_ascii_bytes(name_bytes)
+        } else {
+            ensure_lower_name(name_bytes, lower_buf, lower_ready);
+            self.match_lower_str(lower_buf, chars_buf)
+        };
+        if hit.is_some() == self.negate {
+            None
+        } else if self.negate {
+            Some(0)
+        } else {
+            hit
+        }
+    }
+
+    #[inline]
+    fn eval_normalized_path(
+        &self,
+        normalized_path: &str,
+        chars_buf: &mut Vec<char>,
+    ) -> Option<u64> {
+        let hit = self.match_lower_str(normalized_path, chars_buf);
+        if hit.is_some() == self.negate {
+            None
+        } else if self.negate {
+            Some(0)
+        } else {
+            hit
+        }
+    }
+}
+
+fn wildcard_ascii_ci(pattern: &[u8], value: &[u8]) -> bool {
+    let (mut p, mut v, mut star, mut retry) = (0, 0, None, 0);
+    while v < value.len() {
+        if p < pattern.len() && (pattern[p] == b'?' || value[v].to_ascii_lowercase() == pattern[p])
+        {
+            p += 1;
+            v += 1;
+        } else if p < pattern.len() && pattern[p] == b'*' {
+            star = Some(p);
+            p += 1;
+            retry = v;
+        } else if let Some(index) = star {
+            retry += 1;
+            v = retry;
+            p = index + 1;
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == b'*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
+
+fn wildcard_chars(pattern: &[char], value: &[char]) -> bool {
+    let (mut p, mut v, mut star, mut retry) = (0, 0, None, 0);
+    while v < value.len() {
+        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == value[v]) {
+            p += 1;
+            v += 1;
+        } else if p < pattern.len() && pattern[p] == '*' {
+            star = Some(p);
+            p += 1;
+            retry = v;
+        } else if let Some(index) = star {
+            retry += 1;
+            v = retry;
+            p = index + 1;
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == '*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
+
+#[inline]
+fn ensure_lower_name(name_bytes: &[u8], lower_buf: &mut String, lower_ready: &mut bool) {
+    if *lower_ready {
+        return;
+    }
+    lower_buf.clear();
+    if let Ok(name) = std::str::from_utf8(name_bytes) {
+        push_lowercase(name, lower_buf);
+    }
+    *lower_ready = true;
+}
+
+#[inline]
+fn raw_name_bytes(tree: &MftTree, index: usize) -> &[u8] {
+    let Some(node) = tree.nodes.get(index) else {
+        return b"";
+    };
+    let start = node.name_offset as usize;
+    start
+        .checked_add(usize::from(node.name_len))
+        .and_then(|end| tree.strings.get(start..end))
+        .unwrap_or(b"")
+}
+
+#[inline]
+fn may_escape_parent_prefix(bytes: &[u8]) -> bool {
+    bytes.is_empty() || bytes[0] == b'\\' || bytes[0] == b'/' || bytes.get(1) == Some(&b':')
+}
+
+#[inline]
+fn is_fast_component(bytes: &[u8]) -> bool {
+    if may_escape_parent_prefix(bytes) {
+        return false;
+    }
+    let last = bytes[bytes.len() - 1];
+    if last == b'\\' || last == b'/' {
+        return false;
+    }
+    bytes.is_ascii() || std::str::from_utf8(bytes).is_ok()
+}
+
+fn dir_child_prefix(raw_path: &str) -> String {
+    if raw_path.is_empty() || raw_path.ends_with(['\\', '/', ':']) {
+        raw_path.to_owned()
+    } else {
+        format!("{raw_path}\\")
+    }
+}
+
+struct CompiledQuery {
+    meta_terms: Vec<MetaTerm>,
+    ext_terms: Vec<CompiledExt>,
+    name_terms: Vec<CompiledText>,
+    path_terms: Vec<CompiledText>,
+    max_path_score: u64,
+    zero_query_score: bool,
+    eager_dir_prune: bool,
+}
+
+impl CompiledQuery {
+    fn compile(query: Query, node_count: usize, limit: usize) -> Self {
+        let mut meta_terms = Vec::new();
+        let mut ext_terms = Vec::new();
+        let mut name_terms = Vec::new();
+        let mut path_terms = Vec::new();
+        for term in query.0 {
+            match term.predicate {
+                Predicate::Directory(expected) => meta_terms.push(MetaTerm::Directory {
+                    negate: term.negate,
+                    expected,
+                }),
+                Predicate::Size(bounds) => meta_terms.push(MetaTerm::Size {
+                    negate: term.negate,
+                    bounds,
+                }),
+                Predicate::Modified(bounds) => meta_terms.push(MetaTerm::Modified {
+                    negate: term.negate,
+                    bounds,
+                }),
+                Predicate::Extension(exts) => ext_terms.push(CompiledExt::new(term.negate, exts)),
+                Predicate::Text(text) if text.contains(['\\', ':']) => {
+                    path_terms.push(CompiledText::new(term.negate, text));
+                }
+                Predicate::Text(text) => {
+                    name_terms.push(CompiledText::new(term.negate, text));
+                }
+            }
+        }
+        // Check non-negated and most selective predicates first.
+        ext_terms.sort_by_key(|term| (term.negate, term.extensions.len()));
+        name_terms.sort_by(|left, right| {
+            (left.negate, left.has_wildcard)
+                .cmp(&(right.negate, right.has_wildcard))
+                .then_with(|| right.text.len().cmp(&left.text.len()))
+        });
+        let max_path_score = path_terms
+            .iter()
+            .fold(0u64, |acc, term| acc.saturating_add(term.max_score()));
+        let zero_query_score = max_path_score == 0 && name_terms.iter().all(|term| term.negate);
+        let has_selective_filter = ext_terms.iter().any(|term| !term.negate)
+            || name_terms.iter().any(|term| !term.negate)
+            || path_terms.iter().any(|term| !term.negate)
+            || meta_terms
+                .iter()
+                .any(|term| matches!(term, MetaTerm::Size { .. } | MetaTerm::Modified { .. }));
+        let eager_dir_prune = zero_query_score && !has_selective_filter && node_count > limit;
+        Self {
+            meta_terms,
+            ext_terms,
+            name_terms,
+            path_terms,
+            max_path_score,
+            zero_query_score,
+            eager_dir_prune,
+        }
+    }
+
+    #[inline]
+    fn matches_meta(&self, size: u64, modified: i64, is_directory: bool) -> bool {
+        self.meta_terms
+            .iter()
+            .all(|term| term.matches(size, modified, is_directory))
+    }
+
+    #[inline]
+    fn score_name_and_ext(
+        &self,
+        name_bytes: &[u8],
+        is_directory: bool,
+        lower_buf: &mut String,
+        lower_ready: &mut bool,
+        chars_buf: &mut Vec<char>,
+    ) -> Option<u64> {
+        for ext in &self.ext_terms {
+            if !ext.matches(name_bytes, is_directory, lower_buf, lower_ready) {
+                return None;
+            }
+        }
+        let mut score = 0u64;
+        for term in &self.name_terms {
+            let weight = term.eval_name(name_bytes, lower_buf, lower_ready, chars_buf)?;
+            score = score.saturating_add(weight);
+        }
+        Some(score)
+    }
+
+    #[inline]
+    fn score_path(&self, normalized_path: &str, chars_buf: &mut Vec<char>) -> Option<u64> {
+        let mut score = 0u64;
+        for term in &self.path_terms {
+            let weight = term.eval_normalized_path(normalized_path, chars_buf)?;
+            score = score.saturating_add(weight);
+        }
+        Some(score)
+    }
+}
+
+struct TopEntry(SearchResult);
+
+impl TopEntry {
+    fn cmp_worst_first(&self, other: &Self) -> Ordering {
+        other
+            .0
+            .score
+            .cmp(&self.0.score)
+            .then_with(|| self.0.path.cmp(&other.0.path))
+    }
+}
+
+impl PartialEq for TopEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp_worst_first(other) == Ordering::Equal
+    }
+}
+
+impl Eq for TopEntry {}
+
+impl PartialOrd for TopEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TopEntry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.cmp_worst_first(other)
+    }
+}
+
+struct TopK {
+    limit: usize,
+    heap: BinaryHeap<TopEntry>,
+    seed_cutoff: Option<(u64, String)>,
+    cutoff_gen: u64,
+}
+
+impl TopK {
+    fn new(limit: usize, seed_cutoff: Option<(u64, String)>) -> Self {
+        Self {
+            limit,
+            heap: BinaryHeap::with_capacity(limit.min(1024)),
+            cutoff_gen: u64::from(seed_cutoff.is_some()),
+            seed_cutoff,
+        }
+    }
+
+    #[inline]
+    fn cutoff(&self) -> Option<(u64, &str, bool)> {
+        let heap_cutoff = if self.heap.len() == self.limit {
+            self.heap
+                .peek()
+                .map(|entry| (entry.0.score, entry.0.path.as_str(), true))
+        } else {
+            None
+        };
+        match (heap_cutoff, self.seed_cutoff.as_ref()) {
+            (Some(heap), Some((seed_score, seed_path))) => {
+                if heap.0 > *seed_score || (heap.0 == *seed_score && heap.1 <= seed_path.as_str()) {
+                    Some(heap)
+                } else {
+                    Some((*seed_score, seed_path.as_str(), false))
+                }
+            }
+            (Some(heap), None) => Some(heap),
+            (None, Some((seed_score, seed_path))) => Some((*seed_score, seed_path.as_str(), false)),
+            (None, None) => None,
+        }
+    }
+
+    #[inline]
+    fn would_accept(&self, score: u64, path: &str) -> bool {
+        if self.heap.len() < self.limit {
+            return true;
+        }
+        let Some(worst) = self.heap.peek() else {
+            return true;
+        };
+        score > worst.0.score || (score == worst.0.score && path < worst.0.path.as_str())
+    }
+
+    fn push(&mut self, result: SearchResult) {
+        if self.heap.len() < self.limit {
+            self.heap.push(TopEntry(result));
+            if self.heap.len() == self.limit {
+                self.cutoff_gen = self.cutoff_gen.wrapping_add(1);
+            }
+            return;
+        }
+        if let Some(worst) = self.heap.peek()
+            && (result.score > worst.0.score
+                || (result.score == worst.0.score && result.path < worst.0.path))
+        {
+            self.heap.pop();
+            self.heap.push(TopEntry(result));
+            self.cutoff_gen = self.cutoff_gen.wrapping_add(1);
+        }
+    }
+
+    fn into_sorted(self) -> Vec<SearchResult> {
+        let mut results: Vec<_> = self.heap.into_iter().map(|entry| entry.0).collect();
+        results.sort_unstable_by(|a, b| b.score.cmp(&a.score).then_with(|| a.path.cmp(&b.path)));
+        results
+    }
+}
+
+struct ScopeAndHistory {
+    included: Vec<String>,
+    excluded: Vec<String>,
+    history: HashMap<String, u64>,
+    sorted_positive_history: Vec<String>,
+    history_basenames: HashSet<String>,
+    has_empty_history: bool,
+}
+
+impl ScopeAndHistory {
+    fn new(config: &FileSearchConfig, raw_history: &HashMap<String, u64>) -> Self {
+        let included: Vec<_> = config
+            .included_drives
+            .iter()
+            .map(|path| {
+                let normalized = normalized_path(path);
+                if normalized.len() == 1 {
+                    format!("{normalized}:")
+                } else {
+                    normalized
+                }
+            })
+            .collect();
+        let excluded: Vec<_> = config
+            .exclude_paths
+            .iter()
+            .map(|path| normalized_path(path))
+            .collect();
+        let mut history = HashMap::<String, u64>::new();
+        for (path, count) in raw_history {
+            history
+                .entry(normalized_path(path))
+                .and_modify(|old| *old = (*old).max(*count))
+                .or_insert(*count);
+        }
+        let mut sorted_positive_history = Vec::new();
+        let mut history_basenames = HashSet::new();
+        let mut has_empty_history = false;
+        for (path, &count) in &history {
+            if count > 0 {
+                if path.is_empty() {
+                    has_empty_history = true;
+                }
+                sorted_positive_history.push(path.clone());
+                let basename = path.rsplit('\\').next().unwrap_or(path.as_str());
+                history_basenames.insert(basename.to_owned());
+            }
+        }
+        sorted_positive_history.sort_unstable();
+        Self {
+            included,
+            excluded,
+            history,
+            sorted_positive_history,
+            history_basenames,
+            has_empty_history,
+        }
+    }
+
+    #[inline]
+    fn allows_path(&self, normalized: &str) -> bool {
+        (self.included.is_empty()
+            || self
+                .included
+                .iter()
+                .any(|root| within_path(normalized, root)))
+            && !self
+                .excluded
+                .iter()
+                .any(|root| within_path(normalized, root))
+    }
+
+    #[inline]
+    fn history_bonus(&self, normalized: &str) -> u64 {
+        if self.sorted_positive_history.is_empty() {
+            return 0;
+        }
+        self.history
+            .get(normalized)
+            .copied()
+            .unwrap_or(0)
+            .saturating_mul(10_000)
+    }
+
+    #[inline]
+    fn subtree_excluded(&self, dir_norm: &str) -> bool {
+        self.excluded.iter().any(|root| within_path(dir_norm, root))
+            || (!self.included.is_empty()
+                && !self
+                    .included
+                    .iter()
+                    .any(|root| within_path(dir_norm, root) || within_path(root, dir_norm)))
+    }
+
+    fn has_history_under(&self, dir_norm: &str) -> bool {
+        if self.sorted_positive_history.is_empty() || dir_norm.is_empty() {
+            return false;
+        }
+        let pos = self
+            .sorted_positive_history
+            .partition_point(|key| cmp_key_to_dir_prefix(key, dir_norm) == Ordering::Less);
+        self.sorted_positive_history.get(pos).is_some_and(|key| {
+            key.as_bytes().starts_with(dir_norm.as_bytes())
+                && key.as_bytes().get(dir_norm.len()) == Some(&b'\\')
+        })
+    }
+
+    #[inline]
+    fn maybe_history_name(
+        &self,
+        name_bytes: &[u8],
+        lower_buf: &mut String,
+        lower_ready: &mut bool,
+    ) -> bool {
+        if self.history_basenames.is_empty() {
+            return false;
+        }
+        if self.has_empty_history || name_bytes.contains(&b'/') || name_bytes.contains(&b'\\') {
+            return true;
+        }
+        if name_bytes.is_ascii() && name_bytes.len() <= 256 {
+            let mut stack = [0u8; 256];
+            for (dst, &src) in stack.iter_mut().zip(name_bytes.iter()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            // All bytes are ASCII, so the lowercase buffer is guaranteed valid UTF-8.
+            if let Ok(lower) = std::str::from_utf8(&stack[..name_bytes.len()]) {
+                return self.history_basenames.contains(lower);
+            }
+        }
+        ensure_lower_name(name_bytes, lower_buf, lower_ready);
+        self.history_basenames.contains(lower_buf.as_str())
+    }
+}
+
+fn cmp_key_to_dir_prefix(key: &str, dir_norm: &str) -> Ordering {
+    let key_bytes = key.as_bytes();
+    let dir_bytes = dir_norm.as_bytes();
+    let common = key_bytes.len().min(dir_bytes.len());
+    match key_bytes[..common].cmp(&dir_bytes[..common]) {
+        Ordering::Equal => match key_bytes.len().cmp(&dir_bytes.len()) {
+            Ordering::Less | Ordering::Equal => Ordering::Less,
+            Ordering::Greater => key_bytes[dir_bytes.len()].cmp(&b'\\'),
+        },
+        other => other,
+    }
+}
+
+struct ActiveDir {
+    child_prefix: String,
+    can_prune: bool,
+    has_history: bool,
+    checked_gen: u64,
+}
+
+struct HistoryDir {
+    child_prefix: String,
+}
+
+struct DirPruner {
+    states: Vec<u8>,
+    active_dirs: HashMap<u32, ActiveDir>,
+    history_dirs: HashMap<u32, HistoryDir>,
+    chain: Vec<u32>,
+    allow_cutoff_prune: bool,
+}
+
+impl DirPruner {
+    fn new(node_count: usize, allow_cutoff_prune: bool) -> Self {
+        Self {
+            states: vec![STATE_UNKNOWN; node_count],
+            active_dirs: HashMap::new(),
+            history_dirs: HashMap::new(),
+            chain: Vec::with_capacity(32),
+            allow_cutoff_prune,
+        }
+    }
+
+    fn refresh_active_dir(&mut self, dir: u32, top_k: &TopK) -> u8 {
+        let Some(entry) = self.active_dirs.get_mut(&dir) else {
+            return self.states[dir as usize];
+        };
+        if entry.checked_gen == top_k.cutoff_gen {
+            return STATE_ACTIVE;
+        }
+        let pruned = self.allow_cutoff_prune
+            && entry.can_prune
+            && top_k
+                .cutoff()
+                .is_some_and(|(score, path, _)| score > 0 || entry.child_prefix.as_str() >= path);
+        if !pruned {
+            entry.checked_gen = top_k.cutoff_gen;
+            return STATE_ACTIVE;
+        }
+        if let Some(removed) = self.active_dirs.remove(&dir) {
+            if removed.has_history {
+                self.history_dirs.insert(
+                    dir,
+                    HistoryDir {
+                        child_prefix: removed.child_prefix,
+                    },
+                );
+                self.states[dir as usize] = STATE_HISTORY_ONLY;
+                STATE_HISTORY_ONLY
+            } else {
+                self.states[dir as usize] = STATE_PRUNED;
+                STATE_PRUNED
+            }
+        } else {
+            self.states[dir as usize]
+        }
+    }
+
+    fn resolve_dir(
+        &mut self,
+        tree: &MftTree,
+        scope: &ScopeAndHistory,
+        top_k: &TopK,
+        start: u32,
+        norm_buf: &mut String,
+    ) -> u8 {
+        let node_count = tree.nodes.len();
+        self.chain.clear();
+        let mut current = start;
+        let anchor = loop {
+            let current_idx = current as usize;
+            if current_idx >= node_count {
+                for &node_id in &self.chain {
+                    self.states[node_id as usize] = STATE_BROKEN;
+                }
+                return STATE_BROKEN;
+            }
+            let state = self.states[current_idx];
+            if state == STATE_IN_PROGRESS {
+                for &node_id in &self.chain {
+                    self.states[node_id as usize] = STATE_BROKEN;
+                }
+                return STATE_BROKEN;
+            }
+            if state != STATE_UNKNOWN {
+                break Some(current);
+            }
+            self.states[current_idx] = STATE_IN_PROGRESS;
+            self.chain.push(current);
+            let parent = tree.nodes[current_idx].parent_index;
+            if parent == u32::MAX {
+                break None;
+            }
+            current = parent;
+        };
+
+        enum ChainMode {
+            Root,
+            Active(u32),
+            HistoryOnly(u32),
+            Pruned,
+            Broken,
+        }
+
+        let mut mode = match anchor {
+            None => ChainMode::Root,
+            Some(anchor_id) => {
+                let state = if self.states[anchor_id as usize] == STATE_ACTIVE {
+                    self.refresh_active_dir(anchor_id, top_k)
+                } else {
+                    self.states[anchor_id as usize]
+                };
+                match state {
+                    STATE_ACTIVE => ChainMode::Active(anchor_id),
+                    STATE_HISTORY_ONLY => ChainMode::HistoryOnly(anchor_id),
+                    STATE_PRUNED => ChainMode::Pruned,
+                    _ => ChainMode::Broken,
+                }
+            }
+        };
+
+        let cutoff = top_k.cutoff();
+        let cutoff_gen = top_k.cutoff_gen;
+        while let Some(dir) = self.chain.pop() {
+            let dir_idx = dir as usize;
+            let name_bytes = raw_name_bytes(tree, dir_idx);
+            match mode {
+                ChainMode::Broken => {
+                    self.states[dir_idx] = STATE_BROKEN;
+                }
+                ChainMode::Pruned if !may_escape_parent_prefix(name_bytes) => {
+                    self.states[dir_idx] = STATE_PRUNED;
+                }
+                ChainMode::HistoryOnly(parent_id) if is_fast_component(name_bytes) => {
+                    let parent_prefix = &self.history_dirs[&parent_id].child_prefix;
+                    let name = std::str::from_utf8(name_bytes).unwrap_or("");
+                    let mut raw_path = String::with_capacity(parent_prefix.len() + name.len());
+                    raw_path.push_str(parent_prefix);
+                    raw_path.push_str(name);
+                    let child_prefix = dir_child_prefix(&raw_path);
+                    normalize_path_into(&raw_path, norm_buf);
+                    let can_prune = child_prefix.ends_with(['\\', '/']) && !norm_buf.is_empty();
+                    if can_prune
+                        && (scope.subtree_excluded(norm_buf) || !scope.has_history_under(norm_buf))
+                    {
+                        self.states[dir_idx] = STATE_PRUNED;
+                        mode = ChainMode::Pruned;
+                    } else {
+                        self.history_dirs.insert(dir, HistoryDir { child_prefix });
+                        self.states[dir_idx] = STATE_HISTORY_ONLY;
+                        mode = ChainMode::HistoryOnly(dir);
+                    }
+                }
+                _ => {
+                    let raw_path = match mode {
+                        ChainMode::Active(parent_id) if is_fast_component(name_bytes) => {
+                            let parent_prefix = &self.active_dirs[&parent_id].child_prefix;
+                            let name = std::str::from_utf8(name_bytes).unwrap_or("");
+                            let mut combined =
+                                String::with_capacity(parent_prefix.len() + name.len());
+                            combined.push_str(parent_prefix);
+                            combined.push_str(name);
+                            combined
+                        }
+                        _ => tree.path(dir_idx).to_string_lossy().into_owned(),
+                    };
+                    let child_prefix = dir_child_prefix(&raw_path);
+                    normalize_path_into(&raw_path, norm_buf);
+                    let can_prune = child_prefix.ends_with(['\\', '/']) && !norm_buf.is_empty();
+                    if can_prune && scope.subtree_excluded(norm_buf) {
+                        self.states[dir_idx] = STATE_PRUNED;
+                        mode = ChainMode::Pruned;
+                        continue;
+                    }
+                    let has_history = !can_prune || scope.has_history_under(norm_buf);
+                    let cutoff_pruned = self.allow_cutoff_prune
+                        && can_prune
+                        && cutoff.is_some_and(|(score, path, _)| {
+                            score > 0 || child_prefix.as_str() >= path
+                        });
+                    if cutoff_pruned {
+                        if has_history {
+                            self.history_dirs.insert(dir, HistoryDir { child_prefix });
+                            self.states[dir_idx] = STATE_HISTORY_ONLY;
+                            mode = ChainMode::HistoryOnly(dir);
+                        } else {
+                            self.states[dir_idx] = STATE_PRUNED;
+                            mode = ChainMode::Pruned;
+                        }
+                        continue;
+                    }
+                    self.active_dirs.insert(
+                        dir,
+                        ActiveDir {
+                            child_prefix,
+                            can_prune,
+                            has_history,
+                            checked_gen: cutoff_gen,
+                        },
+                    );
+                    self.states[dir_idx] = STATE_ACTIVE;
+                    mode = ChainMode::Active(dir);
+                }
+            }
+        }
+        self.states[start as usize]
+    }
+}
+
+fn volume_scan_ranges(tree: &MftTree) -> Vec<(usize, usize)> {
+    let node_count = tree.nodes.len();
+    if node_count == 0 {
+        return Vec::new();
+    }
+    if tree.volumes.is_empty() {
+        return vec![(0, node_count)];
+    }
+    let mut intervals: Vec<(usize, usize)> = Vec::with_capacity(tree.volumes.len());
+    for volume in &tree.volumes {
+        let start = volume.first_node_index as usize;
+        let Some(end) = start.checked_add(volume.node_count as usize) else {
+            return vec![(0, node_count)];
+        };
+        if start >= end || end > node_count {
+            return vec![(0, node_count)];
+        }
+        intervals.push((start, end));
+    }
+    intervals.sort_unstable_by_key(|&(start, _)| start);
+    for pair in intervals.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return vec![(0, node_count)];
+        }
+    }
+    let mut ranges = Vec::with_capacity(intervals.len() + 2);
+    let mut cursor = 0usize;
+    for (start, end) in intervals {
+        if cursor < start {
+            ranges.push((cursor, start));
+        }
+        ranges.push((start, end));
+        cursor = end;
+    }
+    if cursor < node_count {
+        ranges.push((cursor, node_count));
+    }
+    ranges.sort_by(|&(left_start, _), &(right_start, _)| {
+        let left_key = tree.path(left_start);
+        let right_key = tree.path(right_start);
+        left_key.to_string_lossy().cmp(&right_key.to_string_lossy())
+    });
+    ranges
+}
+
+fn compute_seed_cutoff(
+    tree: &MftTree,
+    ranges: &[(usize, usize)],
+    compiled: &CompiledQuery,
+    scope: &ScopeAndHistory,
+    limit: usize,
+) -> Option<(u64, String)> {
+    let node_count = tree.nodes.len();
+    if node_count <= limit.saturating_mul(2) {
+        return None;
+    }
+    let sample_budget = limit.saturating_mul(4).clamp(256, 1024);
+    let mut sampled = Vec::with_capacity(sample_budget);
+    let mut seen = HashSet::with_capacity(sample_budget);
+    let per_range = (sample_budget / ranges.len().max(1)).clamp(1, 64);
+    for &(start, end) in ranges {
+        let take = (end - start).min(per_range);
+        for index in start..start + take {
+            if seen.insert(index) {
+                sampled.push(index);
+            }
+        }
+    }
+    if sampled.len() < sample_budget {
+        let remaining = sample_budget - sampled.len();
+        let step = (node_count / remaining).max(1);
+        let mut cursor = 0usize;
+        while cursor < node_count && sampled.len() < sample_budget {
+            if seen.insert(cursor) {
+                sampled.push(cursor);
+            }
+            cursor = cursor.saturating_add(step);
+        }
+    }
+    let mut seed_heap = TopK::new(limit, None);
+    let mut norm_buf = String::new();
+    let mut lower_buf = String::new();
+    let mut chars_buf = Vec::new();
+    for index in sampled {
+        let node = &tree.nodes[index];
+        let is_directory = node.flags & 1 != 0;
+        if !compiled.matches_meta(node.logical_size, node.modified_time_ns100, is_directory) {
+            continue;
+        }
+        let name_bytes = raw_name_bytes(tree, index);
+        let mut lower_ready = false;
+        let Some(name_score) = compiled.score_name_and_ext(
+            name_bytes,
+            is_directory,
+            &mut lower_buf,
+            &mut lower_ready,
+            &mut chars_buf,
+        ) else {
+            continue;
+        };
+        let path = tree.path(index).to_string_lossy().into_owned();
+        normalize_path_into(&path, &mut norm_buf);
+        if !scope.allows_path(&norm_buf) {
+            continue;
+        }
+        let Some(path_score) = compiled.score_path(&norm_buf, &mut chars_buf) else {
+            continue;
+        };
+        let score = name_score
+            .saturating_add(path_score)
+            .saturating_add(scope.history_bonus(&norm_buf));
+        if seed_heap.would_accept(score, &path) {
+            seed_heap.push(SearchResult {
+                path,
+                name: String::new(),
+                logical_size: 0,
+                allocated_size: 0,
+                is_directory,
+                score,
+            });
+        }
+    }
+    seed_heap
+        .cutoff()
+        .map(|(score, path, _)| (score, path.to_owned()))
+}
+
+#[derive(Default)]
+struct EvalScratch {
+    lower_buf: String,
+    lower_ready: bool,
+    norm_buf: String,
+    chars_buf: Vec<char>,
+    path_buf: String,
+}
+
+enum ParentCheck {
+    Skip,
+    Broken,
+    UsePathBuf,
+    FallbackTreePath,
+}
+
+impl DirPruner {
+    fn check_parent(
+        &mut self,
+        tree: &MftTree,
+        scope: &ScopeAndHistory,
+        top_k: &TopK,
+        node_index: usize,
+        scratch: &mut EvalScratch,
+    ) -> ParentCheck {
+        let parent = tree.nodes[node_index].parent_index;
+        let name_bytes = raw_name_bytes(tree, node_index);
+        if parent == u32::MAX
+            || (parent as usize) >= tree.nodes.len()
+            || may_escape_parent_prefix(name_bytes)
+        {
+            return ParentCheck::FallbackTreePath;
+        }
+        let mut p_state = self.states[parent as usize];
+        if p_state == STATE_UNKNOWN {
+            p_state = self.resolve_dir(tree, scope, top_k, parent, &mut scratch.norm_buf);
+        } else if p_state == STATE_ACTIVE {
+            p_state = self.refresh_active_dir(parent, top_k);
+        }
+        match p_state {
+            STATE_PRUNED => ParentCheck::Skip,
+            STATE_HISTORY_ONLY => {
+                if !scope.maybe_history_name(
+                    name_bytes,
+                    &mut scratch.lower_buf,
+                    &mut scratch.lower_ready,
+                ) {
+                    return ParentCheck::Skip;
+                }
+                if is_fast_component(name_bytes)
+                    && let Some(dir) = self.history_dirs.get(&parent)
+                    && let Ok(name) = std::str::from_utf8(name_bytes)
+                {
+                    scratch.path_buf.clear();
+                    scratch
+                        .path_buf
+                        .reserve(dir.child_prefix.len() + name.len());
+                    scratch.path_buf.push_str(&dir.child_prefix);
+                    scratch.path_buf.push_str(name);
+                    return ParentCheck::UsePathBuf;
+                }
+                ParentCheck::FallbackTreePath
+            }
+            STATE_BROKEN => ParentCheck::Broken,
+            STATE_ACTIVE => {
+                if is_fast_component(name_bytes)
+                    && let Some(dir) = self.active_dirs.get(&parent)
+                {
+                    if self.allow_cutoff_prune
+                        && let Some((cut_score, cut_path, from_heap)) = top_k.cutoff()
+                    {
+                        let maybe_hist = dir.has_history
+                            && scope.maybe_history_name(
+                                name_bytes,
+                                &mut scratch.lower_buf,
+                                &mut scratch.lower_ready,
+                            );
+                        if !maybe_hist {
+                            if cut_score > 0 {
+                                return ParentCheck::Skip;
+                            }
+                            if cut_path.starts_with(&dir.child_prefix) {
+                                let cut_rem = &cut_path.as_bytes()[dir.child_prefix.len()..];
+                                let skip = if from_heap {
+                                    name_bytes >= cut_rem
+                                } else {
+                                    name_bytes > cut_rem
+                                };
+                                if skip {
+                                    return ParentCheck::Skip;
+                                }
+                            } else if dir.child_prefix.as_str() >= cut_path {
+                                return ParentCheck::Skip;
+                            }
+                        }
+                    }
+                    if let Ok(name) = std::str::from_utf8(name_bytes) {
+                        scratch.path_buf.clear();
+                        scratch
+                            .path_buf
+                            .reserve(dir.child_prefix.len() + name.len());
+                        scratch.path_buf.push_str(&dir.child_prefix);
+                        scratch.path_buf.push_str(name);
+                        return ParentCheck::UsePathBuf;
+                    }
+                }
+                ParentCheck::FallbackTreePath
+            }
+            _ => ParentCheck::FallbackTreePath,
+        }
+    }
+}
+
 fn query_parsed(
     tree: &MftTree,
     config: &FileSearchConfig,
@@ -474,102 +1710,129 @@ fn query_parsed(
     if limit == 0 {
         return Some(Vec::new());
     }
-    let included: Vec<_> = config
-        .included_drives
-        .iter()
-        .map(|p| {
-            let p = normalized_path(p);
-            if p.len() == 1 { format!("{p}:") } else { p }
-        })
-        .collect();
-    let excluded: Vec<_> = config
-        .exclude_paths
-        .iter()
-        .map(|p| normalized_path(p))
-        .collect();
-    let mut normalized_history = HashMap::<String, u64>::new();
-    for (path, count) in history {
-        normalized_history
-            .entry(normalized_path(path))
-            .and_modify(|old| *old = (*old).max(*count))
-            .or_insert(*count);
+    let node_count = tree.nodes.len();
+    if node_count == 0 {
+        return Some(Vec::new());
     }
-    let (path_terms, name_terms): (Vec<_>, Vec<_>) = query
-        .0
-        .into_iter()
-        .partition(|term| matches!(&term.predicate, Predicate::Text(t) if t.contains(['\\', ':'])));
-    let needs_name = name_terms
-        .iter()
-        .any(|term| matches!(term.predicate, Predicate::Text(_) | Predicate::Extension(_)));
-    let names = Query(name_terms);
-    let paths = Query(path_terms);
-    let order = |a: &SearchResult, b: &SearchResult| {
-        b.score.cmp(&a.score).then_with(|| a.path.cmp(&b.path))
+    let scope = ScopeAndHistory::new(config, history);
+    let compiled = CompiledQuery::compile(query, node_count, limit);
+    let ranges = volume_scan_ranges(tree);
+    let seed_cutoff = if compiled.eager_dir_prune {
+        compute_seed_cutoff(tree, &ranges, &compiled, &scope, limit)
+    } else {
+        None
     };
-    let mut results = Vec::new();
-    for (index, node) in tree.nodes.iter().enumerate() {
-        if index != 0 && index % CANCEL_CHECK_INTERVAL == 0 && cancelled() {
-            return None;
-        }
-        // Skip parent traversal and path allocations unless the cheap predicates match.
-        let name = tree.name(index);
-        let is_directory = node.flags & 1 != 0;
-        let normalized_name = if needs_name {
-            name.to_lowercase()
-        } else {
-            String::new()
-        };
-        let Some(name_score) = names.score_normalized(
-            &normalized_name,
-            "",
-            node.logical_size,
-            node.modified_time_ns100,
-            is_directory,
-        ) else {
-            continue;
-        };
-        let path = tree.path(index).to_string_lossy().into_owned();
-        let normalized = normalized_path(&path);
-        if (!included.is_empty() && !included.iter().any(|root| within_path(&normalized, root)))
-            || excluded.iter().any(|root| within_path(&normalized, root))
-        {
-            continue;
-        }
-        if let Some(path_score) = paths.score_normalized(
-            "",
-            &normalized,
-            node.logical_size,
-            node.modified_time_ns100,
-            is_directory,
-        ) {
-            let score = name_score.saturating_add(path_score);
-            results.push(SearchResult {
-                path,
-                name: name.to_owned(),
-                logical_size: node.logical_size,
-                allocated_size: node.allocated_size,
+    let mut top_k = TopK::new(limit, seed_cutoff);
+    let mut pruner = if compiled.eager_dir_prune {
+        Some(DirPruner::new(node_count, compiled.zero_query_score))
+    } else {
+        None
+    };
+    let mut scratch = EvalScratch::default();
+    let mut visited = 0usize;
+    let mut path_eval_hits = 0usize;
+
+    for (start, end) in ranges {
+        for index in start..end {
+            if visited != 0 && visited.is_multiple_of(CANCEL_CHECK_INTERVAL) && cancelled() {
+                return None;
+            }
+            visited += 1;
+
+            let node = &tree.nodes[index];
+            let is_directory = node.flags & 1 != 0;
+            if !compiled.matches_meta(node.logical_size, node.modified_time_ns100, is_directory) {
+                continue;
+            }
+
+            let name_bytes = raw_name_bytes(tree, index);
+            scratch.lower_ready = false;
+
+            let mut parent_check = ParentCheck::FallbackTreePath;
+            if compiled.eager_dir_prune
+                && let Some(dir_pruner) = pruner.as_mut()
+            {
+                parent_check = dir_pruner.check_parent(tree, &scope, &top_k, index, &mut scratch);
+                if matches!(parent_check, ParentCheck::Skip) {
+                    continue;
+                }
+            }
+
+            let Some(name_score) = compiled.score_name_and_ext(
+                name_bytes,
                 is_directory,
-                score: score.saturating_add(
-                    normalized_history
-                        .get(&normalized)
-                        .copied()
-                        .unwrap_or(0)
-                        .saturating_mul(10_000),
-                ),
-            });
-            // Repeated top-k selection bounds memory even for very broad filename patterns.
-            if results.len() >= limit.saturating_mul(2).max(64) {
-                results.select_nth_unstable_by(limit, order);
-                results.truncate(limit);
+                &mut scratch.lower_buf,
+                &mut scratch.lower_ready,
+                &mut scratch.chars_buf,
+            ) else {
+                continue;
+            };
+
+            if !compiled.eager_dir_prune {
+                let upper_score = name_score.saturating_add(compiled.max_path_score);
+                if let Some((cut_score, _, _)) = top_k.cutoff()
+                    && upper_score < cut_score
+                    && !scope.maybe_history_name(
+                        name_bytes,
+                        &mut scratch.lower_buf,
+                        &mut scratch.lower_ready,
+                    )
+                {
+                    continue;
+                }
+                path_eval_hits += 1;
+                if pruner.is_none()
+                    && path_eval_hits > limit.saturating_mul(2).max(128)
+                    && node_count > limit.saturating_mul(4)
+                {
+                    pruner = Some(DirPruner::new(node_count, compiled.zero_query_score));
+                }
+                if let Some(dir_pruner) = pruner.as_mut() {
+                    parent_check =
+                        dir_pruner.check_parent(tree, &scope, &top_k, index, &mut scratch);
+                    if matches!(parent_check, ParentCheck::Skip) {
+                        continue;
+                    }
+                }
+            }
+
+            match parent_check {
+                ParentCheck::Skip => continue,
+                ParentCheck::Broken => scratch.path_buf.clear(),
+                ParentCheck::UsePathBuf => {}
+                ParentCheck::FallbackTreePath => {
+                    scratch.path_buf.clear();
+                    scratch
+                        .path_buf
+                        .push_str(&tree.path(index).to_string_lossy());
+                }
+            }
+
+            normalize_path_into(&scratch.path_buf, &mut scratch.norm_buf);
+            if !scope.allows_path(&scratch.norm_buf) {
+                continue;
+            }
+            let Some(path_score) = compiled.score_path(&scratch.norm_buf, &mut scratch.chars_buf)
+            else {
+                continue;
+            };
+            let score = name_score
+                .saturating_add(path_score)
+                .saturating_add(scope.history_bonus(&scratch.norm_buf));
+            if top_k.would_accept(score, &scratch.path_buf) {
+                top_k.push(SearchResult {
+                    path: scratch.path_buf.clone(),
+                    name: tree.name(index).to_owned(),
+                    logical_size: node.logical_size,
+                    allocated_size: node.allocated_size,
+                    is_directory,
+                    score,
+                });
             }
         }
     }
-    if results.len() > limit {
-        results.select_nth_unstable_by(limit, order);
-        results.truncate(limit);
-    }
-    results.sort_unstable_by(order);
-    Some(results)
+
+    Some(top_k.into_sorted())
 }
 
 const IPC_REPLY: u32 = 0x4f52424d;
@@ -1278,5 +2541,311 @@ mod tests {
         assert!(ipc_results(&bytes[..bytes.len() - 1], 1).is_err());
         bytes[24..28].copy_from_slice(&4u32.to_le_bytes());
         assert!(ipc_results(&bytes, 1).is_err());
+    }
+
+    fn reference_query_builtin(
+        tree: &MftTree,
+        config: &FileSearchConfig,
+        query: &str,
+        limit: usize,
+        history: &HashMap<String, u64>,
+    ) -> Result<Vec<SearchResult>, String> {
+        let parsed = Query::parse(query)?;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let included: Vec<_> = config
+            .included_drives
+            .iter()
+            .map(|p| {
+                let p = normalized_path(p);
+                if p.len() == 1 { format!("{p}:") } else { p }
+            })
+            .collect();
+        let excluded: Vec<_> = config
+            .exclude_paths
+            .iter()
+            .map(|p| normalized_path(p))
+            .collect();
+        let mut normalized_history = HashMap::<String, u64>::new();
+        for (path, count) in history {
+            normalized_history
+                .entry(normalized_path(path))
+                .and_modify(|old| *old = (*old).max(*count))
+                .or_insert(*count);
+        }
+        let mut results = Vec::new();
+        for (index, node) in tree.nodes.iter().enumerate() {
+            let name = tree.name(index);
+            let is_directory = node.flags & 1 != 0;
+            let path = tree.path(index).to_string_lossy().into_owned();
+            let normalized = normalized_path(&path);
+            if (!included.is_empty() && !included.iter().any(|root| within_path(&normalized, root)))
+                || excluded.iter().any(|root| within_path(&normalized, root))
+            {
+                continue;
+            }
+            if let Some(score) = parsed.score(
+                name,
+                &path,
+                node.logical_size,
+                node.modified_time_ns100,
+                is_directory,
+            ) {
+                results.push(SearchResult {
+                    path,
+                    name: name.to_owned(),
+                    logical_size: node.logical_size,
+                    allocated_size: node.allocated_size,
+                    is_directory,
+                    score: score.saturating_add(
+                        normalized_history
+                            .get(&normalized)
+                            .copied()
+                            .unwrap_or(0)
+                            .saturating_mul(10_000),
+                    ),
+                });
+            }
+        }
+        results.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.path.cmp(&b.path)));
+        results.truncate(limit);
+        Ok(results)
+    }
+
+    fn push_node(
+        tree: &mut MftTree,
+        parent_index: u32,
+        name: &[u8],
+        logical_size: u64,
+        modified_time_ns100: i64,
+        flags: u16,
+    ) -> u32 {
+        let index = tree.nodes.len() as u32;
+        let name_offset = tree.strings.len() as u32;
+        tree.strings.extend_from_slice(name);
+        tree.nodes.push(crate::mft_engine::MftNode {
+            file_ref_number: u64::from(index) + 1,
+            logical_size,
+            allocated_size: logical_size,
+            modified_time_ns100,
+            parent_index,
+            name_offset,
+            name_len: name.len() as u16,
+            flags,
+            reserved: 0,
+        });
+        index
+    }
+
+    fn assert_matches_reference(
+        tree: &MftTree,
+        config: &FileSearchConfig,
+        query: &str,
+        limit: usize,
+        history: &HashMap<String, u64>,
+    ) {
+        let expected = reference_query_builtin(tree, config, query, limit, history).unwrap();
+        let actual = query_builtin(tree, config, query, limit, history).unwrap();
+        assert_eq!(
+            actual.len(),
+            expected.len(),
+            "query={query:?} limit={limit}"
+        );
+        // Compare exact rank order by (score, path) so duplicate identical paths remain equivalent.
+        let expected_keys: Vec<_> = expected
+            .iter()
+            .map(|r| (r.score, r.path.as_str()))
+            .collect();
+        let actual_keys: Vec<_> = actual.iter().map(|r| (r.score, r.path.as_str())).collect();
+        assert_eq!(actual_keys, expected_keys, "query={query:?} limit={limit}");
+    }
+
+    #[test]
+    fn fast_engine_matches_slow_reference_across_drives_lex_order_history_and_unicode() {
+        use crate::mft_engine::MftVolume;
+
+        let mut tree = MftTree::default();
+        // Deliberately store drives out of lexicographical order: F, D, C, E.
+        let drives = [
+            (r"F:\", b'F'),
+            (r"D:\", b'D'),
+            (r"C:\", b'C'),
+            (r"E:\", b'E'),
+        ];
+        for (drive_idx, (root_name, letter)) in drives.into_iter().enumerate() {
+            let first = tree.nodes.len() as u32;
+            let root = push_node(&mut tree, u32::MAX, root_name.as_bytes(), 0, 100, 1);
+
+            // Mix directory vs file with '.', '\\', '_', uppercase, lowercase, and Unicode.
+            let dir_a = push_node(&mut tree, root, b"A", 0, 200, 1);
+            push_node(&mut tree, root, b"A.txt", 10, 201, 0);
+            push_node(&mut tree, root, b"A_dir", 0, 202, 1);
+            push_node(&mut tree, root, b"a", 0, 203, 1);
+            push_node(&mut tree, dir_a, b"z.rs", 50, 204, 0);
+            push_node(&mut tree, dir_a, b"Orbment.RS", 2048, 205, 0);
+            // Duplicate path node (same parent and name) to test tie handling.
+            push_node(&mut tree, dir_a, b"z.rs", 99, 206, 0);
+
+            let dir_cn = push_node(&mut tree, root, "中文目录".as_bytes(), 0, 300, 1);
+            push_node(
+                &mut tree,
+                dir_cn,
+                "示例_Orbment.rs".as_bytes(),
+                4096,
+                301,
+                0,
+            );
+            push_node(&mut tree, dir_cn, "文档.TXT".as_bytes(), 512, 302, 0);
+            // Special Unicode case folding: Kelvin sign U+212A -> 'k', dotted I U+0130 -> "i\u{0307}",
+            // and Greek final sigma U+03A3 -> U+03C2.
+            push_node(&mut tree, dir_cn, "temp.\u{212A}s".as_bytes(), 64, 303, 0);
+            push_node(&mut tree, dir_cn, "\u{0130}ndex.rs".as_bytes(), 64, 304, 0);
+            push_node(&mut tree, dir_cn, "ΟΔΥΣΣΕΥΣ.txt".as_bytes(), 64, 305, 0);
+            push_node(&mut tree, dir_cn, ".rs".as_bytes(), 16, 306, 0);
+
+            let deep = push_node(&mut tree, root, b"Windows", 0, 400, 1);
+            let sub = push_node(&mut tree, deep, b"System32", 0, 401, 1);
+            for i in (0..120).rev() {
+                let file_name = format!("item-{drive_idx}-{i:03}.rs");
+                push_node(
+                    &mut tree,
+                    sub,
+                    file_name.as_bytes(),
+                    i as u64 * 100,
+                    500 + i,
+                    0,
+                );
+            }
+
+            let count = tree.nodes.len() as u32 - first;
+            tree.volumes.push(MftVolume {
+                volume_serial: (drive_idx + 1) as u64,
+                usn_journal_id: 0,
+                last_usn: 0,
+                root_frn: 5,
+                first_node_index: first,
+                node_count: count,
+                drive_letter: u16::from(letter),
+                flags: 0,
+                reserved: 0,
+            });
+        }
+
+        let history = HashMap::from([
+            ("f:/windows/system32/item-0-119.rs".to_string(), 3),
+            (r"\\?\E:\中文目录\文档.txt".to_string(), 2),
+            (r"D:\A\".to_string(), 1),
+            (r"C:\A\z.rs".to_string(), 0),
+        ]);
+
+        let configs = [
+            FileSearchConfig::default(),
+            FileSearchConfig {
+                included_drives: vec!["D".into(), "E:".into()],
+                exclude_paths: vec![r"D:\Windows".into(), r"E:\中文目录\文档.TXT".into()],
+                ..Default::default()
+            },
+            FileSearchConfig {
+                included_drives: vec![r"C:\A".into()],
+                ..Default::default()
+            },
+        ];
+
+        let queries = [
+            "",
+            "file:",
+            "folder:",
+            "orbment",
+            "ext:rs",
+            "ext:ks",
+            "ext:rs;txt !item-0",
+            "!windows",
+            "*orb*.rs",
+            "*文?.txt",
+            "中文目录",
+            "οδυσσευς",
+            "i\u{0307}ndex",
+            r"D:\A",
+            r"E:\中文目录 ext:rs;txt",
+            "size:>=2048",
+        ];
+
+        for config in &configs {
+            for query in queries {
+                for limit in [1, 7, 25, 100] {
+                    assert_matches_reference(&tree, config, query, limit, &history);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fast_engine_matches_slow_reference_with_invalid_parents_cycles_and_special_names() {
+        let mut tree = MftTree::default();
+        let root_c = push_node(&mut tree, u32::MAX, b"C:\\", 0, 10, 1);
+        let dir_z = push_node(&mut tree, root_c, b"Zeta", 0, 11, 1);
+        for i in 0..80 {
+            let name = format!("z-{i:03}.txt");
+            push_node(&mut tree, dir_z, name.as_bytes(), 10, 12, 0);
+        }
+        // Invalid out-of-bounds parent and a child hanging under it -> both yield path == "".
+        let bad_parent = push_node(&mut tree, 999_999, b"orphan", 10, 13, 1);
+        push_node(&mut tree, bad_parent, b"orphan_child.rs", 10, 14, 0);
+        // Self-cycle and 2-node cycle with a descendant -> all yield path == "".
+        let self_cycle = tree.nodes.len() as u32;
+        push_node(&mut tree, self_cycle, b"self_loop.rs", 10, 15, 0);
+        let cyc_a = tree.nodes.len() as u32;
+        let cyc_b = cyc_a + 1;
+        push_node(&mut tree, cyc_b, b"cyc_a", 0, 16, 1);
+        push_node(&mut tree, cyc_a, b"cyc_b", 0, 17, 1);
+        push_node(&mut tree, cyc_a, b"cyc_leaf.txt", 10, 18, 0);
+        // Special child name under a pruned directory that escapes back to an earlier path.
+        push_node(&mut tree, dir_z, b"A:\\hijack.rs", 10, 19, 0);
+        // Invalid UTF-8 bytes and empty component name.
+        push_node(&mut tree, dir_z, &[0xff, 0xfe, b'.', b'r', b's'], 10, 20, 0);
+        push_node(&mut tree, dir_z, b"", 10, 21, 0);
+
+        let config = FileSearchConfig::default();
+        let empty_history = HashMap::new();
+        let with_empty_path_history =
+            HashMap::from([(String::new(), 4), (r"A:\hijack.rs".to_string(), 2)]);
+
+        for history in [&empty_history, &with_empty_path_history] {
+            for query in ["", "ext:rs", "file:", "folder:", "hijack", "!orphan"] {
+                for limit in [3, 15, 100] {
+                    assert_matches_reference(&tree, &config, query, limit, history);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cancellable_fast_paths_respect_cancellation_across_query_kinds() {
+        let mut tree = MftTree::default();
+        let root = push_node(&mut tree, u32::MAX, b"C:\\", 0, 1, 1);
+        let dir = push_node(&mut tree, root, b"work", 0, 2, 1);
+        let total = CANCEL_CHECK_INTERVAL * 2 + 31;
+        for i in 0..total {
+            let name = if i.is_multiple_of(7) {
+                format!("orbment-{i:05}.rs")
+            } else {
+                format!("file-{i:05}.txt")
+            };
+            push_node(&mut tree, dir, name.as_bytes(), i as u64, 10, 0);
+        }
+        let config = FileSearchConfig::default();
+        let history = HashMap::from([(r"C:\work\orbment-00014.rs".to_string(), 2)]);
+        for query in ["", "file:", "ext:rs", "orbment", r"C:\work ext:rs"] {
+            let mut checks = 0usize;
+            let interrupted =
+                query_builtin_cancellable(&tree, &config, query, 50, &history, || {
+                    checks += 1;
+                    checks >= 2
+                })
+                .unwrap();
+            assert!(interrupted.is_none(), "query={query:?} must stop on cancel");
+            assert_eq!(checks, 2, "query={query:?}");
+        }
     }
 }

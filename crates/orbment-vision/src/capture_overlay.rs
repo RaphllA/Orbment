@@ -1,7 +1,10 @@
 use crate::{CapturedImage, Point, Rect};
 use crate::{
-    arrow_comment::{ArrowComment, ArrowCommentEditor, EditResult},
-    canvas_mark::{MarkKind, MarkStyle, MosaicMode, Scene, render_ui_text},
+    arrow_comment::{ArrowComment, ArrowCommentEditor, EditResult, placement},
+    canvas_mark::{
+        Mark, MarkKind, MarkStyle, MosaicMode, Scene, arrow_head_points, draw_mark_preview_bgra,
+        mark_label_bgra, render_ui_text, resolve_mark,
+    },
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use orbment_ui::D2dContext;
@@ -1144,6 +1147,64 @@ impl PresentTarget {
             })
         }
     }
+    /// A flip swap chain rotates its buffers. Start each frame from the same
+    /// clean desktop, never from the outgoing or previous preview.
+    fn freeze(&self, image: &CapturedImage) -> Result<ID3D11Texture2D> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: image.width,
+            Height: image.height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_IMMUTABLE,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            ..Default::default()
+        };
+        let data = D3D11_SUBRESOURCE_DATA {
+            pSysMem: image.pixels.as_ptr().cast(),
+            SysMemPitch: image.width * 4,
+            SysMemSlicePitch: 0,
+        };
+        let mut texture = None;
+        unsafe {
+            self.graphics
+                .d3d_device()
+                .CreateTexture2D(&desc, Some(&data), Some(&mut texture))?;
+        }
+        texture.context("Missing annotation backdrop")
+    }
+
+    fn present_mark(
+        &self,
+        backdrop: &ID3D11Texture2D,
+        frame: &CapturedImage,
+        preview: &MarkPreview<'_>,
+        regions: &[D3D11_BOX],
+    ) -> Result<()> {
+        let ctx = self.graphics.immediate_context();
+        unsafe {
+            let dest: ID3D11Texture2D = self.swap.GetBuffer(0)?;
+            ctx.CopyResource(&dest, backdrop);
+            for area in regions {
+                let start = preview.offset(area.left, area.top);
+                ctx.UpdateSubresource(
+                    &dest,
+                    0,
+                    Some(area),
+                    frame.pixels[start..].as_ptr().cast(),
+                    frame.width * 4,
+                    0,
+                );
+            }
+            self.swap.Present(0, DXGI_PRESENT(0)).ok()?;
+        }
+        Ok(())
+    }
+
     pub fn draw(&mut self, image: &CapturedImage) -> Result<()> {
         unsafe {
             if [self.width, self.height] != [image.width, image.height] {
@@ -2927,13 +2988,497 @@ struct OverlayState {
     color_format: usize,
     smart: bool,
     editing: CaptureEditor,
+    preview_epoch: u64,
 }
+struct ControlSprite {
+    pixels: CapturedImage,
+    x: i32,
+    y: i32,
+}
+
+impl ControlSprite {
+    fn paint(&self, frame: &mut CapturedImage, x: i32, y: i32) {
+        composite_image(frame, &self.pixels, self.x - x, self.y - y);
+    }
+}
+
+enum PreviewUnderlay {
+    Source(Arc<CapturedImage>),
+    Clipped(CapturedImage),
+}
+
+impl PreviewUnderlay {
+    fn row_slice(&self, x: usize, y: usize, width_bytes: usize, clip: Rect) -> &[u8] {
+        match self {
+            Self::Source(image) => {
+                let off = (y * image.width as usize + x) * 4;
+                &image.pixels[off..off + width_bytes]
+            }
+            Self::Clipped(image) => {
+                let lx = x - clip.x as usize;
+                let ly = y - clip.y as usize;
+                let off = (ly * image.width as usize + lx) * 4;
+                &image.pixels[off..off + width_bytes]
+            }
+        }
+    }
+}
+
+struct MarkBackdrop {
+    controls: Vec<ControlSprite>,
+    epoch: u64,
+    texture: ID3D11Texture2D,
+    // With no older marks, the immutable screen capture is already our CPU base.
+    underlay: PreviewUnderlay,
+}
+
+struct MarkPreview<'a> {
+    mark: Mark,
+    under: &'a [Mark],
+    clip: Rect,
+    label: Option<tiny_skia::Pixmap>,
+    selected: bool,
+}
+
+fn clip_box(clip: Rect, area: Rect) -> Option<D3D11_BOX> {
+    let left = area.x.floor().max(clip.x);
+    let top = area.y.floor().max(clip.y);
+    let right = (area.x + area.width).ceil().min(clip.x + clip.width);
+    let bottom = (area.y + area.height).ceil().min(clip.y + clip.height);
+    (right > left && bottom > top).then_some(D3D11_BOX {
+        left: left as u32,
+        top: top as u32,
+        front: 0,
+        right: right as u32,
+        bottom: bottom as u32,
+        back: 1,
+    })
+}
+
+fn add_clip_box(boxes: &mut Vec<D3D11_BOX>, clip: Rect, area: Rect) {
+    if let Some(area) = clip_box(clip, area) {
+        boxes.push(area);
+    }
+}
+
+fn box_area(area: &D3D11_BOX) -> u64 {
+    u64::from(area.right.saturating_sub(area.left))
+        * u64::from(area.bottom.saturating_sub(area.top))
+}
+
+fn points_bounds(points: &[Point], pad: f64) -> Rect {
+    let first = points[0];
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (first.x, first.y, first.x, first.y);
+    for point in &points[1..] {
+        min_x = min_x.min(point.x);
+        min_y = min_y.min(point.y);
+        max_x = max_x.max(point.x);
+        max_y = max_y.max(point.y);
+    }
+    ui_rect(
+        min_x - pad,
+        min_y - pad,
+        max_x - min_x + pad * 2.,
+        max_y - min_y + pad * 2.,
+    )
+}
+
+fn union_rect(a: Rect, b: Rect) -> Rect {
+    let x = a.x.min(b.x);
+    let y = a.y.min(b.y);
+    let right = (a.x + a.width).max(b.x + b.width);
+    let bottom = (a.y + a.height).max(b.y + b.height);
+    ui_rect(x, y, right - x, bottom - y)
+}
+
+fn rotated_label_bounds(center: Point, width: f64, height: f64, angle: f64) -> Rect {
+    let (sin, cos) = angle.sin_cos();
+    let half_w = (width * cos.abs() + height * sin.abs()) * 0.5 + 2.;
+    let half_h = (width * sin.abs() + height * cos.abs()) * 0.5 + 2.;
+    ui_rect(
+        center.x - half_w,
+        center.y - half_h,
+        half_w * 2.,
+        half_h * 2.,
+    )
+}
+
+fn add_segment_boxes(boxes: &mut Vec<D3D11_BOX>, clip: Rect, a: Point, b: Point, pad: f64) {
+    let dx = (b.x - a.x).abs();
+    let dy = (b.y - a.y).abs();
+    if dx > 2. * pad && dy > 2. * pad && (dx + 2. * pad) * (dy + 2. * pad) > 65_536. {
+        let steps = ((dx.max(dy) / 160.).ceil() as usize).clamp(2, 16);
+        for index in 0..steps {
+            let t0 = index as f64 / steps as f64;
+            let t1 = (index + 1) as f64 / steps as f64;
+            let p0 = Point {
+                x: a.x + (b.x - a.x) * t0,
+                y: a.y + (b.y - a.y) * t0,
+            };
+            let p1 = Point {
+                x: a.x + (b.x - a.x) * t1,
+                y: a.y + (b.y - a.y) * t1,
+            };
+            add_clip_box(boxes, clip, points_bounds(&[p0, p1], pad));
+        }
+    } else {
+        add_clip_box(boxes, clip, points_bounds(&[a, b], pad));
+    }
+}
+
+impl MarkPreview<'_> {
+    fn offset(&self, x: u32, y: u32) -> usize {
+        let dx = (x - self.clip.x as u32) as usize;
+        let dy = (y - self.clip.y as u32) as usize;
+        (dy * self.clip.width as usize + dx) * 4
+    }
+
+    /// Dirty bands cover antialiasing, selection chrome, arrowheads, rotated labels and mosaic blocks.
+    fn regions(&self) -> Vec<D3D11_BOX> {
+        let pad = (self.mark.style.width * 0.5 + 2.).ceil().max(7.);
+        let shift = |point: Point| Point {
+            x: point.x + self.clip.x,
+            y: point.y + self.clip.y,
+        };
+        let shift_rect = |rect: Rect| {
+            ui_rect(
+                rect.x + self.clip.x,
+                rect.y + self.clip.y,
+                rect.width,
+                rect.height,
+            )
+        };
+        let mut boxes = Vec::with_capacity(4);
+        match &self.mark.kind {
+            MarkKind::Rectangle { .. } | MarkKind::RoundedRectangle { .. } => {
+                let b = shift_rect(self.mark.bounds());
+                let radius = match self.mark.kind {
+                    MarkKind::RoundedRectangle { radius, .. } => radius.ceil(),
+                    _ => 0.,
+                };
+                let left = (b.x - pad).floor();
+                let top = (b.y - pad).floor();
+                let right = (b.x + b.width + pad).ceil();
+                let bottom = (b.y + b.height + pad).ceil();
+                let width = right - left;
+                let height = bottom - top;
+                let band = 2. * pad + radius + 1.;
+                if self.mark.style.fill || width <= 2. * band || height <= 2. * band {
+                    add_clip_box(&mut boxes, self.clip, ui_rect(left, top, width, height));
+                } else {
+                    add_clip_box(&mut boxes, self.clip, ui_rect(left, top, width, band));
+                    add_clip_box(
+                        &mut boxes,
+                        self.clip,
+                        ui_rect(left, bottom - band, width, band),
+                    );
+                    add_clip_box(
+                        &mut boxes,
+                        self.clip,
+                        ui_rect(left, top + band, band, height - 2. * band),
+                    );
+                    add_clip_box(
+                        &mut boxes,
+                        self.clip,
+                        ui_rect(right - band, top + band, band, height - 2. * band),
+                    );
+                }
+            }
+            MarkKind::Ellipse { bounds } => {
+                let b = shift_rect(*bounds);
+                let left = (b.x - pad).floor();
+                let top = (b.y - pad).floor();
+                let right = (b.x + b.width + pad).ceil();
+                let bottom = (b.y + b.height + pad).ceil();
+                let rx = b.width * 0.5;
+                let ry = b.height * 0.5;
+                let hx = 0.7 * rx - pad;
+                let hy = 0.7 * ry - pad;
+                if !self.mark.style.fill && hx > 16. && hy > 16. {
+                    let cx = b.x + rx;
+                    let cy = b.y + ry;
+                    let hole_left = (cx - hx).ceil();
+                    let hole_right = (cx + hx).floor();
+                    let hole_top = (cy - hy).ceil();
+                    let hole_bottom = (cy + hy).floor();
+                    if hole_right > hole_left && hole_bottom > hole_top {
+                        add_clip_box(
+                            &mut boxes,
+                            self.clip,
+                            ui_rect(left, top, right - left, hole_top - top),
+                        );
+                        add_clip_box(
+                            &mut boxes,
+                            self.clip,
+                            ui_rect(left, hole_bottom, right - left, bottom - hole_bottom),
+                        );
+                        add_clip_box(
+                            &mut boxes,
+                            self.clip,
+                            ui_rect(left, hole_top, hole_left - left, hole_bottom - hole_top),
+                        );
+                        add_clip_box(
+                            &mut boxes,
+                            self.clip,
+                            ui_rect(
+                                hole_right,
+                                hole_top,
+                                right - hole_right,
+                                hole_bottom - hole_top,
+                            ),
+                        );
+                        return boxes;
+                    }
+                }
+                add_clip_box(
+                    &mut boxes,
+                    self.clip,
+                    ui_rect(left, top, right - left, bottom - top),
+                );
+            }
+            MarkKind::Arrow { points, comment } | MarkKind::Polyline { points, comment } => {
+                if points.len() == 1 {
+                    add_clip_box(
+                        &mut boxes,
+                        self.clip,
+                        points_bounds(&[shift(points[0])], pad),
+                    );
+                } else {
+                    for pair in points.windows(2) {
+                        add_segment_boxes(
+                            &mut boxes,
+                            self.clip,
+                            shift(pair[0]),
+                            shift(pair[1]),
+                            pad,
+                        );
+                    }
+                }
+                if matches!(self.mark.kind, MarkKind::Arrow { .. })
+                    && let Some(head) = arrow_head_points(points, self.mark.style.width)
+                {
+                    add_clip_box(&mut boxes, self.clip, points_bounds(&head.map(shift), pad));
+                }
+                if let Some(label) = &self.label
+                    && let Some(pos) = comment
+                        .as_ref()
+                        .and_then(|c| placement(points, c.orientation))
+                {
+                    add_clip_box(
+                        &mut boxes,
+                        self.clip,
+                        rotated_label_bounds(
+                            shift(pos.center),
+                            f64::from(label.width()),
+                            f64::from(label.height()),
+                            pos.angle,
+                        ),
+                    );
+                }
+            }
+            MarkKind::Brush { points } => {
+                if points.is_empty() {
+                    return boxes;
+                }
+                let b = shift_rect(self.mark.bounds());
+                let full = ui_rect(
+                    b.x - pad,
+                    b.y - pad,
+                    b.width + pad * 2.,
+                    b.height + pad * 2.,
+                );
+                let Some(full_box) = clip_box(self.clip, full) else {
+                    return boxes;
+                };
+                let full_area = box_area(&full_box);
+                if points.len() >= 3 && full_area > 65_536 {
+                    let mut split = Vec::with_capacity(16);
+                    if self.selected {
+                        if b.width <= 14. || b.height <= 14. {
+                            add_clip_box(
+                                &mut split,
+                                self.clip,
+                                ui_rect(b.x - 7., b.y - 7., b.width + 14., b.height + 14.),
+                            );
+                        } else {
+                            add_clip_box(
+                                &mut split,
+                                self.clip,
+                                ui_rect(b.x - 7., b.y - 7., b.width + 14., 14.),
+                            );
+                            add_clip_box(
+                                &mut split,
+                                self.clip,
+                                ui_rect(b.x - 7., b.y + b.height - 7., b.width + 14., 14.),
+                            );
+                            add_clip_box(
+                                &mut split,
+                                self.clip,
+                                ui_rect(b.x - 7., b.y + 7., 14., b.height - 14.),
+                            );
+                            add_clip_box(
+                                &mut split,
+                                self.clip,
+                                ui_rect(b.x + b.width - 7., b.y + 7., 14., b.height - 14.),
+                            );
+                        }
+                    }
+                    let chunk_segs = (points.len() - 1).div_ceil(12);
+                    let mut start = 0;
+                    while start + 1 < points.len() {
+                        let end = (start + chunk_segs).min(points.len() - 1);
+                        let mut first = shift(points[start]);
+                        let (mut min_x, mut min_y, mut max_x, mut max_y) =
+                            (first.x, first.y, first.x, first.y);
+                        for point in &points[start + 1..=end] {
+                            first = shift(*point);
+                            min_x = min_x.min(first.x);
+                            min_y = min_y.min(first.y);
+                            max_x = max_x.max(first.x);
+                            max_y = max_y.max(first.y);
+                        }
+                        add_clip_box(
+                            &mut split,
+                            self.clip,
+                            ui_rect(
+                                min_x - pad,
+                                min_y - pad,
+                                max_x - min_x + pad * 2.,
+                                max_y - min_y + pad * 2.,
+                            ),
+                        );
+                        start = end;
+                    }
+                    if split.iter().map(box_area).sum::<u64>() < full_area * 3 / 4 {
+                        return split;
+                    }
+                }
+                boxes.push(full_box);
+            }
+            MarkKind::Text {
+                position, angle, ..
+            } => {
+                let b = shift_rect(self.mark.bounds());
+                let mut combined = ui_rect(b.x - 7., b.y - 7., b.width + 14., b.height + 14.);
+                let caret = ui_rect(
+                    self.clip.x + position.x + 2.,
+                    self.clip.y + position.y + 2.,
+                    4.,
+                    self.mark.style.font.size + 4.,
+                );
+                combined = union_rect(combined, caret);
+                if let Some(label) = &self.label {
+                    let center = Point {
+                        x: self.clip.x + position.x + f64::from(label.width()) * 0.5,
+                        y: self.clip.y + position.y + f64::from(label.height()) * 0.5,
+                    };
+                    combined = union_rect(
+                        combined,
+                        rotated_label_bounds(
+                            center,
+                            f64::from(label.width()),
+                            f64::from(label.height()),
+                            *angle,
+                        ),
+                    );
+                }
+                add_clip_box(&mut boxes, self.clip, combined);
+            }
+            MarkKind::Mosaic { bounds, .. } => {
+                let b = shift_rect(*bounds);
+                add_clip_box(
+                    &mut boxes,
+                    self.clip,
+                    ui_rect(b.x - 7., b.y - 7., b.width + 14., b.height + 14.),
+                );
+            }
+            _ => {
+                let b = shift_rect(self.mark.bounds());
+                add_clip_box(
+                    &mut boxes,
+                    self.clip,
+                    ui_rect(
+                        b.x - pad,
+                        b.y - pad,
+                        b.width + pad * 2.,
+                        b.height + pad * 2.,
+                    ),
+                );
+            }
+        }
+        boxes
+    }
+
+    fn prepare(
+        &self,
+        source: &Arc<CapturedImage>,
+        frame: &mut CapturedImage,
+    ) -> Result<PreviewUnderlay> {
+        if self.under.is_empty() {
+            let start = self.clip.x as usize * 4;
+            let count = self.clip.width as usize * 4;
+            for y in self.clip.y as usize..(self.clip.y + self.clip.height) as usize {
+                let off = y * frame.width as usize * 4 + start;
+                frame.pixels[off..off + count].copy_from_slice(&source.pixels[off..off + count]);
+            }
+            Ok(PreviewUnderlay::Source(Arc::clone(source)))
+        } else {
+            let old = Scene::render_opaque(self.under, source.crop(self.clip)?, None)?;
+            blit_opaque(frame, &old, self.clip.x as usize, self.clip.y as usize);
+            Ok(PreviewUnderlay::Clipped(old))
+        }
+    }
+
+    fn paint(
+        &self,
+        underlay: &PreviewUnderlay,
+        frame: &mut CapturedImage,
+        regions: &[D3D11_BOX],
+    ) -> Result<()> {
+        if regions.is_empty() {
+            return Ok(());
+        }
+        // Rasterize with the same clip and row stride as export. Tiny-skia's
+        // antialias coverage at an edge depends on the actual canvas bounds.
+        // The frozen desktop is on the GPU, so reuse its CPU allocation.
+        frame.width = self.clip.width as u32;
+        frame.height = self.clip.height as u32;
+        frame
+            .pixels
+            .truncate(frame.width as usize * frame.height as usize * 4);
+        for area in regions {
+            let width = (area.right - area.left) as usize * 4;
+            for y in area.top..area.bottom {
+                let local = self.offset(area.left, y);
+                let src = underlay.row_slice(area.left as usize, y as usize, width, self.clip);
+                frame.pixels[local..local + width].copy_from_slice(src);
+            }
+        }
+        draw_mark_preview_bgra(
+            frame,
+            (self.clip.width as u32, self.clip.height as u32),
+            &self.mark,
+            self.label.as_ref(),
+            self.selected,
+        )
+    }
+}
+
+fn blit_opaque(dst: &mut CapturedImage, src: &CapturedImage, x: usize, y: usize) {
+    let stride = src.width as usize * 4;
+    for (dy, row) in src.pixels.chunks_exact(stride).enumerate() {
+        let off = ((y + dy) * dst.width as usize + x) * 4;
+        dst.pixels[off..off + stride].copy_from_slice(row);
+    }
+}
+
 struct OverlaySurface {
     state: Rc<RefCell<OverlayState>>,
     monitor: usize,
     target: RefCell<PresentTarget>,
     masked: RefCell<Option<(u32, CapturedImage)>>,
     scratch: RefCell<Option<CapturedImage>>,
+    backdrop: RefCell<Option<MarkBackdrop>>,
 }
 pub struct CaptureAndPinWindows {
     windows: Vec<(HWND, Box<OverlaySurface>)>,
@@ -2978,6 +3523,7 @@ impl CaptureAndPinWindows {
             color_format: 0,
             smart: true,
             editing: CaptureEditor::default(),
+            preview_epoch: 0,
         }));
         let mut result = Self {
             windows: Vec::new(),
@@ -3038,6 +3584,7 @@ impl CaptureAndPinWindows {
                         target: RefCell::new(target),
                         masked: RefCell::new(None),
                         scratch: RefCell::new(None),
+                        backdrop: RefCell::new(None),
                     });
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, &*surface as *const _ as isize);
                     if let Err(e) = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) {
@@ -3157,7 +3704,11 @@ impl Drop for CaptureAndPinWindows {
 }
 
 impl OverlayState {
-    fn redraw(&self) {
+    fn redraw(&mut self) {
+        self.preview_epoch = self.preview_epoch.wrapping_add(1);
+        self.invalidate_windows();
+    }
+    fn invalidate_windows(&self) {
         for hwnd in &self.windows {
             unsafe {
                 let _ = InvalidateRect(Some(HWND(*hwnd as *mut _)), None, false);
@@ -3171,6 +3722,10 @@ impl OverlayState {
             .intersection(virtual_desktop())
             .context("Capture is outside the desktop")?
             .validate()?;
+        let shaped = matches!(
+            self.shape,
+            SelectionShape::Rounded { .. } | SelectionShape::Polygon(_)
+        );
         let mut image = CapturedImage {
             width: rect.width as u32,
             height: rect.height as u32,
@@ -3178,25 +3733,67 @@ impl OverlayState {
         };
         for (monitor, source) in &self.monitors {
             if let Some(overlap) = rect.intersection(monitor.bounds) {
-                for y in overlap.y as i32..(overlap.y + overlap.height) as i32 {
-                    for x in overlap.x as i32..(overlap.x + overlap.width) as i32 {
-                        let point = Point {
-                            x: x as f64,
-                            y: y as f64,
-                        };
-                        if !self.shape.includes(point, rect) {
-                            continue;
+                let x0 = overlap.x as i32;
+                let y0 = overlap.y as i32;
+                let x1 = (overlap.x + overlap.width) as i32;
+                let y1 = (overlap.y + overlap.height) as i32;
+                if !shaped
+                    && [
+                        rect.x,
+                        rect.y,
+                        rect.width,
+                        rect.height,
+                        overlap.x,
+                        overlap.y,
+                        overlap.width,
+                        overlap.height,
+                        monitor.bounds.x,
+                        monitor.bounds.y,
+                    ]
+                    .iter()
+                    .all(|v| v.fract() == 0.)
+                {
+                    let src_x = (overlap.x - monitor.bounds.x) as usize;
+                    let dst_x = (overlap.x - rect.x) as usize;
+                    let copy_w = (x1 - x0).max(0) as usize;
+                    let max_src_w = (source.width as usize).saturating_sub(src_x);
+                    let max_dst_w = (image.width as usize).saturating_sub(dst_x);
+                    let row_pixels = copy_w.min(max_src_w).min(max_dst_w);
+                    if row_pixels > 0 {
+                        let row_bytes = row_pixels * 4;
+                        for y in y0..y1 {
+                            let src_y = (y as f64 - monitor.bounds.y) as usize;
+                            let dst_y = (y as f64 - rect.y) as usize;
+                            if src_y >= source.height as usize || dst_y >= image.height as usize {
+                                continue;
+                            }
+                            let src = (src_y * source.width as usize + src_x) * 4;
+                            let dst = (dst_y * image.width as usize + dst_x) * 4;
+                            image.pixels[dst..dst + row_bytes]
+                                .copy_from_slice(&source.pixels[src..src + row_bytes]);
                         }
-                        let src = (((y as f64 - monitor.bounds.y) as usize)
-                            * source.width as usize
-                            + (x as f64 - monitor.bounds.x) as usize)
-                            * 4;
-                        let dst = (((y as f64 - rect.y) as usize) * image.width as usize
-                            + (x as f64 - rect.x) as usize)
-                            * 4;
-                        if dst + 4 <= image.pixels.len() && src + 4 <= source.pixels.len() {
-                            image.pixels[dst..dst + 4]
-                                .copy_from_slice(&source.pixels[src..src + 4]);
+                    }
+                } else {
+                    for y in y0..y1 {
+                        for x in x0..x1 {
+                            let point = Point {
+                                x: x as f64,
+                                y: y as f64,
+                            };
+                            if !self.shape.includes(point, rect) {
+                                continue;
+                            }
+                            let src = (((y as f64 - monitor.bounds.y) as usize)
+                                * source.width as usize
+                                + (x as f64 - monitor.bounds.x) as usize)
+                                * 4;
+                            let dst = (((y as f64 - rect.y) as usize) * image.width as usize
+                                + (x as f64 - rect.x) as usize)
+                                * 4;
+                            if dst + 4 <= image.pixels.len() && src + 4 <= source.pixels.len() {
+                                image.pixels[dst..dst + 4]
+                                    .copy_from_slice(&source.pixels[src..src + 4]);
+                            }
                         }
                     }
                 }
@@ -3222,18 +3819,20 @@ impl OverlayState {
         } else {
             scene.render(&image)?
         };
-        // Annotation strokes must not fill the transparent corners of shaped captures.
-        for y in 0..image.height {
-            for x in 0..image.width {
-                if !self.shape.includes(
-                    Point {
-                        x: rect.x + x as f64,
-                        y: rect.y + y as f64,
-                    },
-                    rect,
-                ) {
-                    image.pixels[(y as usize * image.width as usize + x as usize) * 4..][..4]
-                        .fill(0);
+        if shaped {
+            // Annotation strokes must not fill the transparent corners of shaped captures.
+            for y in 0..image.height {
+                for x in 0..image.width {
+                    if !self.shape.includes(
+                        Point {
+                            x: rect.x + x as f64,
+                            y: rect.y + y as f64,
+                        },
+                        rect,
+                    ) {
+                        image.pixels[(y as usize * image.width as usize + x as usize) * 4..][..4]
+                            .fill(0);
+                    }
                 }
             }
         }
@@ -3508,6 +4107,123 @@ impl OverlayState {
         self.editing.text = Some(editor);
         true
     }
+    fn is_two_point_tool(tool: Option<ToolbarIcon>) -> bool {
+        matches!(
+            tool,
+            Some(
+                ToolbarIcon::Rectangle
+                    | ToolbarIcon::Rounded
+                    | ToolbarIcon::Circle
+                    | ToolbarIcon::Arrow
+                    | ToolbarIcon::Mosaic
+            )
+        )
+    }
+
+    fn finish_pointer_edit(&mut self, point: Point) {
+        self.drag_mark(point);
+        self.commit_mark_drag();
+        self.editing.drag = None;
+        if !self.editing.points.is_empty() && Self::is_two_point_tool(self.editing.tool) {
+            self.annotation_point(point);
+        }
+        self.commit_mark();
+    }
+    fn annotation_point(&mut self, point: Point) {
+        let local = self.local_point(point);
+        let points = &mut self.editing.points;
+        if Self::is_two_point_tool(self.editing.tool) && points.len() >= 2 {
+            points[1] = local;
+        } else {
+            points.push(local);
+        }
+    }
+
+    fn local_rect_selection(&self, monitor: &Monitor) -> Option<Rect> {
+        if self.editing.phase != CapturePhase::Editing
+            || self.passive
+            || matches!(
+                self.shape,
+                SelectionShape::Rounded { .. } | SelectionShape::Polygon(_)
+            )
+        {
+            return None;
+        }
+        let r = self.selection?;
+        let clip = ui_rect(
+            r.x - monitor.bounds.x,
+            r.y - monitor.bounds.y,
+            r.width,
+            r.height,
+        );
+        (clip.x >= 0.
+            && clip.y >= 0.
+            && clip.width >= 1.
+            && clip.height >= 1.
+            && clip.x + clip.width <= monitor.bounds.width
+            && clip.y + clip.height <= monitor.bounds.height
+            && [clip.x, clip.y, clip.width, clip.height]
+                .iter()
+                .all(|v| v.fract() == 0.))
+        .then_some(clip)
+    }
+
+    fn mark_preview(&self, monitor: &Monitor) -> Result<Option<MarkPreview<'_>>> {
+        let Some(clip) = self.local_rect_selection(monitor) else {
+            return Ok(None);
+        };
+        let editor = &self.editing;
+        let scene = &editor.scene;
+        let (mark, under, selected) = if let Some(text_editor) = &editor.text {
+            let Some((top, under)) = scene.marks().split_last() else {
+                return Ok(None);
+            };
+            if top.id != text_editor.mark_id || !top.supports_incremental_preview() {
+                return Ok(None);
+            }
+            (
+                resolve_mark(top, Some(text_editor)).into_owned(),
+                under,
+                Some(top.id) == scene.selected(),
+            )
+        } else if editor.mark_drag.is_some() {
+            let Some((top, under)) = scene.marks().split_last() else {
+                return Ok(None);
+            };
+            if !top.supports_incremental_preview() || Some(top.id) != scene.selected() {
+                return Ok(None);
+            }
+            (top.clone(), under, true)
+        } else if !editor.points.is_empty()
+            && matches!(
+                editor.tool,
+                Some(
+                    ToolbarIcon::Rectangle
+                        | ToolbarIcon::Rounded
+                        | ToolbarIcon::Circle
+                        | ToolbarIcon::Arrow
+                        | ToolbarIcon::Pen
+                        | ToolbarIcon::Mosaic
+                )
+            )
+        {
+            let Some((kind, style)) = self.pending_mark() else {
+                return Ok(None);
+            };
+            (scene.pending_mark(kind, style), scene.marks(), true)
+        } else {
+            return Ok(None);
+        };
+        let label = mark_label_bgra(&mark)?;
+        Ok(Some(MarkPreview {
+            mark,
+            under,
+            clip,
+            label,
+            selected,
+        }))
+    }
+
     fn pending_mark(&self) -> Option<(MarkKind, MarkStyle)> {
         let first = self.editing.points.first().copied()?;
         let last = self.editing.points.last().copied().unwrap_or(first);
@@ -4214,14 +4930,25 @@ impl OverlayState {
         Ok(())
     }
     fn paint_controls(&self, image: &mut CapturedImage, monitor: Rect) -> Result<()> {
+        self.paint_controls_cached(image, monitor, None)
+    }
+
+    fn paint_controls_cached(
+        &self,
+        image: &mut CapturedImage,
+        monitor: Rect,
+        mut sprites: Option<&mut Vec<ControlSprite>>,
+    ) -> Result<()> {
         let scale = self.scale_at(Point {
             x: monitor.x,
             y: monitor.y,
         });
         if let Some(rect) = self.selection {
+            let cached = sprites.as_ref().is_some_and(|items| !items.is_empty());
+            let origin = if cached { rect } else { monitor };
             let local = ui_rect(
-                rect.x - monitor.x,
-                rect.y - monitor.y,
+                rect.x - origin.x,
+                rect.y - origin.y,
                 rect.width,
                 rect.height,
             );
@@ -4268,8 +4995,8 @@ impl OverlayState {
                     composite_image(
                         image,
                         &handle,
-                        (point.x - monitor.x - center).round() as i32,
-                        (point.y - monitor.y - center).round() as i32,
+                        (point.x - origin.x - center).round() as i32,
+                        (point.y - origin.y - center).round() as i32,
                     );
                 }
             }
@@ -4285,6 +5012,26 @@ impl OverlayState {
                     CAPTURE_ACCENT,
                 );
             }
+            // During an annotation drag the pointer is captured. The badge and
+            // toolbar stay fixed until release or a non-pointer state change.
+            if let Some(existing) = sprites.as_ref().filter(|items| !items.is_empty()) {
+                for item in existing.iter() {
+                    item.paint(
+                        image,
+                        (origin.x - monitor.x) as i32,
+                        (origin.y - monitor.y) as i32,
+                    );
+                }
+                return Ok(());
+            }
+            let suppress_hover = sprites.is_some() && self.editing.text.is_none();
+            let mut paint_sprite = |pixels: CapturedImage, x: i32, y: i32| {
+                let item = ControlSprite { pixels, x, y };
+                item.paint(image, 0, 0);
+                if let Some(items) = &mut sprites {
+                    items.push(item);
+                }
+            };
             let toolbar_layout = (!self.passive)
                 .then(|| self.toolbar_layout())
                 .flatten()
@@ -4367,7 +5114,7 @@ impl OverlayState {
                     size_x + f64::from(size_text.width()) + text_gap,
                     capsule.y + (capsule.height - f64::from(coord_text.height())) / 2.,
                 );
-                composite_image(image, &badge.image(), bounds.x as i32, bounds.y as i32);
+                paint_sprite(badge.image(), bounds.x as i32, bounds.y as i32);
             }
             if let Some(layout) = toolbar_layout {
                 let scale = layout.scale;
@@ -4381,7 +5128,9 @@ impl OverlayState {
                     stack_top = stack_top.min(layout.properties.y);
                     stack_bottom = stack_bottom.max(layout.properties.y + layout.properties.height);
                 }
-                let tooltip = if let Some((item, button_rect)) = layout.hovered_item(self.cursor) {
+                let tooltip = if !suppress_hover
+                    && let Some((item, button_rect)) = layout.hovered_item(self.cursor)
+                {
                     let text = render_ui_text(
                         &self.capture_item_tooltip(item),
                         13.5 * scale,
@@ -4428,7 +5177,7 @@ impl OverlayState {
                 let more_tool_active = self.editing.tool.is_some_and(is_more_annotation);
                 for &(item, raw_cell) in &layout.bar_items {
                     let cell = offset(raw_cell);
-                    let hovered = raw_cell.contains(self.cursor);
+                    let hovered = !suppress_hover && raw_cell.contains(self.cursor);
                     match item {
                         CaptureBarItem::More => {
                             let selected = self.editing.more_open || more_tool_active;
@@ -4633,7 +5382,7 @@ impl OverlayState {
                     }
                     for &(tool, raw_cell) in &layout.more_items {
                         let cell = offset(raw_cell);
-                        let hovered = raw_cell.contains(self.cursor);
+                        let hovered = !suppress_hover && raw_cell.contains(self.cursor);
                         let selected = self.editing.tool == Some(tool);
                         let pressed = self.editing.pressed_tool == Some(tool) && hovered;
                         let bg = if selected {
@@ -4688,7 +5437,7 @@ impl OverlayState {
                     }
                     for &(index, raw_cell) in &layout.style_items {
                         let cell = offset(raw_cell);
-                        let hovered = raw_cell.contains(self.cursor);
+                        let hovered = !suppress_hover && raw_cell.contains(self.cursor);
                         let pressed = self.editing.pressed_style == Some(index) && hovered;
                         if index < 4 {
                             let tool = [
@@ -4799,9 +5548,8 @@ impl OverlayState {
                 if let Some((text, rect)) = tooltip {
                     ui.capture_tooltip_box(&text, offset(rect), scale);
                 }
-                composite_image(
-                    image,
-                    &ui.image(),
+                paint_sprite(
+                    ui.image(),
                     (bounds.x - monitor.x) as i32,
                     (bounds.y - monitor.y) as i32,
                 );
@@ -4816,7 +5564,9 @@ fn prepare_frame<'a>(
     background: &CapturedImage,
 ) -> &'a mut CapturedImage {
     if let Some(frame) = scratch {
-        frame.pixels.copy_from_slice(&background.pixels);
+        frame.width = background.width;
+        frame.height = background.height;
+        frame.pixels.clone_from(&background.pixels);
         frame
     } else {
         scratch.insert(background.clone())
@@ -4844,9 +5594,43 @@ impl OverlaySurface {
             *masked = Some((state.mask, image));
         }
         let mut scratch = self.scratch.borrow_mut();
+        let mut cached = self.backdrop.borrow_mut();
+        if let Some(preview) = state.mark_preview(monitor)? {
+            let target = self.target.borrow();
+            if cached
+                .as_ref()
+                .is_none_or(|cache| cache.epoch != state.preview_epoch)
+            {
+                let image = prepare_frame(&mut scratch, &masked.as_ref().unwrap().1);
+                let underlay = preview.prepare(source, image)?;
+                let mut controls = Vec::with_capacity(2);
+                state.paint_controls_cached(image, monitor.bounds, Some(&mut controls))?;
+                *cached = Some(MarkBackdrop {
+                    controls,
+                    epoch: state.preview_epoch,
+                    texture: target.freeze(image)?,
+                    underlay,
+                });
+            }
+            let cache = cached.as_mut().unwrap();
+            let frame = scratch.as_mut().unwrap();
+            let regions = preview.regions();
+            if !regions.is_empty() {
+                preview.paint(&cache.underlay, frame, &regions)?;
+                state.paint_controls_cached(frame, monitor.bounds, Some(&mut cache.controls))?;
+            }
+            return target.present_mark(&cache.texture, frame, &preview, &regions);
+        }
+        *cached = None;
         let image = prepare_frame(&mut scratch, &masked.as_ref().unwrap().1);
         drop(masked);
-        if let Some(rect) = state.selection
+        let has_marks = state.editing.phase == CapturePhase::Editing
+            && (!state.editing.scene.marks().is_empty() || !state.editing.points.is_empty());
+        let local_clip = has_marks
+            .then(|| state.local_rect_selection(monitor))
+            .flatten();
+        if local_clip.is_none()
+            && let Some(rect) = state.selection
             && let Some(overlap) = rect.intersection(monitor.bounds)
         {
             let x0 = (overlap.x - monitor.bounds.x).max(0.) as usize;
@@ -4880,16 +5664,30 @@ impl OverlaySurface {
                 }
             }
         }
-        if state.editing.phase == CapturePhase::Editing
-            && (!state.editing.scene.marks().is_empty() || !state.editing.points.is_empty())
-        {
-            let (selected, rect) = state.selection_image(true)?;
-            composite_image(
-                image,
-                &selected,
-                (rect.x - monitor.bounds.x) as i32,
-                (rect.y - monitor.bounds.y) as i32,
-            );
+        if has_marks {
+            let scene = &state.editing.scene;
+            if let Some(clip) = local_clip {
+                let pending = state
+                    .pending_mark()
+                    .map(|(kind, style)| scene.pending_mark(kind, style));
+                let selected = pending.as_ref().map(|mark| mark.id).or(scene.selected());
+                let rendered = Scene::render_opaque_scene(
+                    scene.marks(),
+                    source.crop(clip)?,
+                    state.editing.text.as_ref(),
+                    pending.as_ref(),
+                    selected,
+                )?;
+                blit_opaque(image, &rendered, clip.x as usize, clip.y as usize);
+            } else {
+                let (selected, rect) = state.selection_image(true)?;
+                composite_image(
+                    image,
+                    &selected,
+                    (rect.x - monitor.bounds.x) as i32,
+                    (rect.y - monitor.bounds.y) as i32,
+                );
+            }
         }
         if !state.passive
             && state.editing.phase == CapturePhase::Selecting
@@ -5080,7 +5878,7 @@ unsafe extern "system" fn overlay_proc(
                 let id = editor.mark_id;
                 match editor.handle_message(hwnd, message, wparam, lparam) {
                     EditResult::Changed => {
-                        state.redraw();
+                        state.invalidate_windows();
                         return Ok(true);
                     }
                     EditResult::Commit(comment) => {
@@ -5147,6 +5945,7 @@ unsafe extern "system" fn overlay_proc(
                     if point == state.cursor {
                         return Ok(true);
                     }
+                    let previous = state.cursor;
                     state.cursor = point;
                     if state.editing.phase == CapturePhase::Selecting {
                         if let Some(origin) = state.origin
@@ -5189,10 +5988,21 @@ unsafe extern "system" fn overlay_proc(
                             }
                         });
                     } else if !state.editing.points.is_empty() {
-                        let local = state.local_point(point);
-                        state.editing.points.push(local);
+                        state.annotation_point(point);
+                    } else {
+                        // The cursor is native. Repaint only for a toolbar hover transition.
+                        if state.toolbar_layout().is_none_or(|layout| {
+                            layout.hovered_item(previous) == layout.hovered_item(point)
+                                && layout.style_at(previous) == layout.style_at(point)
+                        }) {
+                            return Ok(true);
+                        }
+                        if state.editing.text.is_some() {
+                            state.redraw();
+                            return Ok(true);
+                        }
                     }
-                    state.redraw();
+                    state.invalidate_windows();
                 }
                 PROBE_MESSAGE => {
                     let mut changed = false;
@@ -5296,10 +6106,7 @@ unsafe extern "system" fn overlay_proc(
                     if state.editing.phase == CapturePhase::Selecting {
                         complete = state.release_selection(virtual_desktop());
                     } else {
-                        state.drag_mark(point);
-                        state.commit_mark_drag();
-                        state.editing.drag = None;
-                        state.commit_mark();
+                        state.finish_pointer_edit(point);
                     }
                     state.redraw();
                 }
@@ -6774,6 +7581,7 @@ mod tests {
             color_format: 0,
             smart: false,
             editing: CaptureEditor::default(),
+            preview_epoch: 0,
         }
     }
 
@@ -7820,6 +8628,7 @@ mod tests {
             )?),
             masked: RefCell::new(None),
             scratch: RefCell::new(None),
+            backdrop: RefCell::new(None),
         });
         let hwnd = window.0;
         state.borrow_mut().windows.push(hwnd.0 as isize);
@@ -8865,5 +9674,128 @@ mod tests {
         assert!(tip_rect.intersection(layout.more.unwrap()).is_none());
         assert!(tip_rect.intersection(layout.properties).is_none());
         Ok(())
+    }
+
+    #[test]
+    fn annotation_sweeps_restore_the_backdrop_and_keep_selection_clipping() -> Result<()> {
+        // Exercise changing directions, moving back over the old border, and
+        // clipping at each edge, on a monitor with a negative desktop origin.
+        let screen = ui_rect(-640., -40., 640., 440.);
+        let mut state = test_state(screen);
+        let source = Arc::get_mut(&mut state.monitors[0].1).unwrap();
+        for (i, pixel) in source.pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            pixel.copy_from_slice(&[i as u8, (i >> 8) as u8, 185, 255]);
+        }
+        state.selection = Some(ui_rect(-577., 12., 491., 321.));
+        state.enter_editing(screen);
+        state.editing.scene.add(
+            MarkKind::Rectangle {
+                bounds: ui_rect(101., 84., 151., 167.),
+            },
+            MarkStyle::default(),
+        );
+        state.cursor = Point { x: -900., y: -200. };
+        let (monitor, source) = &state.monitors[0];
+        let monitor = monitor.clone();
+        let source = source.clone();
+        for (tool, fill) in [
+            (ToolbarIcon::Rectangle, false),
+            (ToolbarIcon::Rounded, true),
+            (ToolbarIcon::Rounded, false),
+            (ToolbarIcon::Circle, false),
+            (ToolbarIcon::Circle, true),
+            (ToolbarIcon::Arrow, false),
+            (ToolbarIcon::Pen, false),
+            (ToolbarIcon::Mosaic, false),
+        ] {
+            state.editing.tool = Some(tool);
+            state.editing.style.fill = fill;
+            state.editing.style.argb = 0x9e11b273;
+            state.editing.style.width = 9.;
+            state.editing.points = vec![Point { x: 127., y: 115. }];
+            let preview = state.mark_preview(&monitor)?.unwrap();
+            let mut scratch = source.as_ref().clone();
+            let clean = preview.prepare(&source, &mut scratch)?;
+            let mut controls = Vec::new();
+            state.paint_controls_cached(&mut scratch, screen, Some(&mut controls))?;
+            let background = scratch.clone();
+            let mut displayed = background.clone();
+            for (x, y) in [
+                (451., 293.),
+                (129., 118.),
+                (491., 321.),
+                (6., 287.),
+                (0., 0.),
+                (452., 65.),
+                (227., 115.),
+            ] {
+                state.annotation_point(Point {
+                    x: x - 577.,
+                    y: y + 12.,
+                });
+                if tool != ToolbarIcon::Pen {
+                    assert_eq!(state.editing.points.len(), 2);
+                }
+                let preview = state.mark_preview(&monitor)?.unwrap();
+                let regions = preview.regions();
+                preview.paint(&clean, &mut scratch, &regions)?;
+                state.paint_controls_cached(&mut scratch, screen, Some(&mut controls))?;
+                // Model the actual CopyResource and per-band UpdateSubresource writes.
+                displayed.pixels.copy_from_slice(&background.pixels);
+                for area in &regions {
+                    for row in area.top..area.bottom {
+                        let start = ((row * source.width + area.left) * 4) as usize;
+                        let end = ((row * source.width + area.right) * 4) as usize;
+                        let local = preview.offset(area.left, row);
+                        displayed.pixels[start..end]
+                            .copy_from_slice(&scratch.pixels[local..local + end - start]);
+                    }
+                }
+                let mut expected = source.as_ref().clone();
+                let (kind, style) = state.pending_mark().unwrap();
+                let scene = &state.editing.scene;
+                let mark = scene.pending_mark(kind, style);
+                let layer = scene.render_scene(
+                    &source.crop(preview.clip)?,
+                    None,
+                    Some(&mark),
+                    Some(mark.id),
+                )?;
+                blit_opaque(&mut expected, &layer, 63, 52);
+                state.paint_controls(&mut expected, screen)?;
+                let mismatch = displayed
+                    .pixels
+                    .iter()
+                    .zip(&expected.pixels)
+                    .position(|(a, b)| a != b);
+                assert_eq!(mismatch, None, "end={x},{y} fill={fill} tool={tool:?}");
+            }
+            state.cancel_pointer();
+            assert!(state.mark_preview(&monitor)?.is_none());
+        }
+        Ok(())
+    }
+    #[test]
+    fn rectangle_release_keeps_the_final_position_and_one_undo_entry() {
+        let bounds = ui_rect(-640., 80., 640., 480.);
+        let mut state = test_state(bounds);
+        state.enter_editing(bounds);
+        state.editing.tool = Some(ToolbarIcon::Rectangle);
+        state.editing.points = vec![Point { x: 10., y: 20. }];
+        for x in 20..300 {
+            state.annotation_point(Point {
+                x: f64::from(x) - 640.,
+                y: 220.,
+            });
+        }
+        assert_eq!(state.editing.points.len(), 2);
+        state.finish_pointer_edit(Point { x: -115., y: 412. });
+        let scene = &mut state.editing.scene;
+        assert_eq!(scene.marks().len(), 1);
+        assert_eq!(scene.marks()[0].bounds(), ui_rect(10., 20., 515., 312.));
+        assert!(scene.undo());
+        assert!(scene.marks().is_empty());
+        assert!(scene.redo());
+        assert_eq!(scene.marks().len(), 1);
     }
 }

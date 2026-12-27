@@ -23,6 +23,7 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::{Arc, Mutex},
     time::Instant,
 };
 use windows::{
@@ -305,45 +306,125 @@ impl PinTransform {
         point
     }
 
+    fn is_identity(self) -> bool {
+        self.quarter_turns.is_multiple_of(4)
+            && !self.flip_horizontal
+            && !self.flip_vertical
+            && !self.grayscale
+            && !self.invert
+    }
+
     fn apply(self, image: CapturedImage) -> Result<CapturedImage> {
-        // Geometry only permutes pixels, so the image helpers can retain BGRA bytes.
-        let mut pixels = image::RgbaImage::from_raw(image.width, image.height, image.pixels)
-            .context("Pin image dimensions invalid")?;
-        if self.flip_horizontal {
-            image::imageops::flip_horizontal_in_place(&mut pixels);
+        if self.is_identity() {
+            image.validate().context("Pin image dimensions invalid")?;
+            return Ok(image);
         }
-        if self.flip_vertical {
-            image::imageops::flip_vertical_in_place(&mut pixels);
+        self.apply_ref(&image)
+    }
+
+    fn apply_ref(self, image: &CapturedImage) -> Result<CapturedImage> {
+        image.validate().context("Pin image dimensions invalid")?;
+        if self.is_identity() {
+            return Ok(image.clone());
         }
-        pixels = match self.quarter_turns % 4 {
-            1 => image::imageops::rotate90(&pixels),
-            2 => image::imageops::rotate180(&pixels),
-            3 => image::imageops::rotate270(&pixels),
-            _ => pixels,
-        };
-        if self.grayscale || self.invert {
-            for pixel in pixels.pixels_mut() {
-                if self.grayscale {
-                    let luma = ((u32::from(pixel[0]) * 114
-                        + u32::from(pixel[1]) * 587
-                        + u32::from(pixel[2]) * 299
-                        + 500)
-                        / 1000) as u8;
-                    pixel.0[..3].fill(luma);
-                }
-                if self.invert {
-                    for channel in &mut pixel.0[..3] {
-                        *channel = 255 - *channel;
+        match (self.grayscale, self.invert) {
+            (false, false) => apply_transform_pixels::<false, false>(self, image),
+            (true, false) => apply_transform_pixels::<true, false>(self, image),
+            (false, true) => apply_transform_pixels::<false, true>(self, image),
+            (true, true) => apply_transform_pixels::<true, true>(self, image),
+        }
+    }
+}
+
+#[inline(always)]
+fn transform_pixel<const GRAY: bool, const INVERT: bool>(mut pixel: [u8; 4]) -> [u8; 4] {
+    if GRAY {
+        let luma = ((u32::from(pixel[0]) * 114
+            + u32::from(pixel[1]) * 587
+            + u32::from(pixel[2]) * 299
+            + 500)
+            / 1000) as u8;
+        let value = if INVERT { 255 - luma } else { luma };
+        pixel[0] = value;
+        pixel[1] = value;
+        pixel[2] = value;
+    } else if INVERT {
+        pixel[0] = 255 - pixel[0];
+        pixel[1] = 255 - pixel[1];
+        pixel[2] = 255 - pixel[2];
+    }
+    pixel
+}
+
+fn apply_transform_pixels<const GRAY: bool, const INVERT: bool>(
+    transform: PinTransform,
+    image: &CapturedImage,
+) -> Result<CapturedImage> {
+    let w = image.width as usize;
+    let h = image.height as usize;
+    let src_pixels = image.pixels.as_chunks::<4>().0;
+    let qt = transform.quarter_turns % 4;
+    let mut dst = vec![0u8; image.pixels.len()];
+    let dst_pixels = dst.as_chunks_mut::<4>().0;
+    if qt.is_multiple_of(2) {
+        let eff_fh = transform.flip_horizontal ^ (qt == 2);
+        let eff_fv = transform.flip_vertical ^ (qt == 2);
+        for dy in 0..h {
+            let sy = if eff_fv { h - 1 - dy } else { dy };
+            let src_row = &src_pixels[sy * w..(sy + 1) * w];
+            let dst_row = &mut dst_pixels[dy * w..(dy + 1) * w];
+            if !eff_fh {
+                if !GRAY && !INVERT {
+                    dst_row.copy_from_slice(src_row);
+                } else {
+                    for (dst_px, &src_px) in dst_row.iter_mut().zip(src_row) {
+                        *dst_px = transform_pixel::<GRAY, INVERT>(src_px);
                     }
+                }
+            } else {
+                for (dst_px, &src_px) in dst_row.iter_mut().zip(src_row.iter().rev()) {
+                    *dst_px = transform_pixel::<GRAY, INVERT>(src_px);
                 }
             }
         }
-        Ok(CapturedImage {
-            width: pixels.width(),
-            height: pixels.height(),
-            pixels: pixels.into_raw(),
-        })
+        return Ok(CapturedImage {
+            width: image.width,
+            height: image.height,
+            pixels: dst,
+        });
     }
+
+    const TILE: usize = 32;
+    let mut tile = [[0u8; 4]; TILE * TILE];
+    let dst_w = h;
+    let rev_x = (qt == 1) ^ transform.flip_vertical;
+    let rev_y = (qt == 3) ^ transform.flip_horizontal;
+    for by in (0..h).step_by(TILE) {
+        let bh = (h - by).min(TILE);
+        for bx in (0..w).step_by(TILE) {
+            let bw = (w - bx).min(TILE);
+            for ly in 0..bh {
+                let src_row = &src_pixels[(by + ly) * w + bx..(by + ly) * w + bx + bw];
+                let tx = if rev_x { bh - 1 - ly } else { ly };
+                for (lx, &src_px) in src_row.iter().enumerate() {
+                    let ty = if rev_y { bw - 1 - lx } else { lx };
+                    tile[ty * bh + tx] = transform_pixel::<GRAY, INVERT>(src_px);
+                }
+            }
+            let dst_x0 = if rev_x { h - by - bh } else { by };
+            let dst_y0 = if rev_y { w - bx - bw } else { bx };
+            for ty in 0..bw {
+                let dst_start = (dst_y0 + ty) * dst_w + dst_x0;
+                dst_pixels[dst_start..dst_start + bh]
+                    .copy_from_slice(&tile[ty * bh..(ty + 1) * bh]);
+            }
+        }
+    }
+    Ok(CapturedImage {
+        width: image.height,
+        height: image.width,
+        pixels: dst,
+    })
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -416,7 +497,26 @@ impl Drop for PinVisibilityGuard {
     }
 }
 
-#[derive(PartialEq)]
+const REFINE_TIMER_ID: usize = 3;
+const REFINE_DELAY_MS: u32 = 120;
+const REFINE_READY_MESSAGE: u32 = WM_APP + 163;
+const ASYNC_REFINE_MIN_PIXELS: u64 = 250_000;
+// Large previews use nearest sampling only while the wheel is active.
+// Both paths converge to the same triangle-filtered image on settle.
+const BILINEAR_PREVIEW_MAX_PIXELS: u64 = 1_920_000;
+
+#[derive(Clone, PartialEq)]
+struct PinContentKey {
+    image_revision: u64,
+    scene_revision: u64,
+    selected: Option<u64>,
+    highlight_range: Option<std::ops::Range<usize>>,
+    editor: Option<(u64, ArrowComment)>,
+    pending_tool: String,
+    pending_points: usize,
+}
+
+#[derive(Clone, PartialEq, Eq)]
 struct PinRenderKey {
     scene_revision: u64,
     selected: Option<u64>,
@@ -427,13 +527,209 @@ struct PinRenderKey {
     transform: PinTransform,
 }
 
+struct PinBaseCache {
+    content: PinContentKey,
+    image: Arc<CapturedImage>,
+}
+
+struct PinComposedCache {
+    content: PinContentKey,
+    transform: PinTransform,
+    image: Arc<CapturedImage>,
+}
+
+struct PinPreviewCache {
+    content: PinContentKey,
+    key: PinRenderKey,
+    dib: Dib,
+}
+
 struct PinRenderCache {
     editor: Option<(u64, ArrowComment)>,
     pending_tool: String,
     pending_points: usize,
     key: PinRenderKey,
-    image: CapturedImage,
+    image: Arc<CapturedImage>,
     dib: Option<Dib>,
+}
+
+struct RefineJob {
+    generation: u64,
+    content: PinContentKey,
+    key: PinRenderKey,
+    source: Arc<CapturedImage>,
+}
+
+struct RefineResult {
+    generation: u64,
+    content: PinContentKey,
+    key: PinRenderKey,
+    image: Arc<CapturedImage>,
+}
+
+#[derive(Default)]
+struct RefineShared {
+    active: bool,
+    worker_id: u64,
+    cancelled: bool,
+    min_generation: u64,
+    pending: Option<RefineJob>,
+    ready: Option<RefineResult>,
+}
+
+#[derive(Clone, Default)]
+struct RefineWorker {
+    shared: Arc<Mutex<RefineShared>>,
+}
+
+impl RefineWorker {
+    fn clear_stale(&self, min_generation: u64) {
+        let mut guard = self
+            .shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.min_generation = guard.min_generation.max(min_generation);
+        guard.pending = None;
+        guard.ready = None;
+    }
+
+    fn enqueue(&self, hwnd: HWND, job: RefineJob) {
+        let mut guard = self
+            .shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.cancelled || job.generation < guard.min_generation {
+            return;
+        }
+        guard.pending = Some(job);
+        guard.ready = None;
+        if guard.active {
+            return;
+        }
+        guard.worker_id = guard.worker_id.wrapping_add(1);
+        let worker_id = guard.worker_id;
+        guard.active = true;
+        drop(guard);
+        let shared = Arc::clone(&self.shared);
+        let hwnd_raw = hwnd.0 as isize;
+        std::thread::spawn(move || refine_worker_loop(shared, worker_id, hwnd_raw));
+    }
+
+    fn take_ready(&self) -> Option<RefineResult> {
+        let mut guard = self
+            .shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.ready.take()
+    }
+
+    fn shutdown(&self) {
+        let mut guard = self
+            .shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.cancelled = true;
+        guard.pending = None;
+        guard.ready = None;
+    }
+}
+
+struct RefineActiveGuard {
+    shared: Arc<Mutex<RefineShared>>,
+    worker_id: u64,
+    armed: bool,
+}
+
+impl Drop for RefineActiveGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut guard = self
+            .shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.worker_id == self.worker_id {
+            guard.active = false;
+        }
+    }
+}
+
+fn refine_worker_loop(shared: Arc<Mutex<RefineShared>>, worker_id: u64, hwnd_raw: isize) {
+    let mut active_guard = RefineActiveGuard {
+        shared: Arc::clone(&shared),
+        worker_id,
+        armed: true,
+    };
+    loop {
+        let job = {
+            let mut guard = shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.cancelled {
+                guard.pending = None;
+                guard.ready = None;
+                if guard.worker_id == worker_id {
+                    guard.active = false;
+                }
+                active_guard.armed = false;
+                return;
+            }
+            match guard.pending.take() {
+                Some(job) if job.generation >= guard.min_generation => job,
+                Some(_) => continue,
+                None => {
+                    if guard.worker_id == worker_id {
+                        guard.active = false;
+                    }
+                    active_guard.armed = false;
+                    return;
+                }
+            }
+        };
+        let Ok(image) = build_refined_image(
+            &job.source,
+            job.key.width,
+            job.key.height,
+            job.key.penetrate,
+        ) else {
+            continue;
+        };
+        let notify = {
+            let mut guard = shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.cancelled {
+                guard.pending = None;
+                guard.ready = None;
+                if guard.worker_id == worker_id {
+                    guard.active = false;
+                }
+                active_guard.armed = false;
+                return;
+            }
+            if guard.pending.is_some() || job.generation < guard.min_generation {
+                continue;
+            }
+            guard.ready = Some(RefineResult {
+                generation: job.generation,
+                content: job.content,
+                key: job.key,
+                image,
+            });
+            true
+        };
+        if notify && hwnd_raw != 0 {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut _)),
+                    REFINE_READY_MESSAGE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
 }
 
 struct MarkEditDrag {
@@ -444,7 +740,7 @@ struct MarkEditDrag {
 
 struct PinState {
     info: PinInfo,
-    image: CapturedImage,
+    image: Arc<CapturedImage>,
     transform: PinTransform,
     image_revision: u64,
     text: Option<String>,
@@ -452,7 +748,12 @@ struct PinState {
     ocr: Option<PinTextSelection>,
     editor: Option<ArrowCommentEditor>,
     target: Option<PresentTarget>,
+    base_cache: Option<PinBaseCache>,
+    composed_cache: Option<PinComposedCache>,
+    preview_cache: Option<PinPreviewCache>,
     render_cache: Option<PinRenderCache>,
+    refine: RefineWorker,
+    refine_generation: u64,
     capture_excluded: bool,
     stream: Option<CaptureStream>,
     events: Rc<RefCell<Vec<Pending>>>,
@@ -492,24 +793,30 @@ struct PinWindow {
 }
 impl PinWindow {
     fn show(&self, visible: bool) {
-        let mut state = self.state.borrow_mut();
-        state.info.visible = visible;
-        if !visible {
-            state.toolbar_hover = None;
-            state.toolbar_pressed = None;
-            state.drag = None;
-        }
-        if state.temporary_visibility.depth.get() != 0 {
-            state.temporary_visibility.visible.set(if visible {
-                [true, false]
-            } else {
-                [false; 2]
-            });
-            return;
-        }
+        let needs_draw = {
+            let mut state = self.state.borrow_mut();
+            state.info.visible = visible;
+            if !visible {
+                state.toolbar_hover = None;
+                state.toolbar_pressed = None;
+                state.drag = None;
+                state.cancel_refine();
+            }
+            if state.temporary_visibility.depth.get() != 0 {
+                state.temporary_visibility.visible.set(if visible {
+                    [true, false]
+                } else {
+                    [false; 2]
+                });
+                return;
+            }
+            visible && state.preview_cache.is_some()
+        };
         let host = self.hwnd;
         let toolbar = self.toolbar;
-        drop(state);
+        if needs_draw {
+            let _ = self.state.borrow_mut().draw(host);
+        }
         unsafe {
             if !visible {
                 let capture = GetCapture();
@@ -525,8 +832,15 @@ impl PinWindow {
 }
 impl Drop for PinWindow {
     fn drop(&mut self) {
-        self.state.borrow().temporary_visibility.alive.set(false);
+        {
+            let state = self.state.borrow();
+            state.temporary_visibility.alive.set(false);
+            state.refine.shutdown();
+        }
         unsafe {
+            if !self.hwnd.is_invalid() {
+                let _ = KillTimer(Some(self.hwnd), REFINE_TIMER_ID);
+            }
             for hwnd in [self.toolbar, self.hwnd] {
                 if !hwnd.is_invalid() {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -573,7 +887,7 @@ impl PinManager {
             state.comments = config.mark.arrow.double_click_comment;
             state.mark_config = config.mark.clone();
             if !state.mark_points.is_empty() {
-                state.render_cache = None;
+                state.invalidate_render_caches();
             }
             state.show_taskbar = config.pin.show_taskbar_icon_when_unpinned;
             state.styles(pin.hwnd)?;
@@ -815,7 +1129,7 @@ impl PinManager {
         {
             let mut state = pin.state.borrow_mut();
             state.ocr = Some(PinTextSelection::new(result));
-            state.render_cache = None;
+            state.invalidate_render_caches();
             for region in std::mem::take(&mut state.pending_auto_mosaics) {
                 state.add_auto_mosaic(region);
             }
@@ -828,7 +1142,7 @@ impl PinManager {
         {
             let mut state = pin.state.borrow_mut();
             state.scene = scene;
-            state.render_cache = None;
+            state.invalidate_render_caches();
             state.draw(pin.hwnd)?;
         }
         self.persist(id)
@@ -1047,7 +1361,7 @@ impl PinManager {
             };
             let state = Box::new(RefCell::new(PinState {
                 info,
-                image,
+                image: Arc::new(image),
                 transform: document.transform,
                 image_revision: next_image_revision(),
                 text,
@@ -1055,7 +1369,12 @@ impl PinManager {
                 ocr: None,
                 editor: None,
                 target,
+                base_cache: None,
+                composed_cache: None,
+                preview_cache: None,
                 render_cache: None,
+                refine: RefineWorker::default(),
+                refine_generation: 0,
                 capture_excluded: false,
                 stream,
                 events: self.events.clone(),
@@ -1593,13 +1912,16 @@ fn text_card(text: &str, color: Option<[u8; 3]>, scale: f64) -> Result<CapturedI
 }
 
 fn draw_penetration_border(image: &mut CapturedImage) {
-    let width = image.width as usize;
-    let height = image.height as usize;
-    if width == 0 {
+    draw_penetration_border_pixels(&mut image.pixels, image.width, image.height);
+}
+
+fn draw_penetration_border_pixels(pixels: &mut [u8], width: u32, height: u32) {
+    let width = width as usize;
+    let height = height as usize;
+    if width == 0 || height == 0 {
         return;
     }
-    for (y, row) in image
-        .pixels
+    for (y, row) in pixels
         .as_chunks_mut::<4>()
         .0
         .chunks_exact_mut(width)
@@ -1660,18 +1982,177 @@ fn elide_ui_text(
     Ok(("…".into(), ellipsis))
 }
 
+#[inline(always)]
+fn premultiply_bgra(mut pixel: [u8; 4]) -> [u8; 4] {
+    match pixel[3] {
+        255 => pixel,
+        0 => [0, 0, 0, 0],
+        alpha => {
+            let alpha = u16::from(alpha);
+            pixel[0] = (u16::from(pixel[0]) * alpha / 255) as u8;
+            pixel[1] = (u16::from(pixel[1]) * alpha / 255) as u8;
+            pixel[2] = (u16::from(pixel[2]) * alpha / 255) as u8;
+            pixel
+        }
+    }
+}
+
 fn premultiplied_dib(image: &CapturedImage) -> Result<Dib> {
     let dib = Dib::new(image.width, image.height)?;
     unsafe {
-        let pixels = std::slice::from_raw_parts_mut(dib.bits, image.pixels.len());
-        pixels.copy_from_slice(&image.pixels);
-        for pixel in pixels.as_chunks_mut::<4>().0 {
-            let alpha = pixel[3] as u16;
-            for channel in &mut pixel[..3] {
-                *channel = (*channel as u16 * alpha / 255) as u8;
+        let dst = std::slice::from_raw_parts_mut(dib.bits, image.pixels.len());
+        for (dst_px, &src_px) in dst
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(image.pixels.as_chunks::<4>().0)
+        {
+            *dst_px = premultiply_bgra(src_px);
+        }
+    }
+    Ok(dib)
+}
+
+fn resize_triangle_bgra(source: &CapturedImage, width: u32, height: u32) -> Result<CapturedImage> {
+    // Triangle filtering is channel-independent across all four 8-bit lanes,
+    // so BGRA bytes can be resampled directly without cloning or channel swaps.
+    let view = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(
+        source.width,
+        source.height,
+        source.pixels.as_slice(),
+    )
+    .context("Pin image dimensions invalid")?;
+    let scaled =
+        image::imageops::resize(&view, width, height, image::imageops::FilterType::Triangle);
+    Ok(CapturedImage {
+        width,
+        height,
+        pixels: scaled.into_raw(),
+    })
+}
+
+fn build_refined_image(
+    source: &Arc<CapturedImage>,
+    width: u32,
+    height: u32,
+    penetrate: bool,
+) -> Result<Arc<CapturedImage>> {
+    let mut image = if width != source.width || height != source.height {
+        resize_triangle_bgra(source, width, height)?
+    } else if penetrate {
+        source.as_ref().clone()
+    } else {
+        return Ok(Arc::clone(source));
+    };
+    if penetrate {
+        draw_penetration_border(&mut image);
+    }
+    Ok(Arc::new(image))
+}
+
+#[inline(always)]
+fn unpack_bgra_u64(pixel: [u8; 4]) -> u64 {
+    u64::from(pixel[0])
+        | (u64::from(pixel[1]) << 16)
+        | (u64::from(pixel[2]) << 32)
+        | (u64::from(pixel[3]) << 48)
+}
+
+fn bilinear_sample_coord(dst_index: usize, src_len: usize, dst_len: usize) -> (usize, usize, u32) {
+    if src_len <= 1 {
+        return (0, 0, 0);
+    }
+    let max_coord = (src_len - 1) as f64;
+    let pos =
+        ((dst_index as f64 + 0.5) * src_len as f64 / dst_len as f64 - 0.5).clamp(0.0, max_coord);
+    let lo = pos.floor() as usize;
+    let hi = (lo + 1).min(src_len - 1);
+    let weight = ((pos - lo as f64) * 256.0).round() as u32;
+    (lo, hi, weight.min(256))
+}
+
+fn fill_fast_preview_premultiplied_bgra(
+    source: &CapturedImage,
+    width: u32,
+    height: u32,
+    penetrate: bool,
+    dst: &mut [u8],
+) {
+    let src_w = source.width as usize;
+    let src_h = source.height as usize;
+    let dst_w = width as usize;
+    let dst_h = height as usize;
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return;
+    }
+    let src_pixels = source.pixels.as_chunks::<4>().0;
+    let dst_pixels = dst.as_chunks_mut::<4>().0;
+    if dst_w == src_w && dst_h == src_h {
+        for (dst_px, &src_px) in dst_pixels.iter_mut().zip(src_pixels) {
+            *dst_px = premultiply_bgra(src_px);
+        }
+    } else if u64::from(width) * u64::from(height) > BILINEAR_PREVIEW_MAX_PIXELS
+        || (src_w == 1 && src_h == 1)
+    {
+        let x_map: Vec<usize> = (0..dst_w)
+            .map(|dx| {
+                ((dx as u64 * 2 + 1) * src_w as u64 / (dst_w as u64 * 2)).min(src_w as u64 - 1)
+                    as usize
+            })
+            .collect();
+        for (dy, dst_row) in dst_pixels.chunks_exact_mut(dst_w).enumerate() {
+            let sy = ((dy as u64 * 2 + 1) * src_h as u64 / (dst_h as u64 * 2)).min(src_h as u64 - 1)
+                as usize;
+            let src_row = &src_pixels[sy * src_w..(sy + 1) * src_w];
+            for (dst_px, &sx) in dst_row.iter_mut().zip(&x_map) {
+                *dst_px = premultiply_bgra(src_row[sx]);
+            }
+        }
+    } else {
+        const MASK_LOW8_PER_16: u64 = 0x00ff_00ff_00ff_00ff;
+        const ROUND_HALF_8: u64 = 0x0080_0080_0080_0080;
+        let x_samples: Vec<(usize, usize, u32)> = (0..dst_w)
+            .map(|dx| bilinear_sample_coord(dx, src_w, dst_w))
+            .collect();
+        for (dy, dst_row) in dst_pixels.chunks_exact_mut(dst_w).enumerate() {
+            let (y0, y1, wy) = bilinear_sample_coord(dy, src_h, dst_h);
+            let wy_inv = u64::from(256 - wy);
+            let wy = u64::from(wy);
+            let row0 = &src_pixels[y0 * src_w..(y0 + 1) * src_w];
+            let row1 = &src_pixels[y1 * src_w..(y1 + 1) * src_w];
+            for (dst_px, &(x0, x1, wx)) in dst_row.iter_mut().zip(&x_samples) {
+                let wx_inv = u64::from(256 - wx);
+                let wx = u64::from(wx);
+                let top = unpack_bgra_u64(row0[x0]) * wx_inv + unpack_bgra_u64(row0[x1]) * wx;
+                let bot = unpack_bgra_u64(row1[x0]) * wx_inv + unpack_bgra_u64(row1[x1]) * wx;
+                let top_r = ((top + ROUND_HALF_8) >> 8) & MASK_LOW8_PER_16;
+                let bot_r = ((bot + ROUND_HALF_8) >> 8) & MASK_LOW8_PER_16;
+                let blended =
+                    ((top_r * wy_inv + bot_r * wy + ROUND_HALF_8) >> 8) & MASK_LOW8_PER_16;
+                *dst_px = premultiply_bgra([
+                    blended as u8,
+                    (blended >> 16) as u8,
+                    (blended >> 32) as u8,
+                    (blended >> 48) as u8,
+                ]);
             }
         }
     }
+    if penetrate {
+        draw_penetration_border_pixels(dst, width, height);
+    }
+}
+
+fn fast_scale_premultiplied_dib(
+    source: &CapturedImage,
+    width: u32,
+    height: u32,
+    penetrate: bool,
+) -> Result<Dib> {
+    let dib = Dib::new(width, height)?;
+    let byte_len = width as usize * height as usize * 4;
+    let dst = unsafe { std::slice::from_raw_parts_mut(dib.bits, byte_len) };
+    fill_fast_preview_premultiplied_bgra(source, width, height, penetrate, dst);
     Ok(dib)
 }
 
@@ -2006,6 +2487,8 @@ impl PinState {
             self.finish_mark_edit();
             self.mark_points.clear();
             self.drag = None;
+            self.cancel_refine();
+            self.preview_cache = None;
             unsafe {
                 if GetCapture() == hwnd {
                     let _ = ReleaseCapture();
@@ -2024,6 +2507,7 @@ impl PinState {
         self.drag = None;
         self.toolbar_hover = None;
         self.toolbar_pressed = None;
+        self.cancel_refine();
         self.info.visible = false;
         self.temporary_visibility.visible.set([false; 2]);
         unsafe {
@@ -2038,6 +2522,24 @@ impl PinState {
         Ok(())
     }
 
+    fn cancel_refine(&mut self) {
+        self.refine_generation = self.refine_generation.wrapping_add(1);
+        self.refine.clear_stale(self.refine_generation);
+        if !self.host.is_invalid() {
+            unsafe {
+                let _ = KillTimer(Some(self.host), REFINE_TIMER_ID);
+            }
+        }
+    }
+
+    fn invalidate_render_caches(&mut self) {
+        self.cancel_refine();
+        self.base_cache = None;
+        self.composed_cache = None;
+        self.preview_cache = None;
+        self.render_cache = None;
+    }
+
     fn clear_image_geometry(&mut self) {
         self.scene = Scene::default();
         self.ocr = None;
@@ -2045,7 +2547,7 @@ impl PinState {
         self.mark_points.clear();
         self.edit_drag = None;
         self.pending_auto_mosaics.clear();
-        self.render_cache = None;
+        self.invalidate_render_caches();
     }
 
     fn replace_image(&mut self, image: CapturedImage) {
@@ -2059,7 +2561,7 @@ impl PinState {
             }
         }
         self.clear_image_geometry();
-        self.image = image;
+        self.image = Arc::new(image);
         self.image_revision = next_image_revision();
         self.transform = PinTransform::default();
         self.text = None;
@@ -2080,8 +2582,8 @@ impl PinState {
         }
         self.ocr = None;
         self.image_revision = next_image_revision();
-        self.image = frame;
-        self.render_cache = None;
+        self.image = Arc::new(frame);
+        self.invalidate_render_caches();
         true
     }
 
@@ -2096,8 +2598,11 @@ impl PinState {
             }
         }
         self.transform.change(action);
+        self.cancel_refine();
+        self.composed_cache = None;
+        self.preview_cache = None;
         self.render_cache = None;
-        self.draw(self.host)?;
+        self.draw_interactive(self.host)?;
         self.queue_dirty_meta();
         Ok(())
     }
@@ -2304,22 +2809,71 @@ impl PinState {
             Ok(())
         }
     }
-    fn prepare_render_cache(&mut self) -> Result<()> {
-        let scale = self.display_scale();
-        let (width, height) = self.image_dimensions();
-        let key = PinRenderKey {
+    fn effective_opacity(&self) -> f64 {
+        (if self.info.penetrate {
+            self.info.opacity_pct.min(45.0)
+        } else {
+            self.info.opacity_pct
+        }) / 100.0
+    }
+
+    fn current_render_key(&self) -> PinRenderKey {
+        let (width, height) = self.expanded_display_size();
+        PinRenderKey {
             scene_revision: self.scene.revision(),
             selected: self.scene.selected(),
             highlight_range: self.ocr.as_ref().and_then(PinTextSelection::selected_range),
-            width: (width as f64 * scale).max(1.) as u32,
-            height: (height as f64 * scale).max(1.) as u32,
+            width,
+            height,
             penetrate: self.info.penetrate,
             transform: self.transform,
-        };
+        }
+    }
+
+    fn current_content_key(&self) -> PinContentKey {
+        PinContentKey {
+            image_revision: self.image_revision,
+            scene_revision: self.scene.revision(),
+            selected: self.scene.selected(),
+            highlight_range: self.ocr.as_ref().and_then(PinTextSelection::selected_range),
+            editor: self
+                .editor
+                .as_ref()
+                .map(|editor| (editor.mark_id, editor.preview())),
+            pending_tool: if self.mark_points.is_empty() {
+                String::new()
+            } else {
+                self.tool.clone()
+            },
+            pending_points: self.mark_points.len(),
+        }
+    }
+
+    fn content_matches(&self, key: &PinContentKey) -> bool {
         // Points only append within one gesture. A new gesture invalidates the cache.
         // Sequence counters and templates can change independently of mouse input.
-        if let Some(cache) = &self.render_cache
-            && cache.key == key
+        key.image_revision == self.image_revision
+            && key.scene_revision == self.scene.revision()
+            && key.selected == self.scene.selected()
+            && key.highlight_range == self.ocr.as_ref().and_then(PinTextSelection::selected_range)
+            && key.pending_points == self.mark_points.len()
+            && (self.mark_points.is_empty()
+                || (key.pending_tool == self.tool
+                    && !matches!(self.tool.as_str(), "sequence" | "watermark")))
+            && match (&self.editor, &key.editor) {
+                (None, None) => true,
+                (Some(editor), Some((id, preview))) => {
+                    editor.mark_id == *id && editor.matches_preview(preview)
+                }
+                _ => false,
+            }
+    }
+
+    fn render_cache_matches(&self, key: &PinRenderKey) -> bool {
+        let Some(cache) = &self.render_cache else {
+            return false;
+        };
+        cache.key == *key
             && cache.pending_points == self.mark_points.len()
             && (self.mark_points.is_empty()
                 || (cache.pending_tool == self.tool
@@ -2331,52 +2885,95 @@ impl PinState {
                 }
                 _ => false,
             }
+    }
+
+    fn prepare_base_image(&mut self) -> Result<(PinContentKey, Arc<CapturedImage>)> {
+        if let Some(base) = &self.base_cache
+            && self.content_matches(&base.content)
         {
-            return Ok(());
+            return Ok((base.content.clone(), Arc::clone(&base.image)));
         }
+        let content = self.current_content_key();
         let pending = self
             .pending_mark()
             .map(|kind| self.scene.pending_mark(kind, self.mark_style()));
         let selected = if pending.is_some() {
             None
         } else {
-            key.selected
+            content.selected
         };
-        let mut image = self.scene.render_scene(
-            &self.image,
-            self.editor.as_ref(),
-            pending.as_ref(),
-            selected,
-        )?;
-        for rect in self.ocr.iter().flat_map(PinTextSelection::highlight_rects) {
-            if let Some(rect) =
-                rect.intersection(ui_rect(0., 0., image.width as f64, image.height as f64))
-            {
-                for y in rect.y as usize..(rect.y + rect.height) as usize {
-                    for x in rect.x as usize..(rect.x + rect.width) as usize {
-                        let pixel = &mut image.pixels[(y * image.width as usize + x) * 4..][..4];
-                        pixel[0] /= 2;
-                        pixel[1] = (pixel[1] as u16 / 2 + 110).min(255) as u8;
-                        pixel[2] = (pixel[2] as u16 / 2 + 110).min(255) as u8;
+        let highlight_rects: Vec<Rect> = self
+            .ocr
+            .iter()
+            .flat_map(PinTextSelection::highlight_rects)
+            .collect();
+        let image = if self.scene.marks().is_empty()
+            && pending.is_none()
+            && selected.is_none()
+            && highlight_rects.is_empty()
+        {
+            Arc::clone(&self.image)
+        } else {
+            let mut image = self.scene.render_scene(
+                &self.image,
+                self.editor.as_ref(),
+                pending.as_ref(),
+                selected,
+            )?;
+            for rect in highlight_rects {
+                if let Some(rect) =
+                    rect.intersection(ui_rect(0., 0., image.width as f64, image.height as f64))
+                {
+                    for y in rect.y as usize..(rect.y + rect.height) as usize {
+                        for x in rect.x as usize..(rect.x + rect.width) as usize {
+                            let pixel =
+                                &mut image.pixels[(y * image.width as usize + x) * 4..][..4];
+                            pixel[0] /= 2;
+                            pixel[1] = (pixel[1] as u16 / 2 + 110).min(255) as u8;
+                            pixel[2] = (pixel[2] as u16 / 2 + 110).min(255) as u8;
+                        }
                     }
                 }
             }
+            Arc::new(image)
+        };
+        self.base_cache = Some(PinBaseCache {
+            content: content.clone(),
+            image: Arc::clone(&image),
+        });
+        Ok((content, image))
+    }
+
+    fn prepare_composed_image(&mut self) -> Result<(PinContentKey, Arc<CapturedImage>)> {
+        if let Some(composed) = &self.composed_cache
+            && composed.transform == self.transform
+            && self.content_matches(&composed.content)
+        {
+            return Ok((composed.content.clone(), Arc::clone(&composed.image)));
         }
-        image = self.transform.apply(image)?;
-        if key.width != image.width || key.height != image.height {
-            let rgba = image::RgbaImage::from_raw(image.width, image.height, image.rgba())
-                .context("Pin image dimensions invalid")?;
-            let scaled = image::imageops::resize(
-                &rgba,
-                key.width,
-                key.height,
-                image::imageops::FilterType::Triangle,
-            );
-            image = CapturedImage::from_rgba(key.width, key.height, scaled.into_raw())?;
+        let (content, base) = self.prepare_base_image()?;
+        let image = if self.transform.is_identity() {
+            Arc::clone(&base)
+        } else {
+            Arc::new(self.transform.apply_ref(&base)?)
+        };
+        self.composed_cache = Some(PinComposedCache {
+            content: content.clone(),
+            transform: self.transform,
+            image: Arc::clone(&image),
+        });
+        Ok((content, image))
+    }
+
+    fn prepare_render_cache(&mut self) -> Result<()> {
+        let key = self.current_render_key();
+        self.cancel_refine();
+        self.preview_cache = None;
+        if self.render_cache_matches(&key) {
+            return Ok(());
         }
-        if key.penetrate {
-            draw_penetration_border(&mut image);
-        }
+        let (content, composed) = self.prepare_composed_image()?;
+        let image = build_refined_image(&composed, key.width, key.height, key.penetrate)?;
         let dib = if self.target.is_none() {
             Some(premultiplied_dib(&image)?)
         } else {
@@ -2386,83 +2983,14 @@ impl PinState {
             key,
             image,
             dib,
-            editor: self
-                .editor
-                .as_ref()
-                .map(|editor| (editor.mark_id, editor.preview())),
-            pending_tool: if self.mark_points.is_empty() {
-                String::new()
-            } else {
-                self.tool.clone()
-            },
-            pending_points: self.mark_points.len(),
+            editor: content.editor,
+            pending_tool: content.pending_tool,
+            pending_points: content.pending_points,
         });
         Ok(())
     }
-    fn draw(&mut self, hwnd: HWND) -> Result<()> {
-        let (expanded_width, expanded_height) = self.expanded_display_size();
-        self.info.bounds.width = f64::from(expanded_width);
-        self.info.bounds.height = f64::from(expanded_height);
-        let opacity = (if self.info.penetrate {
-            self.info.opacity_pct.min(45.0)
-        } else {
-            self.info.opacity_pct
-        }) / 100.0;
-        if self.collapsed {
-            let bar = self.render_collapsed_bar()?;
-            let (width, height) = (bar.width, bar.height);
-            unsafe {
-                SetWindowPos(
-                    hwnd,
-                    None,
-                    self.info.bounds.x as i32,
-                    self.info.bounds.y as i32,
-                    width as i32,
-                    height as i32,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                )?;
-                if let Some(target) = &mut self.target {
-                    SetLayeredWindowAttributes(
-                        hwnd,
-                        COLORREF(0),
-                        (opacity * 255.0) as u8,
-                        LWA_ALPHA,
-                    )?;
-                    target.draw(&bar)?;
-                } else {
-                    let dib = premultiplied_dib(&bar)?;
-                    let pos = POINT {
-                        x: self.info.bounds.x as i32,
-                        y: self.info.bounds.y as i32,
-                    };
-                    let size = SIZE {
-                        cx: width as i32,
-                        cy: height as i32,
-                    };
-                    let origin = POINT::default();
-                    let blend = BLENDFUNCTION {
-                        BlendOp: AC_SRC_OVER as u8,
-                        BlendFlags: 0,
-                        SourceConstantAlpha: (opacity * 255.0) as u8,
-                        AlphaFormat: AC_SRC_ALPHA as u8,
-                    };
-                    UpdateLayeredWindow(
-                        hwnd,
-                        None,
-                        Some(&pos),
-                        Some(&size),
-                        Some(dib.dc),
-                        Some(&origin),
-                        COLORREF(0),
-                        Some(&blend),
-                        ULW_ALPHA,
-                    )?;
-                }
-            }
-            self.position_toolbar()?;
-            self.draw_toolbar()?;
-            return Ok(());
-        }
+
+    fn reposition_editor(&self, hwnd: HWND) {
         if let Some(editor) = &self.editor
             && let Some(mark) = self.scene.mark(editor.mark_id)
         {
@@ -2484,57 +3012,251 @@ impl PinState {
                 .collect::<Vec<_>>();
             editor.reposition(hwnd, &points, Point::default(), self.display_scale());
         }
-        self.prepare_render_cache()?;
-        let cache = self
-            .render_cache
-            .as_ref()
-            .expect("prepared pin render cache");
-        let image = &cache.image;
-        let (width, height) = (image.width, image.height);
-        self.info.bounds.width = width as f64;
-        self.info.bounds.height = height as f64;
+    }
+
+    fn present_static_dib(&self, hwnd: HWND, dib: &Dib, opacity: f64) -> Result<()> {
         unsafe {
             SetWindowPos(
                 hwnd,
                 None,
                 self.info.bounds.x as i32,
                 self.info.bounds.y as i32,
-                width as i32,
-                height as i32,
+                dib.width as i32,
+                dib.height as i32,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             )?;
+            let pos = POINT {
+                x: self.info.bounds.x as i32,
+                y: self.info.bounds.y as i32,
+            };
+            let size = SIZE {
+                cx: dib.width as i32,
+                cy: dib.height as i32,
+            };
+            let origin = POINT::default();
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: (opacity * 255.0) as u8,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            UpdateLayeredWindow(
+                hwnd,
+                None,
+                Some(&pos),
+                Some(&size),
+                Some(dib.dc),
+                Some(&origin),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn draw_opacity(&mut self, hwnd: HWND) -> Result<()> {
+        if !self.collapsed && self.target.is_none() {
+            let key = self.current_render_key();
+            if let Some(preview) = &self.preview_cache
+                && preview.key == key
+                && self.content_matches(&preview.content)
+            {
+                let opacity = self.effective_opacity();
+                return self.present_static_dib(hwnd, &preview.dib, opacity);
+            }
+        }
+        self.draw(hwnd)
+    }
+
+    fn draw_interactive(&mut self, hwnd: HWND) -> Result<()> {
+        if self.collapsed || self.target.is_some() {
+            return self.draw(hwnd);
+        }
+        let (expanded_width, expanded_height) = self.expanded_display_size();
+        self.info.bounds.width = f64::from(expanded_width);
+        self.info.bounds.height = f64::from(expanded_height);
+        self.reposition_editor(hwnd);
+        let key = self.current_render_key();
+        if self.render_cache_matches(&key) {
+            return self.draw(hwnd);
+        }
+        let (content, composed) = self.prepare_composed_image()?;
+        let max_pixels = (u64::from(composed.width) * u64::from(composed.height))
+            .max(u64::from(key.width) * u64::from(key.height));
+        if (key.width == composed.width && key.height == composed.height)
+            || max_pixels < ASYNC_REFINE_MIN_PIXELS
+        {
+            return self.draw(hwnd);
+        }
+        if let Some(preview) = &self.preview_cache
+            && preview.key == key
+            && self.content_matches(&preview.content)
+        {
+            let opacity = self.effective_opacity();
+            self.present_static_dib(hwnd, &preview.dib, opacity)?;
+            self.position_toolbar()?;
+            if !self.toolbar.is_invalid() && unsafe { IsWindowVisible(self.toolbar).as_bool() } {
+                self.draw_toolbar()?;
+            }
+            unsafe {
+                SetTimer(Some(hwnd), REFINE_TIMER_ID, REFINE_DELAY_MS, None);
+            }
+            return Ok(());
+        }
+        self.refine_generation = self.refine_generation.wrapping_add(1);
+        self.refine.clear_stale(self.refine_generation);
+        // Release the previous scaled exact cache so interactive zoom does not hold duplicate DIBs.
+        self.render_cache = None;
+        let dib = fast_scale_premultiplied_dib(&composed, key.width, key.height, key.penetrate)?;
+        self.info.bounds.width = f64::from(key.width);
+        self.info.bounds.height = f64::from(key.height);
+        let opacity = self.effective_opacity();
+        self.present_static_dib(hwnd, &dib, opacity)?;
+        self.preview_cache = Some(PinPreviewCache { content, key, dib });
+        self.position_toolbar()?;
+        if !self.toolbar.is_invalid() && unsafe { IsWindowVisible(self.toolbar).as_bool() } {
+            self.draw_toolbar()?;
+        }
+        unsafe {
+            SetTimer(Some(hwnd), REFINE_TIMER_ID, REFINE_DELAY_MS, None);
+        }
+        Ok(())
+    }
+
+    fn start_background_refine(&mut self, hwnd: HWND) -> Result<()> {
+        if self.closing
+            || self.collapsed
+            || self.target.is_some()
+            || (!self.info.visible && self.temporary_visibility.depth.get() == 0)
+        {
+            return Ok(());
+        }
+        let Some(preview) = &self.preview_cache else {
+            return Ok(());
+        };
+        let key = self.current_render_key();
+        if preview.key != key || !self.content_matches(&preview.content) {
+            return self.draw(hwnd);
+        }
+        let (content, composed) = self.prepare_composed_image()?;
+        let job = RefineJob {
+            generation: self.refine_generation,
+            content,
+            key,
+            source: composed,
+        };
+        self.refine.enqueue(hwnd, job);
+        Ok(())
+    }
+
+    fn apply_ready_refine(&mut self, hwnd: HWND) -> Result<()> {
+        let Some(result) = self.refine.take_ready() else {
+            return Ok(());
+        };
+        if self.closing || self.collapsed || self.target.is_some() {
+            return Ok(());
+        }
+        let key = self.current_render_key();
+        if result.generation != self.refine_generation
+            || result.key != key
+            || !self.content_matches(&result.content)
+        {
+            return Ok(());
+        }
+        let dib = premultiplied_dib(&result.image)?;
+        let opacity = self.effective_opacity();
+        self.info.bounds.width = f64::from(result.image.width);
+        self.info.bounds.height = f64::from(result.image.height);
+        self.present_static_dib(hwnd, &dib, opacity)?;
+        self.preview_cache = None;
+        self.render_cache = Some(PinRenderCache {
+            editor: result.content.editor,
+            pending_tool: result.content.pending_tool,
+            pending_points: result.content.pending_points,
+            key: result.key,
+            image: result.image,
+            dib: Some(dib),
+        });
+        Ok(())
+    }
+
+    fn draw(&mut self, hwnd: HWND) -> Result<()> {
+        let (expanded_width, expanded_height) = self.expanded_display_size();
+        self.info.bounds.width = f64::from(expanded_width);
+        self.info.bounds.height = f64::from(expanded_height);
+        let opacity = self.effective_opacity();
+        if self.collapsed {
+            let bar = self.render_collapsed_bar()?;
+            let (width, height) = (bar.width, bar.height);
             if let Some(target) = &mut self.target {
-                SetLayeredWindowAttributes(hwnd, COLORREF(0), (opacity * 255.0) as u8, LWA_ALPHA)?;
-                target.draw(image)?;
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        None,
+                        self.info.bounds.x as i32,
+                        self.info.bounds.y as i32,
+                        width as i32,
+                        height as i32,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    )?;
+                    SetLayeredWindowAttributes(
+                        hwnd,
+                        COLORREF(0),
+                        (opacity * 255.0) as u8,
+                        LWA_ALPHA,
+                    )?;
+                }
+                target.draw(&bar)?;
             } else {
-                let dib = cache.dib.as_ref().expect("static pin bitmap");
-                let pos = POINT {
-                    x: self.info.bounds.x as i32,
-                    y: self.info.bounds.y as i32,
-                };
-                let size = SIZE {
-                    cx: width as i32,
-                    cy: height as i32,
-                };
-                let origin = POINT::default();
-                let blend = BLENDFUNCTION {
-                    BlendOp: AC_SRC_OVER as u8,
-                    BlendFlags: 0,
-                    SourceConstantAlpha: (opacity * 255.0) as u8,
-                    AlphaFormat: AC_SRC_ALPHA as u8,
-                };
-                UpdateLayeredWindow(
+                let dib = premultiplied_dib(&bar)?;
+                self.present_static_dib(hwnd, &dib, opacity)?;
+            }
+            self.position_toolbar()?;
+            self.draw_toolbar()?;
+            return Ok(());
+        }
+        self.reposition_editor(hwnd);
+        self.prepare_render_cache()?;
+        let (width, height) = {
+            let cache = self
+                .render_cache
+                .as_ref()
+                .expect("prepared pin render cache");
+            (cache.image.width, cache.image.height)
+        };
+        self.info.bounds.width = width as f64;
+        self.info.bounds.height = height as f64;
+        if let Some(target) = &mut self.target {
+            unsafe {
+                SetWindowPos(
                     hwnd,
                     None,
-                    Some(&pos),
-                    Some(&size),
-                    Some(dib.dc),
-                    Some(&origin),
-                    COLORREF(0),
-                    Some(&blend),
-                    ULW_ALPHA,
+                    self.info.bounds.x as i32,
+                    self.info.bounds.y as i32,
+                    width as i32,
+                    height as i32,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
                 )?;
+                SetLayeredWindowAttributes(hwnd, COLORREF(0), (opacity * 255.0) as u8, LWA_ALPHA)?;
             }
+            let image = Arc::clone(
+                &self
+                    .render_cache
+                    .as_ref()
+                    .expect("prepared pin render cache")
+                    .image,
+            );
+            target.draw(&image)?;
+        } else {
+            let dib = self
+                .render_cache
+                .as_ref()
+                .expect("prepared pin render cache")
+                .dib
+                .as_ref()
+                .expect("static pin bitmap");
+            self.present_static_dib(hwnd, dib, opacity)?;
         }
         self.position_toolbar()?;
         self.draw_toolbar()?;
@@ -2713,6 +3435,7 @@ impl PinState {
         self.toolbar_hover = None;
         self.toolbar_pressed = None;
         self.temporary_visibility.visible.set([false; 2]);
+        self.cancel_refine();
         unsafe {
             let _ = KillTimer(Some(self.host), 2);
             let _ = ShowWindow(self.toolbar, SW_HIDE);
@@ -2913,7 +3636,7 @@ impl PinState {
 
     fn sync_mark_style(&mut self, mark: &Mark) {
         if !self.mark_points.is_empty() {
-            self.render_cache = None;
+            self.invalidate_render_caches();
         }
         let tool = match &mark.kind {
             MarkKind::Rectangle { .. } | MarkKind::RoundedRectangle { .. } => "rectangle",
@@ -3701,6 +4424,15 @@ unsafe extern "system" fn pin_proc(
                         state.hide_toolbar_outside();
                     }
                 }
+                WM_TIMER if wparam.0 == REFINE_TIMER_ID => {
+                    let _ = KillTimer(Some(hwnd), REFINE_TIMER_ID);
+                    if !state.closing {
+                        state.start_background_refine(hwnd)?;
+                    }
+                }
+                REFINE_READY_MESSAGE => {
+                    state.apply_ready_refine(hwnd)?;
+                }
                 WM_RBUTTONUP => {
                     deferred_menu = state.build_menu(hwnd, false)?;
                 }
@@ -3775,7 +4507,7 @@ unsafe extern "system" fn pin_proc(
                         SetCapture(hwnd);
                     } else if !alt && !state.tool.is_empty() {
                         state.scene.clear_selection();
-                        state.render_cache = None;
+                        state.invalidate_render_caches();
                         state.mark_points = vec![point];
                         SetCapture(hwnd);
                     } else if !state.info.locked {
@@ -3986,13 +4718,13 @@ unsafe extern "system" fn pin_proc(
                     if GetKeyState(VK_CONTROL.0 as i32) < 0 {
                         state.info.opacity_pct =
                             (state.info.opacity_pct + delta * 5.0).clamp(5.0, 100.0);
-                        state.draw(hwnd)?;
+                        state.draw_opacity(hwnd)?;
                         state.queue_dirty_meta();
                     } else if !state.collapsed {
                         state.info.scale_pct =
                             (state.info.scale_pct * 1.1f64.powf(delta)).clamp(10.0, 800.0);
                         state.info.thumbnail = false;
-                        state.draw(hwnd)?;
+                        state.draw_interactive(hwnd)?;
                         state.queue_dirty_meta();
                     }
                 }
@@ -5859,6 +6591,473 @@ mod transform_tests {
         drop(guard);
         assert!(!unsafe { IsWindow(Some(hwnd)).as_bool() });
         assert!(!unsafe { IsWindow(Some(toolbar)).as_bool() });
+        drop(manager);
+        std::fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod interactive_scale_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn synthetic_alpha_image(width: u32, height: u32) -> CapturedImage {
+        CapturedImage {
+            width,
+            height,
+            pixels: (0..width * height)
+                .flat_map(|index| {
+                    let x = index % width;
+                    let y = index / width;
+                    let b = ((x * 7 + y * 3) % 251) as u8;
+                    let g = ((x * 5 + y * 11 + 19) % 251) as u8;
+                    let r = ((x * 13 + y * 2 + 41) % 251) as u8;
+                    let a = match (x + y) % 5 {
+                        0 => 0,
+                        1 => 64,
+                        2 => 128,
+                        3 => 200,
+                        _ => 255,
+                    };
+                    [b, g, r, a]
+                })
+                .collect(),
+        }
+    }
+
+    fn reference_transform(transform: PinTransform, image: &CapturedImage) -> CapturedImage {
+        let mut pixels =
+            image::RgbaImage::from_raw(image.width, image.height, image.pixels.clone()).unwrap();
+        if transform.flip_horizontal {
+            image::imageops::flip_horizontal_in_place(&mut pixels);
+        }
+        if transform.flip_vertical {
+            image::imageops::flip_vertical_in_place(&mut pixels);
+        }
+        pixels = match transform.quarter_turns % 4 {
+            1 => image::imageops::rotate90(&pixels),
+            2 => image::imageops::rotate180(&pixels),
+            3 => image::imageops::rotate270(&pixels),
+            _ => pixels,
+        };
+        if transform.grayscale || transform.invert {
+            for pixel in pixels.pixels_mut() {
+                if transform.grayscale {
+                    let luma = ((u32::from(pixel[0]) * 114
+                        + u32::from(pixel[1]) * 587
+                        + u32::from(pixel[2]) * 299
+                        + 500)
+                        / 1000) as u8;
+                    pixel.0[..3].fill(luma);
+                }
+                if transform.invert {
+                    for channel in &mut pixel.0[..3] {
+                        *channel = 255 - *channel;
+                    }
+                }
+            }
+        }
+        CapturedImage {
+            width: pixels.width(),
+            height: pixels.height(),
+            pixels: pixels.into_raw(),
+        }
+    }
+
+    fn reference_triangle_resize(
+        image: &CapturedImage,
+        width: u32,
+        height: u32,
+    ) -> Result<CapturedImage> {
+        let rgba = image::RgbaImage::from_raw(image.width, image.height, image.rgba())
+            .context("Pin image dimensions invalid")?;
+        let scaled =
+            image::imageops::resize(&rgba, width, height, image::imageops::FilterType::Triangle);
+        CapturedImage::from_rgba(width, height, scaled.into_raw())
+    }
+
+    fn send_wheel(hwnd: HWND, delta: i16, control: bool) {
+        unsafe {
+            let mut keyboard = [0u8; 256];
+            GetKeyboardState(&mut keyboard).unwrap();
+            let mut synthetic = [0u8; 256];
+            if control {
+                synthetic[usize::from(VK_CONTROL.0)] = 0x80;
+            }
+            SetKeyboardState(&synthetic).unwrap();
+            SendMessageW(
+                hwnd,
+                WM_MOUSEWHEEL,
+                Some(WPARAM(usize::from(delta as u16) << 16)),
+                Some(LPARAM(0)),
+            );
+            SetKeyboardState(&keyboard).unwrap();
+        }
+    }
+
+    fn wait_for_refine_ready(worker: &RefineWorker, timeout: Duration) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < timeout {
+            let ready = worker
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .ready
+                .is_some();
+            if ready {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    fn wait_for_worker_idle(worker: &RefineWorker, timeout: Duration) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < timeout {
+            let active = worker
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .active;
+            if !active {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    fn drain_posted_refine_messages(hwnd: HWND) {
+        unsafe {
+            let mut msg = MSG::default();
+            while PeekMessageW(
+                &mut msg,
+                Some(hwnd),
+                REFINE_READY_MESSAGE,
+                REFINE_READY_MESSAGE,
+                PM_REMOVE,
+            )
+            .as_bool()
+            {
+                let _ = DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    #[test]
+    fn optimized_transform_and_bgra_triangle_resize_match_reference_byte_for_byte() -> Result<()> {
+        let source = synthetic_alpha_image(73, 59);
+        for quarter_turns in 0..4 {
+            for flip_horizontal in [false, true] {
+                for flip_vertical in [false, true] {
+                    for grayscale in [false, true] {
+                        for invert in [false, true] {
+                            let transform = PinTransform {
+                                quarter_turns,
+                                flip_horizontal,
+                                flip_vertical,
+                                grayscale,
+                                invert,
+                            };
+                            let expected = reference_transform(transform, &source);
+                            let actual_ref = transform.apply_ref(&source)?;
+                            let actual_owned = transform.apply(source.clone())?;
+                            assert_eq!(
+                                (actual_ref.width, actual_ref.height),
+                                (expected.width, expected.height)
+                            );
+                            assert_eq!(actual_ref.pixels, expected.pixels);
+                            assert_eq!(actual_owned.pixels, expected.pixels);
+                        }
+                    }
+                }
+            }
+        }
+
+        let resize_src = synthetic_alpha_image(97, 61);
+        for (width, height) in [(49, 31), (151, 95), (33, 88), (1, 1), (97, 61)] {
+            let expected = reference_triangle_resize(&resize_src, width, height)?;
+            let actual = resize_triangle_bgra(&resize_src, width, height)?;
+            assert_eq!((actual.width, actual.height), (width, height));
+            assert_eq!(actual.pixels, expected.pixels);
+        }
+
+        let solid = CapturedImage {
+            width: 32,
+            height: 24,
+            pixels: [100, 150, 200, 128].repeat(32 * 24),
+        };
+        let mut preview = vec![0u8; 20 * 15 * 4];
+        fill_fast_preview_premultiplied_bgra(&solid, 20, 15, true, &mut preview);
+        for (index, pixel) in preview.as_chunks::<4>().0.iter().enumerate() {
+            let (x, y) = (index % 20, index / 20);
+            let edge = x < 3 || y < 3 || x + 3 >= 20 || y + 3 >= 15;
+            assert_eq!(
+                *pixel,
+                if edge {
+                    [0, 130, 255, 255]
+                } else {
+                    [50, 75, 100, 128]
+                }
+            );
+        }
+
+        let transparent = CapturedImage {
+            width: 16,
+            height: 16,
+            pixels: [200, 100, 50, 0].repeat(16 * 16),
+        };
+        let mut transparent_out = vec![255u8; 10 * 10 * 4];
+        fill_fast_preview_premultiplied_bgra(&transparent, 10, 10, false, &mut transparent_out);
+        assert!(transparent_out.iter().all(|&byte| byte == 0));
+        Ok(())
+    }
+
+    #[test]
+    fn wheel_zoom_uses_preview_reuses_composed_cache_and_refines_to_exact_triangle() -> Result<()> {
+        let _desktop = NATIVE_WINDOW_TEST_LOCK.lock().unwrap();
+        let directory =
+            std::env::temp_dir().join(format!("orbment-pin-zoom-{:?}", unsafe { CoCreateGuid()? }));
+        let mut manager = PinManager::new(&directory, Rc::new(D2dContext::new()?))?;
+        let image = synthetic_alpha_image(640, 480);
+        let id = manager.image_pin(image, Point { x: 40., y: 40. })?;
+        let mut scene = Scene::default();
+        scene.add(
+            MarkKind::Rectangle {
+                bounds: ui_rect(40., 40., 220., 160.),
+            },
+            MarkStyle {
+                argb: 0xff22aa66,
+                fill: true,
+                ..Default::default()
+            },
+        );
+        manager.set_scene(&id, scene)?;
+        let expected_full = manager.image(&id)?;
+        let expected_ocr = manager.ocr_image(&id)?;
+        let hwnd = manager.pins[&id].hwnd;
+
+        send_wheel(hwnd, -120, false);
+        let (composed_ptr, gen1, first_size) = {
+            let state = manager.pins[&id].state.borrow();
+            assert!(state.preview_cache.is_some());
+            assert!(state.render_cache.is_none());
+            let composed = state.composed_cache.as_ref().unwrap();
+            (
+                composed.image.pixels.as_ptr(),
+                state.refine_generation,
+                state.expanded_display_size(),
+            )
+        };
+        let mut rect = RECT::default();
+        unsafe { GetWindowRect(hwnd, &mut rect)? };
+        assert_eq!(
+            (
+                (rect.right - rect.left) as u32,
+                (rect.bottom - rect.top) as u32
+            ),
+            first_size
+        );
+        assert_eq!(manager.image(&id)?.pixels, expected_full.pixels);
+        assert_eq!(manager.ocr_image(&id)?.pixels, expected_ocr.pixels);
+
+        send_wheel(hwnd, -120, false);
+        let (gen2, second_size) = {
+            let state = manager.pins[&id].state.borrow();
+            assert!(state.preview_cache.is_some());
+            assert_eq!(
+                state.composed_cache.as_ref().unwrap().image.pixels.as_ptr(),
+                composed_ptr
+            );
+            assert!(state.refine_generation > gen1);
+            (state.refine_generation, state.expanded_display_size())
+        };
+        assert_ne!(second_size, first_size);
+
+        manager.pins[&id].state.borrow_mut().info.opacity_pct = 80.;
+        send_wheel(hwnd, -120, true);
+        {
+            let state = manager.pins[&id].state.borrow();
+            assert_eq!(state.info.opacity_pct, 75.);
+            assert!(state.preview_cache.is_some());
+            assert_eq!(state.refine_generation, gen2);
+        }
+
+        let worker = manager.pins[&id].state.borrow().refine.clone();
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_TIMER,
+                Some(WPARAM(REFINE_TIMER_ID)),
+                Some(LPARAM(0)),
+            );
+        }
+        assert!(wait_for_refine_ready(&worker, Duration::from_secs(5)));
+        drain_posted_refine_messages(hwnd);
+        unsafe {
+            SendMessageW(hwnd, REFINE_READY_MESSAGE, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+
+        let expected_refined = {
+            let state = manager.pins[&id].state.borrow();
+            let composed = state.composed_cache.as_ref().unwrap().image.as_ref();
+            reference_triangle_resize(composed, second_size.0, second_size.1)?
+        };
+        {
+            let state = manager.pins[&id].state.borrow();
+            assert!(state.preview_cache.is_none());
+            let cache = state.render_cache.as_ref().unwrap();
+            assert_eq!((cache.image.width, cache.image.height), second_size);
+            assert_eq!(cache.image.pixels, expected_refined.pixels);
+        }
+        assert!(wait_for_worker_idle(&worker, Duration::from_secs(5)));
+        assert_eq!(manager.image(&id)?.pixels, expected_full.pixels);
+
+        drop(manager);
+        std::fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn stale_refinement_does_not_overwrite_newer_transform_and_lifecycle_never_sticks_blurry()
+    -> Result<()> {
+        let _desktop = NATIVE_WINDOW_TEST_LOCK.lock().unwrap();
+        let directory = std::env::temp_dir().join(format!("orbment-pin-stale-{:?}", unsafe {
+            CoCreateGuid()?
+        }));
+        let mut manager = PinManager::new(&directory, Rc::new(D2dContext::new()?))?;
+        let id = manager.image_pin(synthetic_alpha_image(640, 480), Point { x: 50., y: 50. })?;
+        let hwnd = manager.pins[&id].hwnd;
+
+        send_wheel(hwnd, -120, false);
+        let (stale_gen, stale_content, stale_key) = {
+            let state = manager.pins[&id].state.borrow();
+            let preview = state.preview_cache.as_ref().unwrap();
+            (
+                state.refine_generation,
+                preview.content.clone(),
+                preview.key.clone(),
+            )
+        };
+
+        manager.pins[&id]
+            .state
+            .borrow_mut()
+            .change_transform(TransformAction::RotateRight)?;
+        let rotated_size = {
+            let state = manager.pins[&id].state.borrow();
+            assert!(state.preview_cache.is_some());
+            assert!(state.refine_generation > stale_gen);
+            let size = state.expanded_display_size();
+            assert!(size.1 > size.0);
+            size
+        };
+
+        let worker = manager.pins[&id].state.borrow().refine.clone();
+        {
+            let mut guard = worker
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.ready = Some(RefineResult {
+                generation: stale_gen,
+                content: stale_content,
+                key: stale_key,
+                image: Arc::new(CapturedImage {
+                    width: 4,
+                    height: 4,
+                    pixels: vec![0; 4 * 4 * 4],
+                }),
+            });
+        }
+        unsafe {
+            SendMessageW(hwnd, REFINE_READY_MESSAGE, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+        {
+            let state = manager.pins[&id].state.borrow();
+            assert!(state.render_cache.is_none());
+            assert!(state.preview_cache.is_some());
+            assert_eq!(state.expanded_display_size(), rotated_size);
+        }
+
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_TIMER,
+                Some(WPARAM(REFINE_TIMER_ID)),
+                Some(LPARAM(0)),
+            );
+        }
+        assert!(wait_for_refine_ready(&worker, Duration::from_secs(5)));
+        drain_posted_refine_messages(hwnd);
+        unsafe {
+            SendMessageW(hwnd, REFINE_READY_MESSAGE, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+        let expected_rotated = {
+            let state = manager.pins[&id].state.borrow();
+            let composed = state.composed_cache.as_ref().unwrap().image.as_ref();
+            reference_triangle_resize(composed, rotated_size.0, rotated_size.1)?
+        };
+        {
+            let state = manager.pins[&id].state.borrow();
+            assert!(state.preview_cache.is_none());
+            let cache = state.render_cache.as_ref().unwrap();
+            assert_eq!((cache.image.width, cache.image.height), rotated_size);
+            assert_eq!(cache.image.pixels, expected_rotated.pixels);
+        }
+
+        // Collapsing and expanding from preview state must restore a crisp render.
+        send_wheel(hwnd, -120, false);
+        assert!(manager.pins[&id].state.borrow().preview_cache.is_some());
+        manager.pins[&id]
+            .state
+            .borrow_mut()
+            .set_collapsed(hwnd, true)?;
+        assert!(manager.pins[&id].state.borrow().preview_cache.is_none());
+        manager.pins[&id]
+            .state
+            .borrow_mut()
+            .set_collapsed(hwnd, false)?;
+        {
+            let state = manager.pins[&id].state.borrow();
+            assert!(state.preview_cache.is_none());
+            assert!(state.render_cache.is_some());
+        }
+
+        // Hiding and showing again from preview state must not leave a blurry preview behind.
+        send_wheel(hwnd, -120, false);
+        assert!(manager.pins[&id].state.borrow().preview_cache.is_some());
+        manager.pins[&id].state.borrow_mut().hide_self()?;
+        manager.set_visible(&id, true)?;
+        {
+            let state = manager.pins[&id].state.borrow();
+            assert!(state.preview_cache.is_none());
+            assert!(state.render_cache.is_some());
+        }
+
+        // Closing immediately while a background refinement is running must tear down cleanly.
+        send_wheel(hwnd, -120, false);
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_TIMER,
+                Some(WPARAM(REFINE_TIMER_ID)),
+                Some(LPARAM(0)),
+            );
+        }
+        manager.close(&id)?;
+        assert!(!unsafe { IsWindow(Some(hwnd)).as_bool() });
+        assert!(
+            worker
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .cancelled
+        );
+        assert!(wait_for_worker_idle(&worker, Duration::from_secs(5)));
+
         drop(manager);
         std::fs::remove_dir_all(directory)?;
         Ok(())

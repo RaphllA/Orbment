@@ -176,6 +176,7 @@ impl FileTools {
             lock_path: None,
             analysis_revision: None,
             analysis_config_dirty: false,
+            search_cache: SearchCache::default(),
         };
         self.thread = Some(
             std::thread::Builder::new()
@@ -456,6 +457,69 @@ impl OrbmentModule for FileToolsModule {
     }
 }
 
+const MAX_SEARCH_CACHE_ENTRIES: usize = 4;
+
+struct SearchCacheKey {
+    revision: u64,
+    query: String,
+    limit: usize,
+    included_drives: Vec<String>,
+    exclude_paths: Vec<String>,
+    history: HashMap<String, u64>,
+}
+
+struct SearchCacheEntry {
+    key: SearchCacheKey,
+    results: Vec<file_search::SearchResult>,
+}
+
+#[derive(Default)]
+struct SearchCache {
+    entries: Vec<SearchCacheEntry>,
+}
+
+impl SearchCache {
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn get(
+        &self,
+        revision: u64,
+        query: &str,
+        limit: usize,
+        config: &FileSearchConfig,
+        history: &HashMap<String, u64>,
+    ) -> Option<Vec<file_search::SearchResult>> {
+        self.entries
+            .iter()
+            .find(|entry| {
+                entry.key.revision == revision
+                    && entry.key.limit == limit
+                    && entry.key.query == query
+                    && entry.key.included_drives == config.included_drives
+                    && entry.key.exclude_paths == config.exclude_paths
+                    && entry.key.history == *history
+            })
+            .map(|entry| entry.results.clone())
+    }
+
+    fn insert(&mut self, key: SearchCacheKey, results: Vec<file_search::SearchResult>) {
+        self.entries.retain(|entry| {
+            entry.key.revision == key.revision
+                && !(entry.key.limit == key.limit
+                    && entry.key.query == key.query
+                    && entry.key.included_drives == key.included_drives
+                    && entry.key.exclude_paths == key.exclude_paths
+                    && entry.key.history == key.history)
+        });
+        if self.entries.len() >= MAX_SEARCH_CACHE_ENTRIES {
+            self.entries.remove(0);
+        }
+        self.entries.push(SearchCacheEntry { key, results });
+    }
+}
+
 struct Worker {
     engine: MftEngine,
     search: FileSearchConfig,
@@ -473,6 +537,7 @@ struct Worker {
     analysis_revision: Option<u64>,
     analysis_config_dirty: bool,
     lock_path: Option<PathBuf>,
+    search_cache: SearchCache,
 }
 
 impl Worker {
@@ -522,6 +587,9 @@ impl Worker {
                 && last_tick.elapsed() >= Duration::from_secs(1)
             {
                 let result = self.engine.tick().map_err(anyhow::Error::msg);
+                if self.engine.tree().is_none() {
+                    self.search_cache.clear();
+                }
                 self.publish_status(result.as_ref().err().map(|error| format!("{error:#}")));
                 if let Err(error) = result {
                     self.finish(Err(error));
@@ -568,6 +636,7 @@ impl Worker {
                     self.disk = disk;
                     self.search_open &= self.search.enabled;
                     self.disk_open &= self.disk.enabled;
+                    self.search_cache.clear();
                     self.engine.configure(self.search.clone());
                     let result = self.sync_refs();
                     self.publish_status(result.as_ref().err().map(|error| format!("{error:#}")));
@@ -679,15 +748,13 @@ impl Worker {
         self.queue.lock().unwrap().search_events != 0
     }
 
-    fn search_builtin<T>(
+    fn search_builtin_cached(
         &mut self,
         database: &rusqlite::Connection,
-        query: impl FnOnce(
-            &orbment_analyzer::mft_engine::MftTree,
-            &FileSearchConfig,
-            &HashMap<String, u64>,
-        ) -> std::result::Result<T, String>,
-    ) -> Result<T> {
+        query: &str,
+        limit: usize,
+        cancellable: bool,
+    ) -> Result<Option<Vec<file_search::SearchResult>>> {
         let mut statement =
             database.prepare("SELECT full_path, run_count FROM file_run_history")?;
         let history = statement
@@ -696,9 +763,56 @@ impl Worker {
             })?
             .collect::<rusqlite::Result<HashMap<_, _>>>()?;
         let config = self.search.clone();
-        self.with_tree(None, false, |tree| {
-            query(tree, &config, &history).map_err(anyhow::Error::msg)
-        })
+        let queue = self.queue.clone();
+        self.engine.acquire().map_err(anyhow::Error::msg)?;
+        let result = (|| {
+            self.engine.ensure_search().map_err(anyhow::Error::msg)?;
+            let revision = self.engine.revision();
+            if cancellable && queue.lock().unwrap().search_events != 0 {
+                return Ok(None);
+            }
+            if let Some(cached) = self
+                .search_cache
+                .get(revision, query, limit, &config, &history)
+            {
+                return Ok(Some(cached));
+            }
+            let tree = self
+                .engine
+                .tree()
+                .context(tr("file_tools.error.unavailable"))?;
+            let rows = if cancellable {
+                query_ui_builtin(tree, &config, query, limit, &history, &queue)
+                    .map_err(anyhow::Error::msg)?
+            } else {
+                Some(
+                    file_search::query_builtin(tree, &config, query, limit, &history)
+                        .map_err(anyhow::Error::msg)?,
+                )
+            };
+            if let Some(results) = &rows {
+                self.search_cache.insert(
+                    SearchCacheKey {
+                        revision,
+                        query: query.to_owned(),
+                        limit,
+                        included_drives: config.included_drives.clone(),
+                        exclude_paths: config.exclude_paths.clone(),
+                        history,
+                    },
+                    results.clone(),
+                );
+            }
+            Ok(rows)
+        })();
+        let release = self.engine.release().map_err(anyhow::Error::msg);
+        match result {
+            Ok(value) => {
+                release?;
+                Ok(value)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn search(
@@ -712,9 +826,9 @@ impl Worker {
             return file_search::query_everything(&self.search, query, limit)
                 .map_err(anyhow::Error::msg);
         }
-        self.search_builtin(database, |tree, config, history| {
-            file_search::query_builtin(tree, config, query, limit, history)
-        })
+        Ok(self
+            .search_builtin_cached(database, query, limit, false)?
+            .unwrap_or_default())
     }
 
     fn analyze(&mut self, target: &Path, filter: &str, refresh: bool) -> Result<()> {
@@ -832,10 +946,7 @@ impl Worker {
                 .map(Some)
                 .map_err(anyhow::Error::msg)
         } else {
-            let queue = self.queue.clone();
-            self.search_builtin(database, |tree, config, history| {
-                query_ui_builtin(tree, config, &query, 100, history, &queue)
-            })
+            self.search_builtin_cached(database, &query, 100, true)
         };
         self.publish_ui_search(query, results)
     }
@@ -849,6 +960,7 @@ impl Worker {
             }
             FileToolsAction::SearchClosed => {
                 self.search_open = false;
+                self.search_cache.clear();
                 self.sync_refs()?;
             }
             FileToolsAction::DiskOpened => {
@@ -911,6 +1023,7 @@ impl Worker {
                 let path = checked_path(&path)?;
                 shell_open(&path)?;
                 database.execute("INSERT INTO file_run_history(full_path,run_count,last_run_date) VALUES(?1,1,strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(full_path) DO UPDATE SET run_count=run_count+1,last_run_date=excluded.last_run_date", [path.to_string_lossy().as_ref()])?;
+                self.search_cache.clear();
             }
             FileToolsAction::Explorer { path } => {
                 let path = checked_path(&path)?;
@@ -1276,6 +1389,7 @@ mod tests {
             analysis_revision: Some(u64::MAX),
             analysis_config_dirty: false,
             lock_path: None,
+            search_cache: SearchCache::default(),
         }
     }
 
@@ -1626,5 +1740,68 @@ mod tests {
         }
         assert!(tools.shutdown().is_err());
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn search_cache_hits_on_matching_revision_and_invalidates_reliably() {
+        let mut cache = SearchCache::default();
+        let config = FileSearchConfig {
+            included_drives: vec!["C:".into()],
+            exclude_paths: vec![r"C:\Windows".into()],
+            ..Default::default()
+        };
+        let history = HashMap::from([(r"C:\a.rs".to_string(), 2)]);
+        let sample = vec![file_search::SearchResult {
+            path: r"C:\a.rs".into(),
+            name: "a.rs".into(),
+            logical_size: 12,
+            allocated_size: 4096,
+            is_directory: false,
+            score: 20_000,
+        }];
+        cache.insert(
+            SearchCacheKey {
+                revision: 7,
+                query: String::new(),
+                limit: 100,
+                included_drives: config.included_drives.clone(),
+                exclude_paths: config.exclude_paths.clone(),
+                history: history.clone(),
+            },
+            sample.clone(),
+        );
+        assert_eq!(
+            cache.get(7, "", 100, &config, &history).unwrap().len(),
+            sample.len()
+        );
+        // Any change in revision, query, limit, scope or history must miss.
+        assert!(cache.get(8, "", 100, &config, &history).is_none());
+        assert!(cache.get(7, "orbment", 100, &config, &history).is_none());
+        assert!(cache.get(7, "", 20, &config, &history).is_none());
+        let mut other_scope = config.clone();
+        other_scope.exclude_paths.push(r"C:\Temp".into());
+        assert!(cache.get(7, "", 100, &other_scope, &history).is_none());
+        let mut other_history = history.clone();
+        other_history.insert(r"C:\b.rs".into(), 1);
+        assert!(cache.get(7, "", 100, &config, &other_history).is_none());
+
+        // Inserting a newer revision evicts stale-revision entries, and size stays bounded.
+        for i in 0..MAX_SEARCH_CACHE_ENTRIES + 2 {
+            cache.insert(
+                SearchCacheKey {
+                    revision: 8,
+                    query: format!("q{i}"),
+                    limit: 100,
+                    included_drives: config.included_drives.clone(),
+                    exclude_paths: config.exclude_paths.clone(),
+                    history: history.clone(),
+                },
+                sample.clone(),
+            );
+        }
+        assert_eq!(cache.entries.len(), MAX_SEARCH_CACHE_ENTRIES);
+        assert!(cache.entries.iter().all(|entry| entry.key.revision == 8));
+        cache.clear();
+        assert!(cache.entries.is_empty());
     }
 }

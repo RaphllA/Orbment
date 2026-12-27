@@ -6,7 +6,8 @@ use anyhow::{Context, Result, ensure};
 use orbment_core::ocr::OcrResult;
 use serde::{Deserialize, Serialize};
 use tiny_skia::{
-    FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform,
+    FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapMut, PixmapPaint, Stroke,
+    Transform,
 };
 use windows::{
     Win32::{
@@ -116,6 +117,20 @@ pub struct Mark {
 }
 
 impl Mark {
+    pub(crate) fn supports_incremental_preview(&self) -> bool {
+        matches!(
+            self.kind,
+            MarkKind::Rectangle { .. }
+                | MarkKind::RoundedRectangle { .. }
+                | MarkKind::Ellipse { .. }
+                | MarkKind::Brush { .. }
+                | MarkKind::Arrow { .. }
+                | MarkKind::Polyline { .. }
+                | MarkKind::Text { .. }
+                | MarkKind::Mosaic { .. }
+        )
+    }
+
     pub fn points(&self) -> Option<&[Point]> {
         match &self.kind {
             MarkKind::Arrow { points, .. }
@@ -690,6 +705,56 @@ impl Scene {
     ) -> Result<CapturedImage> {
         self.render_scene(image, editor, None, self.selected)
     }
+    /// Desktop captures are opaque, so marks can be painted directly in the
+    /// native BGRA layout. Preserve the order of earlier annotation layers.
+    pub(crate) fn render_opaque(
+        marks: &[Mark],
+        image: CapturedImage,
+        selected: Option<u64>,
+    ) -> Result<CapturedImage> {
+        Self::render_opaque_scene(marks, image, None, None, selected)
+    }
+
+    pub(crate) fn render_opaque_scene(
+        marks: &[Mark],
+        mut image: CapturedImage,
+        editor: Option<&ArrowCommentEditor>,
+        pending: Option<&Mark>,
+        selected: Option<u64>,
+    ) -> Result<CapturedImage> {
+        image.validate()?;
+        if marks.is_empty() && pending.is_none() && selected.is_none() {
+            return Ok(image);
+        }
+        let clip_size = (image.width, image.height);
+        let original = marks
+            .iter()
+            .chain(pending)
+            .any(|m| matches!(m.kind, MarkKind::Eraser { .. }))
+            .then(|| image.pixels.clone());
+        let mut canvas = PixmapMut::from_bytes(&mut image.pixels, image.width, image.height)
+            .context("Invalid opaque BGRA scene buffer")?;
+        let mut selection = None;
+        for mark in marks.iter().chain(pending) {
+            let mark = resolve_mark(mark, editor);
+            draw_mark(
+                &mut canvas,
+                original.as_deref(),
+                &mark,
+                clip_size,
+                None,
+                true,
+            )?;
+            if selected == Some(mark.id) {
+                selection = Some(mark);
+            }
+        }
+        if let Some(mark) = selection {
+            draw_selection_on(&mut canvas, &mark, true);
+        }
+        Ok(image)
+    }
+
     pub(crate) fn render_scene(
         &self,
         image: &CapturedImage,
@@ -697,15 +762,38 @@ impl Scene {
         pending: Option<&Mark>,
         selected: Option<u64>,
     ) -> Result<CapturedImage> {
+        Self::render_marks(&self.marks, image, editor, pending, selected)
+    }
+
+    fn render_marks(
+        marks: &[Mark],
+        image: &CapturedImage,
+        editor: Option<&ArrowCommentEditor>,
+        pending: Option<&Mark>,
+        selected: Option<u64>,
+    ) -> Result<CapturedImage> {
         image.validate()?;
-        if self.marks.is_empty() && pending.is_none() && selected.is_none() {
+        if marks.is_empty() && pending.is_none() && selected.is_none() {
             return Ok(image.clone());
+        }
+        if image.pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 255) {
+            return Self::render_opaque_scene(marks, image.clone(), editor, pending, selected);
         }
         let mut rgba = image.pixels.clone();
         for pixel in rgba.as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
-            for c in 0..3 {
-                pixel[c] = ((pixel[c] as u32 * pixel[3] as u32 + 127) / 255) as u8;
+            let alpha = pixel[3];
+            if alpha == 255 {
+                continue;
+            }
+            if alpha == 0 {
+                pixel[0] = 0;
+                pixel[1] = 0;
+                pixel[2] = 0;
+                continue;
+            }
+            for channel in &mut pixel[..3] {
+                *channel = ((*channel as u32 * alpha as u32 + 127) / 255) as u8;
             }
         }
         let mut canvas = Pixmap::from_vec(
@@ -714,45 +802,38 @@ impl Scene {
                 .context("Invalid scene dimensions")?,
         )
         .context("Cannot allocate scene")?;
-        let marks = self.marks.iter().chain(pending);
+        let clip_size = (image.width, image.height);
+        let marks = marks.iter().chain(pending);
         let original = marks
             .clone()
             .any(|m| matches!(m.kind, MarkKind::Eraser { .. }))
-            .then(|| canvas.clone());
+            .then(|| canvas.data().to_vec());
         let mut selection = None;
         for mark in marks {
-            let preview = editor
-                .filter(|editor| editor.mark_id == mark.id)
-                .map(|editor| {
-                    let mut mark = mark.clone();
-                    let preview = editor.preview();
-                    match &mut mark.kind {
-                        MarkKind::Arrow { comment, .. } | MarkKind::Polyline { comment, .. } => {
-                            *comment = Some(preview)
-                        }
-                        MarkKind::Text { text, .. } | MarkKind::Watermark { text, .. } => {
-                            *text = preview.text;
-                            mark.style.font = preview.font;
-                        }
-                        _ => {}
-                    }
-                    mark
-                });
-            let mark = preview.map_or(std::borrow::Cow::Borrowed(mark), std::borrow::Cow::Owned);
-            draw_mark(&mut canvas, original.as_ref(), &mark)?;
+            let mark = resolve_mark(mark, editor);
+            draw_mark(
+                &mut canvas.as_mut(),
+                original.as_deref(),
+                &mark,
+                clip_size,
+                None,
+                false,
+            )?;
             if selected == Some(mark.id) {
                 selection = Some(mark);
             }
         }
         if let Some(mark) = selection {
-            draw_selection(&mut canvas, &mark);
+            draw_selection_on(&mut canvas.as_mut(), &mark, false);
         }
         let mut pixels = canvas.take();
         for pixel in pixels.as_chunks_mut::<4>().0 {
-            if pixel[3] > 0 {
-                for c in 0..3 {
-                    pixel[c] = ((pixel[c] as u32 * 255 + pixel[3] as u32 / 2) / pixel[3] as u32)
-                        .min(255) as u8;
+            let alpha = pixel[3];
+            if alpha != 255 && alpha != 0 {
+                let a = alpha as u32;
+                let half = a / 2;
+                for channel in &mut pixel[..3] {
+                    *channel = ((*channel as u32 * 255 + half) / a).min(255) as u8;
                 }
             }
             pixel.swap(0, 2);
@@ -763,6 +844,91 @@ impl Scene {
             pixels,
         })
     }
+}
+
+pub(crate) fn resolve_mark<'a>(
+    mark: &'a Mark,
+    editor: Option<&ArrowCommentEditor>,
+) -> std::borrow::Cow<'a, Mark> {
+    editor
+        .filter(|editor| editor.mark_id == mark.id)
+        .map(|editor| {
+            let mut mark = mark.clone();
+            let preview = editor.preview();
+            match &mut mark.kind {
+                MarkKind::Arrow { comment, .. } | MarkKind::Polyline { comment, .. } => {
+                    *comment = Some(preview)
+                }
+                MarkKind::Text { text, .. } | MarkKind::Watermark { text, .. } => {
+                    *text = preview.text;
+                    mark.style.font = preview.font;
+                }
+                _ => {}
+            }
+            mark
+        })
+        .map_or(std::borrow::Cow::Borrowed(mark), std::borrow::Cow::Owned)
+}
+
+pub(crate) fn arrow_head_points(points: &[Point], width: f64) -> Option<[Point; 3]> {
+    let pair = points
+        .windows(2)
+        .rev()
+        .find(|p| distance(p[0], p[1]) > 0.01)?;
+    let angle = (pair[1].y - pair[0].y).atan2(pair[1].x - pair[0].x);
+    let length = (width * 4.0).max(10.0);
+    let end = pair[1];
+    let left = Point {
+        x: end.x - length * (angle - 0.5).cos(),
+        y: end.y - length * (angle - 0.5).sin(),
+    };
+    let right = Point {
+        x: end.x - length * (angle + 0.5).cos(),
+        y: end.y - length * (angle + 0.5).sin(),
+    };
+    Some([left, end, right])
+}
+
+pub(crate) fn mark_label_bgra(mark: &Mark) -> Result<Option<Pixmap>> {
+    match &mark.kind {
+        MarkKind::Text { text, .. } => Ok(Some(text_bitmap(
+            text,
+            &mark.style.font,
+            mark.style.argb,
+            true,
+        )?)),
+        MarkKind::Arrow {
+            comment: Some(comment),
+            ..
+        }
+        | MarkKind::Polyline {
+            comment: Some(comment),
+            ..
+        } if !comment.text.is_empty() => Ok(Some(text_bitmap(
+            &comment.text,
+            &comment.font,
+            mark.style.argb,
+            true,
+        )?)),
+        _ => Ok(None),
+    }
+}
+
+pub(crate) fn draw_mark_preview_bgra(
+    image: &mut CapturedImage,
+    clip_size: (u32, u32),
+    mark: &Mark,
+    label: Option<&Pixmap>,
+    selected: bool,
+) -> Result<()> {
+    debug_assert!(mark.supports_incremental_preview());
+    let mut canvas = PixmapMut::from_bytes(&mut image.pixels, image.width, image.height)
+        .context("Cannot wrap BGRA preview buffer")?;
+    draw_mark(&mut canvas, None, mark, clip_size, label, true)?;
+    if selected {
+        draw_selection_on(&mut canvas, mark, true);
+    }
+    Ok(())
 }
 
 fn resized_bounds(bounds: Rect, handle: usize, point: Point) -> Rect {
@@ -844,8 +1010,9 @@ fn rounded_path(bounds: Rect, radius: f64) -> Option<tiny_skia::Path> {
     path.finish()
 }
 
-fn draw_selection(canvas: &mut Pixmap, mark: &Mark) {
-    let blue = color_paint(0xff1677ff);
+fn draw_selection_on(canvas: &mut PixmapMut<'_>, mark: &Mark, swap_rb: bool) {
+    let blue = paint_for(0xff1677ff, swap_rb);
+    let white = paint_for(0xffffffff, swap_rb);
     let outline = Stroke {
         width: 1.0,
         dash: tiny_skia::StrokeDash::new(vec![4.0, 3.0], 0.0),
@@ -875,7 +1042,7 @@ fn draw_selection(canvas: &mut Pixmap, mark: &Mark) {
             let path = PathBuilder::from_rect(rect);
             canvas.fill_path(
                 &path,
-                &color_paint(0xffffffff),
+                &white,
                 FillRule::Winding,
                 Transform::identity(),
                 None,
@@ -885,40 +1052,48 @@ fn draw_selection(canvas: &mut Pixmap, mark: &Mark) {
     }
 }
 
-fn draw_mark(canvas: &mut Pixmap, original: Option<&Pixmap>, mark: &Mark) -> Result<()> {
-    let style = &mark.style;
-    let paint = color_paint(style.argb);
-    let stroke = Stroke {
-        width: style.width.max(0.1) as f32,
-        line_cap: LineCap::Round,
-        line_join: LineJoin::Round,
-        ..Default::default()
-    };
-    match &mark.kind {
-        MarkKind::Rectangle { bounds }
-        | MarkKind::RoundedRectangle { bounds, .. }
-        | MarkKind::Ellipse { bounds } => {
-            if let Some(rect) = skia_rect(*bounds) {
-                let path = match mark.kind {
-                    MarkKind::Ellipse { .. } => PathBuilder::from_oval(rect),
-                    MarkKind::RoundedRectangle { radius, .. } => rounded_path(*bounds, radius),
-                    _ => Some(PathBuilder::from_rect(rect)),
-                };
-                if let Some(path) = path {
-                    if style.fill {
-                        canvas.fill_path(
-                            &path,
-                            &paint,
-                            FillRule::Winding,
-                            Transform::identity(),
-                            None,
-                        );
-                    } else {
-                        canvas.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
-                    }
-                }
-            }
+fn draw_shape_mark(canvas: &mut PixmapMut<'_>, mark: &Mark, swap_rb: bool) {
+    let path = match mark.kind {
+        MarkKind::Rectangle { bounds } => skia_rect(bounds).map(PathBuilder::from_rect),
+        MarkKind::RoundedRectangle { bounds, radius } => {
+            skia_rect(bounds).and_then(|_| rounded_path(bounds, radius))
         }
+        MarkKind::Ellipse { bounds } => skia_rect(bounds).and_then(PathBuilder::from_oval),
+        _ => None,
+    };
+    let Some(path) = path else {
+        return;
+    };
+    let paint = paint_for(mark.style.argb, swap_rb);
+    if mark.style.fill {
+        canvas.fill_path(
+            &path,
+            &paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    } else {
+        let stroke = mark_stroke(&mark.style);
+        canvas.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+}
+
+fn draw_mark(
+    canvas: &mut PixmapMut<'_>,
+    original: Option<&[u8]>,
+    mark: &Mark,
+    clip_size: (u32, u32),
+    precomputed_label: Option<&Pixmap>,
+    swap_rb: bool,
+) -> Result<()> {
+    let style = &mark.style;
+    let paint = paint_for(style.argb, swap_rb);
+    let stroke = mark_stroke(style);
+    match &mark.kind {
+        MarkKind::Rectangle { .. }
+        | MarkKind::RoundedRectangle { .. }
+        | MarkKind::Ellipse { .. } => draw_shape_mark(canvas, mark, swap_rb),
         MarkKind::Spotlight {
             bounds,
             outside_argb,
@@ -926,8 +1101,8 @@ fn draw_mark(canvas: &mut Pixmap, original: Option<&Pixmap>, mark: &Mark) -> Res
             let whole = Rect {
                 x: 0.0,
                 y: 0.0,
-                width: canvas.width() as f64,
-                height: canvas.height() as f64,
+                width: clip_size.0 as f64,
+                height: clip_size.1 as f64,
             };
             let mut builder = PathBuilder::new();
             if let Some(rect) = skia_rect(whole) {
@@ -939,7 +1114,7 @@ fn draw_mark(canvas: &mut Pixmap, original: Option<&Pixmap>, mark: &Mark) -> Res
             if let Some(path) = builder.finish() {
                 canvas.fill_path(
                     &path,
-                    &color_paint(*outside_argb),
+                    &paint_for(*outside_argb, swap_rb),
                     FillRule::EvenOdd,
                     Transform::identity(),
                     None,
@@ -957,35 +1132,52 @@ fn draw_mark(canvas: &mut Pixmap, original: Option<&Pixmap>, mark: &Mark) -> Res
                 let original = original.context("Missing eraser source image")?;
                 let mut mask = Pixmap::new(canvas.width(), canvas.height())
                     .context("Cannot allocate eraser mask")?;
-                draw_path(&mut mask, points, &color_paint(0xffffffff), &stroke);
+                draw_path(
+                    &mut mask.as_mut(),
+                    points,
+                    &paint_for(0xffffffff, false),
+                    &stroke,
+                );
                 for ((dst, src), alpha) in canvas
                     .data_mut()
                     .as_chunks_mut::<4>()
                     .0
                     .iter_mut()
-                    .zip(original.data().as_chunks::<4>().0)
+                    .zip(original.as_chunks::<4>().0)
                     .zip(mask.data().as_chunks::<4>().0)
                 {
                     let a = alpha[3] as u32;
+                    if a == 0 {
+                        continue;
+                    }
+                    if a == 255 {
+                        dst.copy_from_slice(src);
+                        continue;
+                    }
                     for c in 0..4 {
                         dst[c] =
                             ((dst[c] as u32 * (255 - a) + src[c] as u32 * a + 127) / 255) as u8;
                     }
                 }
             } else {
-                draw_path(canvas, points, &color_paint(color), &stroke);
+                draw_path(canvas, points, &paint_for(color, swap_rb), &stroke);
             }
         }
         MarkKind::Arrow { points, comment } | MarkKind::Polyline { points, comment } => {
-            let label = comment
-                .as_ref()
-                .filter(|c| !c.text.is_empty())
-                .map(|c| text_bitmap(&c.text, &c.font, style.argb))
-                .transpose()?;
+            let owned_label = if precomputed_label.is_some() {
+                None
+            } else {
+                comment
+                    .as_ref()
+                    .filter(|c| !c.text.is_empty())
+                    .map(|c| text_bitmap(&c.text, &c.font, style.argb, swap_rb))
+                    .transpose()?
+            };
+            let label = precomputed_label.or(owned_label.as_ref());
             let pos = comment
                 .as_ref()
                 .and_then(|c| placement(points, c.orientation));
-            if let (Some(label), Some(pos)) = (&label, pos) {
+            if let (Some(label), Some(pos)) = (label, pos) {
                 // Cut the shaft only where it intersects the rotated label box.
                 for pair in points.windows(2) {
                     draw_gapped_segment(
@@ -1002,26 +1194,12 @@ fn draw_mark(canvas: &mut Pixmap, original: Option<&Pixmap>, mark: &Mark) -> Res
                 draw_path(canvas, points, &paint, &stroke);
             }
             if matches!(mark.kind, MarkKind::Arrow { .. })
-                && let Some(pair) = points
-                    .windows(2)
-                    .rev()
-                    .find(|p| distance(p[0], p[1]) > 0.01)
+                && let Some(head) = arrow_head_points(points, style.width)
             {
-                let angle = (pair[1].y - pair[0].y).atan2(pair[1].x - pair[0].x);
-                let length = (style.width * 4.0).max(10.0);
-                let end = pair[1];
-                let left = Point {
-                    x: end.x - length * (angle - 0.5).cos(),
-                    y: end.y - length * (angle - 0.5).sin(),
-                };
-                let right = Point {
-                    x: end.x - length * (angle + 0.5).cos(),
-                    y: end.y - length * (angle + 0.5).sin(),
-                };
-                draw_path(canvas, &[left, end, right], &paint, &stroke);
+                draw_path(canvas, &head, &paint, &stroke);
             }
             if let (Some(label), Some(pos)) = (label, pos) {
-                draw_label(canvas, &label, pos.center, pos.angle);
+                draw_label(canvas, label, pos.center, pos.angle);
             }
         }
         MarkKind::Magnifier {
@@ -1030,29 +1208,29 @@ fn draw_mark(canvas: &mut Pixmap, original: Option<&Pixmap>, mark: &Mark) -> Res
             zoom,
             source,
         } => {
-            let before = canvas.clone();
+            let before = canvas.data_mut().to_vec();
             let bounds = Rect {
                 x: center.x - radius,
                 y: center.y - radius,
                 width: radius * 2.0,
                 height: radius * 2.0,
             };
-            let (x0, y0, x1, y1) = pixel_bounds(bounds, canvas);
+            let (x0, y0, x1, y1) = pixel_bounds(bounds, clip_size.0, clip_size.1);
             let width = canvas.width() as usize;
+            let max_x = clip_size.0.saturating_sub(1) as f64;
+            let max_y = clip_size.1.saturating_sub(1) as f64;
             for y in y0..y1 {
                 for x in x0..x1 {
                     if (x as f64 - center.x).hypot(y as f64 - center.y) > *radius {
                         continue;
                     }
-                    let sx = (source.x + (x as f64 - center.x) / zoom.max(1.0))
-                        .clamp(0.0, before.width() as f64 - 1.0)
+                    let sx = (source.x + (x as f64 - center.x) / zoom.max(1.0)).clamp(0.0, max_x)
                         as usize;
-                    let sy = (source.y + (y as f64 - center.y) / zoom.max(1.0))
-                        .clamp(0.0, before.height() as f64 - 1.0)
+                    let sy = (source.y + (y as f64 - center.y) / zoom.max(1.0)).clamp(0.0, max_y)
                         as usize;
                     let src = (sy * width + sx) * 4;
                     let dst = (y * width + x) * 4;
-                    canvas.data_mut()[dst..dst + 4].copy_from_slice(&before.data()[src..src + 4]);
+                    canvas.data_mut()[dst..dst + 4].copy_from_slice(&before[src..src + 4]);
                 }
             }
             if let Some(rect) = skia_rect(bounds)
@@ -1066,10 +1244,17 @@ fn draw_mark(canvas: &mut Pixmap, original: Option<&Pixmap>, mark: &Mark) -> Res
             text,
             angle,
         } => {
-            let label = text_bitmap(text, &style.font, style.argb)?;
+            let owned_label;
+            let label = match precomputed_label {
+                Some(label) => label,
+                None => {
+                    owned_label = text_bitmap(text, &style.font, style.argb, swap_rb)?;
+                    &owned_label
+                }
+            };
             draw_label(
                 canvas,
-                &label,
+                label,
                 Point {
                     x: position.x + label.width() as f64 * 0.5,
                     y: position.y + label.height() as f64 * 0.5,
@@ -1083,18 +1268,18 @@ fn draw_mark(canvas: &mut Pixmap, original: Option<&Pixmap>, mark: &Mark) -> Res
             angle,
             spacing,
         } => {
-            let label = text_bitmap(text, &style.font, style.argb)?;
+            let label = text_bitmap(text, &style.font, style.argb, swap_rb)?;
             let step_x = label.width() as f64 + spacing.max(1.0);
             let step_y = label.height() as f64 + spacing.max(1.0);
             let mut layer = Pixmap::new(canvas.width(), canvas.height())
                 .context("Cannot allocate watermark")?;
-            let (x0, y0, x1, y1) = pixel_bounds(*bounds, canvas);
+            let (x0, y0, x1, y1) = pixel_bounds(*bounds, clip_size.0, clip_size.1);
             let mut y = y0 as f64;
             while y < y1 as f64 {
                 let mut x = x0 as f64;
                 while x < x1 as f64 {
                     draw_label(
-                        &mut layer,
+                        &mut layer.as_mut(),
                         &label,
                         Point {
                             x: x + label.width() as f64 * 0.5,
@@ -1135,7 +1320,7 @@ fn draw_mark(canvas: &mut Pixmap, original: Option<&Pixmap>, mark: &Mark) -> Res
             font.bold = true;
             draw_label(
                 canvas,
-                &text_bitmap(&number.to_string(), &font, 0xffffffff)?,
+                &text_bitmap(&number.to_string(), &font, 0xffffffff, swap_rb)?,
                 *center,
                 0.0,
             );
@@ -1144,34 +1329,49 @@ fn draw_mark(canvas: &mut Pixmap, original: Option<&Pixmap>, mark: &Mark) -> Res
             bounds,
             mode,
             strength,
-        } => mosaic(canvas, *bounds, *mode, *strength),
+        } => mosaic(canvas, *bounds, *mode, *strength, clip_size),
         MarkKind::AutoMosaic {
             regions,
             mode,
             strength,
         } => {
             for bounds in regions {
-                mosaic(canvas, *bounds, *mode, *strength);
+                mosaic(canvas, *bounds, *mode, *strength, clip_size);
             }
         }
     }
     Ok(())
 }
 
-fn color_paint(argb: u32) -> Paint<'static> {
-    let mut paint = Paint::default();
-    paint.set_color_rgba8(
+fn mark_stroke(style: &MarkStyle) -> Stroke {
+    Stroke {
+        width: style.width.max(0.1) as f32,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Default::default()
+    }
+}
+
+fn paint_for(argb: u32, swap_rb: bool) -> Paint<'static> {
+    let (r, g, b, a) = (
         (argb >> 16) as u8,
         (argb >> 8) as u8,
         argb as u8,
         (argb >> 24) as u8,
     );
+    let mut paint = Paint::default();
+    if swap_rb {
+        paint.set_color_rgba8(b, g, r, a);
+    } else {
+        paint.set_color_rgba8(r, g, b, a);
+    }
     paint
 }
+
 fn skia_rect(r: Rect) -> Option<tiny_skia::Rect> {
     tiny_skia::Rect::from_xywh(r.x as f32, r.y as f32, r.width as f32, r.height as f32)
 }
-fn draw_path(canvas: &mut Pixmap, points: &[Point], paint: &Paint<'_>, stroke: &Stroke) {
+fn draw_path(canvas: &mut PixmapMut<'_>, points: &[Point], paint: &Paint<'_>, stroke: &Stroke) {
     if let Some(first) = points.first() {
         if points.len() == 1 {
             if let Some(path) =
@@ -1192,7 +1392,7 @@ fn draw_path(canvas: &mut Pixmap, points: &[Point], paint: &Paint<'_>, stroke: &
     }
 }
 fn draw_gapped_segment(
-    canvas: &mut Pixmap,
+    canvas: &mut PixmapMut<'_>,
     a: Point,
     b: Point,
     placement: CommentPlacement,
@@ -1240,7 +1440,7 @@ fn draw_gapped_segment(
         draw_path(canvas, &[at(exit), b], paint, stroke);
     }
 }
-fn draw_label(canvas: &mut Pixmap, label: &Pixmap, center: Point, angle: f64) {
+fn draw_label(canvas: &mut PixmapMut<'_>, label: &Pixmap, center: Point, angle: f64) {
     let (sin, cos) = angle.sin_cos();
     let x = label.width() as f64 * 0.5;
     let y = label.height() as f64 * 0.5;
@@ -1275,6 +1475,7 @@ pub(crate) fn render_ui_text(text: &str, size_px: f64, bold: bool, argb: u32) ->
             ..Default::default()
         },
         argb,
+        false,
     )?;
     let (mut left, mut top, mut right, mut bottom) = (bitmap.width(), bitmap.height(), 0, 0);
     for (index, pixel) in bitmap.pixels().iter().enumerate() {
@@ -1300,7 +1501,7 @@ pub(crate) fn render_ui_text(text: &str, size_px: f64, bold: bool, argb: u32) ->
 
 /// GDI supplies system font fallback and shaping; the grayscale mask is composed
 /// into premultiplied pixels, so text never relies on GDI's undefined DIB alpha.
-fn text_bitmap(text: &str, style: &FontStyle, argb: u32) -> Result<Pixmap> {
+fn text_bitmap(text: &str, style: &FontStyle, argb: u32, swap_rb: bool) -> Result<Pixmap> {
     if text.is_empty() {
         return Pixmap::new(1, 1).context("Cannot allocate empty text bitmap");
     }
@@ -1400,12 +1601,18 @@ fn text_bitmap(text: &str, style: &FontStyle, argb: u32) -> Result<Pixmap> {
         GdiFlush().ok()?;
         let mut output = Pixmap::new(width, height).context("Cannot allocate text bitmap")?;
         if let Some(background) = style.background_argb {
-            output.fill(tiny_skia::Color::from_rgba8(
+            let (r, g, b, a) = (
                 (background >> 16) as u8,
                 (background >> 8) as u8,
                 background as u8,
                 (background >> 24) as u8,
-            ));
+            );
+            let color = if swap_rb {
+                tiny_skia::Color::from_rgba8(b, g, r, a)
+            } else {
+                tiny_skia::Color::from_rgba8(r, g, b, a)
+            };
+            output.fill(color);
         }
         let radius = (style.outline.clamp(0.0, 16.0) * 2.0).ceil() as i32;
         for y in 0..height as i32 {
@@ -1429,9 +1636,15 @@ fn text_bitmap(text: &str, style: &FontStyle, argb: u32) -> Result<Pixmap> {
                         &mut output.data_mut()[index..index + 4],
                         style.outline_argb,
                         coverage,
+                        swap_rb,
                     );
                 }
-                blend_color(&mut output.data_mut()[index..index + 4], argb, mask[index]);
+                blend_color(
+                    &mut output.data_mut()[index..index + 4],
+                    argb,
+                    mask[index],
+                    swap_rb,
+                );
             }
         }
         let mut downsampled =
@@ -1453,14 +1666,16 @@ fn text_bitmap(text: &str, style: &FontStyle, argb: u32) -> Result<Pixmap> {
         Ok(downsampled)
     }
 }
-fn blend_color(dst: &mut [u8], argb: u32, coverage: u8) {
+fn blend_color(dst: &mut [u8], argb: u32, coverage: u8, swap_rb: bool) {
     let alpha = (argb >> 24) * coverage as u32 / 255;
-    let source = [
-        (((argb >> 16) & 255) * alpha / 255) as u8,
-        (((argb >> 8) & 255) * alpha / 255) as u8,
-        ((argb & 255) * alpha / 255) as u8,
-        alpha as u8,
-    ];
+    let r = (((argb >> 16) & 255) * alpha / 255) as u8;
+    let g = (((argb >> 8) & 255) * alpha / 255) as u8;
+    let b = ((argb & 255) * alpha / 255) as u8;
+    let source = if swap_rb {
+        [b, g, r, alpha as u8]
+    } else {
+        [r, g, b, alpha as u8]
+    };
     composite(dst, &source);
 }
 fn composite(dst: &mut [u8], source: &[u8]) {
@@ -1469,20 +1684,22 @@ fn composite(dst: &mut [u8], source: &[u8]) {
         dst[c] = (source[c] as u32 + (dst[c] as u32 * inverse + 127) / 255).min(255) as u8;
     }
 }
-fn pixel_bounds(rect: Rect, canvas: &Pixmap) -> (usize, usize, usize, usize) {
+fn pixel_bounds(rect: Rect, width: u32, height: u32) -> (usize, usize, usize, usize) {
     (
-        rect.x.floor().clamp(0.0, canvas.width() as f64) as usize,
-        rect.y.floor().clamp(0.0, canvas.height() as f64) as usize,
-        (rect.x + rect.width)
-            .ceil()
-            .clamp(0.0, canvas.width() as f64) as usize,
-        (rect.y + rect.height)
-            .ceil()
-            .clamp(0.0, canvas.height() as f64) as usize,
+        rect.x.floor().clamp(0.0, width as f64) as usize,
+        rect.y.floor().clamp(0.0, height as f64) as usize,
+        (rect.x + rect.width).ceil().clamp(0.0, width as f64) as usize,
+        (rect.y + rect.height).ceil().clamp(0.0, height as f64) as usize,
     )
 }
-fn mosaic(canvas: &mut Pixmap, bounds: Rect, mode: MosaicMode, strength: f64) {
-    let (x0, y0, x1, y1) = pixel_bounds(bounds, canvas);
+fn mosaic(
+    canvas: &mut PixmapMut<'_>,
+    bounds: Rect,
+    mode: MosaicMode,
+    strength: f64,
+    clip_size: (u32, u32),
+) {
+    let (x0, y0, x1, y1) = pixel_bounds(bounds, clip_size.0, clip_size.1);
     if x1 <= x0 || y1 <= y0 {
         return;
     }
@@ -1490,25 +1707,24 @@ fn mosaic(canvas: &mut Pixmap, bounds: Rect, mode: MosaicMode, strength: f64) {
     match mode {
         MosaicMode::Pixel => {
             let size = strength.round().clamp(2.0, 256.0) as usize;
+            let pixels = canvas.data_mut().as_chunks_mut::<4>().0;
             for y in (y0..y1).step_by(size) {
                 for x in (x0..x1).step_by(size) {
                     let end_x = (x + size).min(x1);
                     let end_y = (y + size).min(y1);
-                    let mut sum = [0u64; 4];
+                    // One mean per block. Even a 256 x 256 block fits in u32.
+                    let mut sum = [0u32; 4];
                     for sy in y..end_y {
-                        for sx in x..end_x {
-                            for (c, sum) in sum.iter_mut().enumerate() {
-                                *sum += canvas.data()[(sy * stride + sx) * 4 + c] as u64;
+                        for pixel in &pixels[sy * stride + x..sy * stride + end_x] {
+                            for (channel, &value) in sum.iter_mut().zip(pixel) {
+                                *channel += u32::from(value);
                             }
                         }
                     }
-                    let count = ((end_x - x) * (end_y - y)) as u64;
+                    let count = ((end_x - x) * (end_y - y)) as u32;
+                    let color = sum.map(|value| (value / count) as u8);
                     for sy in y..end_y {
-                        for sx in x..end_x {
-                            for (c, sum) in sum.iter().enumerate() {
-                                canvas.data_mut()[(sy * stride + sx) * 4 + c] = (sum / count) as u8;
-                            }
-                        }
+                        pixels[sy * stride + x..sy * stride + end_x].fill(color);
                     }
                 }
             }
@@ -1523,33 +1739,36 @@ fn mosaic(canvas: &mut Pixmap, bounds: Rect, mode: MosaicMode, strength: f64) {
             for k in &mut kernel {
                 *k /= total;
             }
-            let source = canvas.data().to_vec();
             let width = x1 - x0;
             let height = y1 - y0;
             let mut temp = vec![[0.0f64; 4]; width * height];
+            let source = canvas.data_mut();
             for y in y0..y1 {
                 for x in x0..x1 {
                     for (offset, weight) in (-radius..=radius).zip(&kernel) {
                         let sx = (x as isize + offset).clamp(x0 as isize, x1 as isize - 1) as usize;
+                        let pixel = &source[(y * stride + sx) * 4..];
+                        let dst = &mut temp[(y - y0) * width + x - x0];
                         for c in 0..4 {
-                            temp[(y - y0) * width + x - x0][c] +=
-                                source[(y * stride + sx) * 4 + c] as f64 * weight;
+                            dst[c] += pixel[c] as f64 * weight;
                         }
                     }
                 }
             }
+            let data = canvas.data_mut();
             for y in y0..y1 {
                 for x in x0..x1 {
                     let mut value = [0.0f64; 4];
                     for (offset, weight) in (-radius..=radius).zip(&kernel) {
                         let sy = (y as isize + offset).clamp(y0 as isize, y1 as isize - 1) as usize;
+                        let src = &temp[(sy - y0) * width + x - x0];
                         for c in 0..4 {
-                            value[c] += temp[(sy - y0) * width + x - x0][c] * weight;
+                            value[c] += src[c] * weight;
                         }
                     }
+                    let dst = &mut data[(y * stride + x) * 4..];
                     for (c, value) in value.iter().enumerate() {
-                        canvas.data_mut()[(y * stride + x) * 4 + c] =
-                            value.round().clamp(0.0, 255.0) as u8;
+                        dst[c] = value.round().clamp(0.0, 255.0) as u8;
                     }
                 }
             }
@@ -1992,6 +2211,57 @@ mod editing_tests {
         );
         assert!(scene.undo());
         assert!(scene.marks().is_empty());
+        Ok(())
+    }
+}
+#[cfg(test)]
+mod bgra_preview_tests {
+    use super::*;
+
+    #[test]
+    fn native_rectangles_match_export_for_opaque_nonuniform_bgra() -> Result<()> {
+        let base = CapturedImage {
+            width: 48,
+            height: 40,
+            pixels: (0u32..48 * 40)
+                .flat_map(|i| [(i * 5) as u8, (i * 7) as u8, (i * 3 + 45) as u8, 255])
+                .collect(),
+        };
+        for fill in [false, true] {
+            let mut scene = Scene::default();
+            let bounds = Rect {
+                x: -2.,
+                y: 4.,
+                width: 43.,
+                height: 30.,
+            };
+            for kind in [
+                MarkKind::Rectangle { bounds },
+                MarkKind::RoundedRectangle {
+                    bounds: Rect {
+                        x: 13.,
+                        y: 18.,
+                        ..bounds
+                    },
+                    radius: 9.,
+                },
+            ] {
+                let id = scene.add(
+                    kind,
+                    MarkStyle {
+                        fill,
+                        argb: 0x9bdb3319,
+                        width: 3.5,
+                        ..Default::default()
+                    },
+                );
+                for selected in [None, Some(id)] {
+                    let expected = scene.render_scene(&base, None, None, selected)?;
+                    let actual = Scene::render_opaque(scene.marks(), base.clone(), selected)?;
+                    assert_eq!(actual.pixels, expected.pixels);
+                }
+            }
+        }
         Ok(())
     }
 }

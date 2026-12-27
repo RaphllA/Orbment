@@ -310,6 +310,7 @@ pub fn overlap_displacement(
 struct FrameFeatures {
     edges: Vec<u8>,
     samples: Vec<usize>,
+    max_edge: u8,
 }
 
 #[derive(Clone)]
@@ -371,18 +372,23 @@ impl GrayFrame {
 
     fn ensure_features(&mut self, length: usize, cross: usize) {
         if self.features.is_none() {
-            let edges = compute_edges(&self.pixels, length, cross);
+            let (edges, max_edge) = compute_edges(&self.pixels, length, cross);
             let samples = compute_samples(&edges, length, cross);
-            self.features = Some(FrameFeatures { edges, samples });
+            self.features = Some(FrameFeatures {
+                edges,
+                samples,
+                max_edge,
+            });
         }
     }
 }
 
-fn compute_edges(values: &[u8], length: usize, cross: usize) -> Vec<u8> {
+fn compute_edges(values: &[u8], length: usize, cross: usize) -> (Vec<u8>, u8) {
     let mut edges = vec![0u8; values.len()];
     if length == 0 || cross == 0 {
-        return edges;
+        return (edges, 0);
     }
+    let mut max_edge = 0u8;
     for along in 0..length {
         let row = along * cross;
         let up = along.saturating_sub(1) * cross;
@@ -393,56 +399,84 @@ fn compute_edges(values: &[u8], length: usize, cross: usize) -> Vec<u8> {
         let out_row = &mut edges[row..row + cross];
         if cross == 1 {
             let v = cur_row[0];
-            out_row[0] = v.abs_diff(up_row[0]).max(v.abs_diff(down_row[0]));
+            let e = v.abs_diff(up_row[0]).max(v.abs_diff(down_row[0]));
+            out_row[0] = e;
+            max_edge = max_edge.max(e);
             continue;
         }
         let v0 = cur_row[0];
-        out_row[0] = v0
+        let e0 = v0
             .abs_diff(up_row[0])
             .max(v0.abs_diff(down_row[0]))
             .max(v0.abs_diff(cur_row[1]));
-        for across in 1..cross - 1 {
-            let v = cur_row[across];
-            let g_v = v.abs_diff(up_row[across]).max(v.abs_diff(down_row[across]));
-            let g_h = v
-                .abs_diff(cur_row[across - 1])
-                .max(v.abs_diff(cur_row[across + 1]));
-            out_row[across] = g_v.max(g_h);
+        out_row[0] = e0;
+        let mut row_max = e0;
+        let mid = cross - 2;
+        let cur_mid = &cur_row[1..1 + mid];
+        let left_mid = &cur_row[..mid];
+        let right_mid = &cur_row[2..2 + mid];
+        let up_mid = &up_row[1..1 + mid];
+        let down_mid = &down_row[1..1 + mid];
+        let out_mid = &mut out_row[1..1 + mid];
+        for i in 0..mid {
+            let v = cur_mid[i];
+            let g_v = v.abs_diff(up_mid[i]).max(v.abs_diff(down_mid[i]));
+            let g_h = v.abs_diff(left_mid[i]).max(v.abs_diff(right_mid[i]));
+            let e = g_v.max(g_h);
+            out_mid[i] = e;
+            row_max = row_max.max(e);
         }
         let last = cross - 1;
         let vl = cur_row[last];
-        out_row[last] = vl
+        let el = vl
             .abs_diff(up_row[last])
             .max(vl.abs_diff(down_row[last]))
             .max(vl.abs_diff(cur_row[last - 1]));
+        out_row[last] = el;
+        max_edge = max_edge.max(row_max.max(el));
     }
-    edges
+    (edges, max_edge)
 }
 
 // Pick an edge in each sampling cell rather than a fixed grid pixel,
 // which can repeatedly land between text rows or on blank backgrounds.
 fn compute_samples(edges: &[u8], length: usize, cross: usize) -> Vec<usize> {
+    if length == 0 || cross == 0 {
+        return Vec::new();
+    }
     let along_step = (length / 96).max(1);
     let across_step = (cross / 96).max(1);
-    let mut samples = Vec::with_capacity(length.div_ceil(along_step) * cross.div_ceil(across_step));
+    let x_bins = cross.div_ceil(across_step);
+    let mut samples = Vec::with_capacity(length.div_ceil(along_step) * x_bins);
+    let mut best_indices = vec![0usize; x_bins];
+    let mut best_edges = vec![0u8; x_bins];
     for along in (0..length).step_by(along_step) {
         let y_end = (along + along_step).min(length);
-        for across in (0..cross).step_by(across_step) {
-            let x_end = (across + across_step).min(cross);
-            let mut best = along * cross + across;
-            let mut best_edge = edges[best];
-            for y in along..y_end {
-                let row_base = y * cross;
-                let row = &edges[row_base..row_base + cross];
-                for (x, &edge) in row.iter().enumerate().take(x_end).skip(across) {
+        let first_row = along * cross;
+        for bin in 0..x_bins {
+            let idx = first_row + bin * across_step;
+            best_indices[bin] = idx;
+            best_edges[bin] = edges[idx];
+        }
+        for y in along..y_end {
+            let row_base = y * cross;
+            let row = &edges[row_base..row_base + cross];
+            for bin in 0..x_bins {
+                let x0 = bin * across_step;
+                let x1 = (x0 + across_step).min(cross);
+                let mut best_edge = best_edges[bin];
+                let mut best_idx = best_indices[bin];
+                for (offset, &edge) in row[x0..x1].iter().enumerate() {
                     if edge > best_edge {
                         best_edge = edge;
-                        best = row_base + x;
+                        best_idx = row_base + x0 + offset;
                     }
                 }
+                best_edges[bin] = best_edge;
+                best_indices[bin] = best_idx;
             }
-            samples.push(best);
         }
+        samples.extend_from_slice(&best_indices);
     }
     samples.sort_unstable();
     samples
@@ -458,6 +492,7 @@ struct PreparedSample {
     is_dyn: u8,
     row_act: f64,
     col_act: f64,
+    max_weight: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -476,6 +511,22 @@ enum CoarseOutcome {
     LowCount,
     Flat,
     Scored { ratio: f32, count: u32 },
+}
+
+#[derive(Clone, Copy)]
+struct CoarseEval {
+    outcome: CoarseOutcome,
+    mismatches: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ExactOutcome {
+    /// Mathematically proven to exceed the active ratio bound (or be invalid).
+    Pruned,
+    /// Valid overlap below texture/count threshold.
+    Invalid,
+    /// Exact mismatch ratio.
+    Scored(f64),
 }
 
 fn build_prepared(
@@ -504,9 +555,301 @@ fn build_prepared(
             is_dyn: dynamic[sample],
             row_act: row_activity[along],
             col_act,
+            max_weight: 0.0,
         });
     }
     out
+}
+
+fn populate_weight_ub_prefix(
+    prepared: &mut [PreparedSample],
+    inv_cross: f64,
+    other_max_edge: u8,
+) -> Vec<f64> {
+    let mut prefix = Vec::with_capacity(prepared.len() + 1);
+    let mut total = 0.0;
+    prefix.push(0.0);
+    for s in prepared {
+        let max_edge_weight = 1.0 + f64::from(s.edge.max(other_max_edge)) * (1.0 / 16.0);
+        let ub = (s.row_act + inv_cross) * s.col_act * max_edge_weight;
+        s.max_weight = ub;
+        total += ub;
+        prefix.push(total);
+    }
+    prefix
+}
+
+struct ExactScorer<'a> {
+    previous: &'a [u8],
+    next: &'a [u8],
+    previous_edges: &'a [u8],
+    next_edges: &'a [u8],
+    dynamic: &'a [u8],
+    row_activity: &'a [f64],
+    prev_prepared: &'a [PreparedSample],
+    next_prepared: &'a [PreparedSample],
+    prev_row_starts: &'a [usize],
+    next_row_starts: &'a [usize],
+    inv_cross: f64,
+    length: i32,
+    cross: usize,
+    min_count: usize,
+}
+
+impl ExactScorer<'_> {
+    fn sample_ranges(&self, shift: i32) -> (usize, usize, usize, usize) {
+        let start = shift.max(0) as usize;
+        let stop = (self.length + shift.min(0)) as usize;
+        let n_start = (-shift).max(0) as usize;
+        let n_stop = (self.length - shift.max(0)) as usize;
+        (
+            self.prev_row_starts[start],
+            self.prev_row_starts[stop],
+            self.next_row_starts[n_start],
+            self.next_row_starts[n_stop],
+        )
+    }
+
+    fn weight_upper_bound(
+        &self,
+        shift: i32,
+        prev_ub_prefix: &[f64],
+        next_ub_prefix: &[f64],
+    ) -> f64 {
+        let (prev_lo, prev_hi, next_lo, next_hi) = self.sample_ranges(shift);
+        (prev_ub_prefix[prev_hi] - prev_ub_prefix[prev_lo])
+            + (next_ub_prefix[next_hi] - next_ub_prefix[next_lo])
+    }
+
+    fn score_unbounded(&self, shift: i32) -> Option<f64> {
+        let (prev_lo, prev_hi, next_lo, next_hi) = self.sample_ranges(shift);
+        let shift_offset = shift as isize * self.cross as isize;
+        let mut mismatches = 0.0;
+        let mut weight_sum = 0.0;
+        let mut sum = 0.0;
+        let mut squared = 0.0;
+        let mut count = 0usize;
+        for s in &self.prev_prepared[prev_lo..prev_hi] {
+            let n = (s.index as isize - shift_offset) as usize;
+            if s.is_dyn == 0 && self.dynamic[n] == 0 {
+                continue;
+            }
+            let shifted = (s.along - shift) as usize;
+            // One pixel of support admits doubled scanlines; the edge
+            // weight keeps sparse glyphs significant on flat backgrounds.
+            let row_weight = s.row_act.min(self.row_activity[shifted]) + self.inv_cross;
+            let edge_weight = 1.0 + f64::from(s.edge.max(self.next_edges[n])) * (1.0 / 16.0);
+            let weight = row_weight * s.col_act * edge_weight;
+            count += 1;
+            weight_sum += weight;
+            let value = f64::from(s.value);
+            sum += value * weight;
+            squared += value * value * weight;
+            if s.value.abs_diff(self.next[n]) > 10 {
+                mismatches += weight;
+            }
+        }
+        for s in &self.next_prepared[next_lo..next_hi] {
+            let p = (s.index as isize + shift_offset) as usize;
+            if self.dynamic[p] == 0 && s.is_dyn == 0 {
+                continue;
+            }
+            let along = (s.along + shift) as usize;
+            let row_weight = self.row_activity[along].min(s.row_act) + self.inv_cross;
+            let edge_weight = 1.0 + f64::from(self.previous_edges[p].max(s.edge)) * (1.0 / 16.0);
+            let weight = row_weight * s.col_act * edge_weight;
+            count += 1;
+            weight_sum += weight;
+            let p_val = self.previous[p];
+            let value = f64::from(p_val);
+            sum += value * weight;
+            squared += value * value * weight;
+            if p_val.abs_diff(s.value) > 10 {
+                mismatches += weight;
+            }
+        }
+        if count < self.min_count || weight_sum == 0.0 {
+            return None;
+        }
+        let mean = sum / weight_sum;
+        if squared / weight_sum - mean * mean < 9.0 {
+            return None;
+        }
+        Some(mismatches / weight_sum)
+    }
+
+    fn score_bounded(
+        &self,
+        shift: i32,
+        max_ratio: f64,
+        prev_ub_prefix: &[f64],
+        next_ub_prefix: &[f64],
+    ) -> ExactOutcome {
+        const STRIDE: usize = 64;
+        // Conservative margins absorbing f64 summation rounding across all samples.
+        const RATIO_EPS: f64 = 1e-9;
+        const WEIGHT_ROUNDING_GUARD: f64 = 1.0 + 1e-11;
+
+        let (prev_lo, prev_hi, next_lo, next_hi) = self.sample_ranges(shift);
+        let prev_slice = &self.prev_prepared[prev_lo..prev_hi];
+        let next_slice = &self.next_prepared[next_lo..next_hi];
+        let total_samples = prev_slice.len() + next_slice.len();
+        if total_samples < self.min_count {
+            return ExactOutcome::Invalid;
+        }
+        let total_ub = (prev_ub_prefix[prev_hi] - prev_ub_prefix[prev_lo])
+            + (next_ub_prefix[next_hi] - next_ub_prefix[next_lo]);
+        if total_ub == 0.0 {
+            return ExactOutcome::Invalid;
+        }
+
+        let prune_limit = max_ratio + RATIO_EPS;
+        let shift_offset = shift as isize * self.cross as isize;
+        let mut mismatches = 0.0;
+        let mut weight_sum = 0.0;
+        let mut consumed_ub = 0.0;
+        let mut sum = 0.0;
+        let mut squared = 0.0;
+        let mut count = 0usize;
+        let mut visited = 0usize;
+
+        let phases = STRIDE.min(prev_slice.len().max(next_slice.len()));
+        for phase in 0..phases {
+            let mut i = phase;
+            while i < prev_slice.len() {
+                let s = &prev_slice[i];
+                consumed_ub += s.max_weight;
+                visited += 1;
+                let n = (s.index as isize - shift_offset) as usize;
+                if s.is_dyn != 0 || self.dynamic[n] != 0 {
+                    let shifted = (s.along - shift) as usize;
+                    let row_weight = s.row_act.min(self.row_activity[shifted]) + self.inv_cross;
+                    let edge_weight =
+                        1.0 + f64::from(s.edge.max(self.next_edges[n])) * (1.0 / 16.0);
+                    let weight = row_weight * s.col_act * edge_weight;
+                    count += 1;
+                    weight_sum += weight;
+                    let value = f64::from(s.value);
+                    sum += value * weight;
+                    squared += value * value * weight;
+                    if s.value.abs_diff(self.next[n]) > 10 {
+                        mismatches += weight;
+                    }
+                }
+                i += STRIDE;
+            }
+            let mut j = phase;
+            while j < next_slice.len() {
+                let s = &next_slice[j];
+                consumed_ub += s.max_weight;
+                visited += 1;
+                let p = (s.index as isize + shift_offset) as usize;
+                if self.dynamic[p] != 0 || s.is_dyn != 0 {
+                    let along = (s.along + shift) as usize;
+                    let row_weight = self.row_activity[along].min(s.row_act) + self.inv_cross;
+                    let edge_weight =
+                        1.0 + f64::from(self.previous_edges[p].max(s.edge)) * (1.0 / 16.0);
+                    let weight = row_weight * s.col_act * edge_weight;
+                    count += 1;
+                    weight_sum += weight;
+                    let p_val = self.previous[p];
+                    let value = f64::from(p_val);
+                    sum += value * weight;
+                    squared += value * value * weight;
+                    if p_val.abs_diff(s.value) > 10 {
+                        mismatches += weight;
+                    }
+                }
+                j += STRIDE;
+            }
+            if count + (total_samples - visited) < self.min_count {
+                return ExactOutcome::Invalid;
+            }
+            let remaining_ub = (total_ub - consumed_ub).max(0.0);
+            let upper_total_weight = (weight_sum + remaining_ub) * WEIGHT_ROUNDING_GUARD;
+            if mismatches > prune_limit * upper_total_weight {
+                return ExactOutcome::Pruned;
+            }
+        }
+
+        if count < self.min_count || weight_sum == 0.0 {
+            return ExactOutcome::Invalid;
+        }
+        let mean = sum / weight_sum;
+        if squared / weight_sum - mean * mean < 9.0 {
+            return ExactOutcome::Invalid;
+        }
+        ExactOutcome::Scored(mismatches / weight_sum)
+    }
+}
+
+struct SearchState {
+    max_winner: f64,
+    candidates: Vec<(f64, i32)>,
+    best: Option<(f64, i32)>,
+    near_zero_min_shift: Option<i32>,
+    near_zero_max_shift: Option<i32>,
+    // Tightest ceiling m where two evaluated shifts > 12 px apart both have ratio <= m.
+    // Any winning shift must satisfy ratio < m - 0.005, so shifts > m cannot affect the result.
+    ambiguous_pair_ceiling: f64,
+}
+
+impl SearchState {
+    fn new(stationary: f64, capacity: usize) -> Self {
+        Self {
+            max_winner: 0.18_f64.min(stationary * 0.85),
+            candidates: Vec::with_capacity(capacity),
+            best: None,
+            near_zero_min_shift: None,
+            near_zero_max_shift: None,
+            ambiguous_pair_ceiling: f64::INFINITY,
+        }
+    }
+
+    fn record(&mut self, ratio: f64, shift: i32) {
+        if ratio < self.ambiguous_pair_ceiling {
+            for &(other_ratio, other_shift) in &self.candidates {
+                if other_shift.abs_diff(shift) > 12 {
+                    self.ambiguous_pair_ceiling =
+                        self.ambiguous_pair_ceiling.min(ratio.max(other_ratio));
+                }
+            }
+        }
+        self.candidates.push((ratio, shift));
+        let is_better = self.best.is_none_or(|(best_ratio, best_shift)| {
+            ratio
+                .total_cmp(&best_ratio)
+                .then_with(|| shift.abs().cmp(&best_shift.abs()))
+                .is_lt()
+        });
+        if is_better {
+            self.best = Some((ratio, shift));
+        }
+        if ratio <= 0.005 {
+            self.near_zero_min_shift = Some(
+                self.near_zero_min_shift
+                    .map_or(shift, |min_s| min_s.min(shift)),
+            );
+            self.near_zero_max_shift = Some(
+                self.near_zero_max_shift
+                    .map_or(shift, |max_s| max_s.max(shift)),
+            );
+        }
+    }
+
+    fn is_proven_ambiguous(&self) -> bool {
+        matches!(
+            (self.near_zero_min_shift, self.near_zero_max_shift),
+            (Some(lo), Some(hi)) if hi.abs_diff(lo) > 12
+        )
+    }
+
+    fn active_bound(&self) -> f64 {
+        let best_limit = self
+            .best
+            .map_or(self.max_winner, |(r, _)| r.min(self.max_winner));
+        (best_limit + 0.005).min(self.ambiguous_pair_ceiling)
+    }
 }
 
 fn build_row_starts<T>(samples: &[T], length: usize, along_of: impl Fn(&T) -> usize) -> Vec<usize> {
@@ -575,15 +918,23 @@ fn select_coarse_samples(
     out
 }
 
-fn make_motion(shift: i32, first: usize, last: usize, cross: usize, length: i32) -> Motion {
+fn make_motion(shift: i32, first: usize, last: usize, cross: usize, length: i32) -> Result<Motion> {
+    // For jumps over half a viewport, fixed chrome can occupy virtually the
+    // entire overlap. Require one of the 32 sampling bands of moving content.
+    let active = last / cross + 1 - first / cross;
+    let travel = shift.unsigned_abs() as usize;
+    ensure!(
+        travel <= length as usize / 2 || active.saturating_sub(travel) >= active.div_ceil(32),
+        "too little moving content overlaps; use a smaller scroll step"
+    );
     // Split halfway through the moving overlap, excluding fixed headers and footers.
     let center = (first / cross + last / cross + 1) as i64;
     let seam = ((center - i64::from(shift)) / 2)
         .clamp(i64::from((-shift).max(0)), i64::from(length - shift.max(0)));
-    Motion {
+    Ok(Motion {
         shift,
         seam: seam as u32,
-    }
+    })
 }
 
 fn finalize_motion(
@@ -611,7 +962,7 @@ fn finalize_motion(
             "ambiguous repeated scroll content"
         );
     }
-    Ok(make_motion(shift, first, last, cross, length))
+    make_motion(shift, first, last, cross, length)
 }
 
 struct Motion {
@@ -650,6 +1001,8 @@ fn match_frames(previous: &mut GrayFrame, next: &mut GrayFrame, axis: Axis) -> R
     let next_edges = &next_features.edges;
     let previous_samples = &previous_features.samples;
     let next_samples = &next_features.samples;
+    let previous_max_edge = previous_features.max_edge;
+    let next_max_edge = next_features.max_edge;
     let previous = &previous.pixels;
     let next = &next.pixels;
 
@@ -662,11 +1015,16 @@ fn match_frames(previous: &mut GrayFrame, next: &mut GrayFrame, axis: Axis) -> R
         let next_row = &next[row_start..row_start + cross];
         let dyn_row = &mut dynamic[row_start..row_start + cross];
         let mut row_sum = 0u32;
-        for across in 0..cross {
-            let changed = u8::from(prev_row[across].abs_diff(next_row[across]) > 3);
-            dyn_row[across] = changed;
+        for (((&p, &n), d), col_count) in prev_row
+            .iter()
+            .zip(next_row)
+            .zip(dyn_row)
+            .zip(&mut col_counts)
+        {
+            let changed = u8::from(p.abs_diff(n) > 3);
+            *d = changed;
             row_sum += u32::from(changed);
-            col_counts[across] += u32::from(changed);
+            *col_count += u32::from(changed);
         }
         *row_count = row_sum;
     }
@@ -714,7 +1072,7 @@ fn match_frames(previous: &mut GrayFrame, next: &mut GrayFrame, axis: Axis) -> R
         *rank = (*rank).min(max_col_rank);
     }
 
-    let prev_prepared = build_prepared(
+    let mut prev_prepared = build_prepared(
         previous_samples,
         previous,
         previous_edges,
@@ -723,7 +1081,7 @@ fn match_frames(previous: &mut GrayFrame, next: &mut GrayFrame, axis: Axis) -> R
         &column_activity,
         cross,
     );
-    let next_prepared = build_prepared(
+    let mut next_prepared = build_prepared(
         next_samples,
         next,
         next_edges,
@@ -744,72 +1102,28 @@ fn match_frames(previous: &mut GrayFrame, next: &mut GrayFrame, axis: Axis) -> R
     let span = (2 * effective_max_shift + 1) as usize;
     let min_count = (previous.len() / 4).clamp(4, 32);
 
-    let exact_score = |shift: i32| -> Option<f64> {
-        let start = shift.max(0) as usize;
-        let stop = (length + shift.min(0)) as usize;
-        let n_start = (-shift).max(0) as usize;
-        let n_stop = (length - shift.max(0)) as usize;
-        let shift_offset = shift as isize * cross as isize;
-        let mut mismatches = 0.0;
-        let mut weight_sum = 0.0;
-        let mut sum = 0.0;
-        let mut squared = 0.0;
-        let mut count = 0usize;
-        for s in &prev_prepared[prev_row_starts[start]..prev_row_starts[stop]] {
-            let n = (s.index as isize - shift_offset) as usize;
-            if s.is_dyn == 0 && dynamic[n] == 0 {
-                continue;
-            }
-            let shifted = (s.along - shift) as usize;
-            // One pixel of support admits doubled scanlines; the edge
-            // weight keeps sparse glyphs significant on flat backgrounds.
-            let row_weight = s.row_act.min(row_activity[shifted]) + inv_cross;
-            let edge_weight = 1.0 + f64::from(s.edge.max(next_edges[n])) * (1.0 / 16.0);
-            let weight = row_weight * s.col_act * edge_weight;
-            count += 1;
-            weight_sum += weight;
-            let value = f64::from(s.value);
-            sum += value * weight;
-            squared += value * value * weight;
-            if s.value.abs_diff(next[n]) > 10 {
-                mismatches += weight;
-            }
-        }
-        for s in &next_prepared[next_row_starts[n_start]..next_row_starts[n_stop]] {
-            let p = (s.index as isize + shift_offset) as usize;
-            if dynamic[p] == 0 && s.is_dyn == 0 {
-                continue;
-            }
-            let along = (s.along + shift) as usize;
-            let row_weight = row_activity[along].min(s.row_act) + inv_cross;
-            let edge_weight = 1.0 + f64::from(previous_edges[p].max(s.edge)) * (1.0 / 16.0);
-            let weight = row_weight * s.col_act * edge_weight;
-            count += 1;
-            weight_sum += weight;
-            let p_val = previous[p];
-            let value = f64::from(p_val);
-            sum += value * weight;
-            squared += value * value * weight;
-            if p_val.abs_diff(s.value) > 10 {
-                mismatches += weight;
-            }
-        }
-        if count < min_count || weight_sum == 0.0 {
-            return None;
-        }
-        let mean = sum / weight_sum;
-        if squared / weight_sum - mean * mean < 9.0 {
-            return None;
-        }
-        Some(mismatches / weight_sum)
-    };
-
     let total_prepared = prev_prepared.len() + next_prepared.len();
     if span <= 160 || total_prepared.saturating_mul(span) <= 600_000 {
+        let scorer = ExactScorer {
+            previous,
+            next,
+            previous_edges,
+            next_edges,
+            dynamic: &dynamic,
+            row_activity: &row_activity,
+            prev_prepared: &prev_prepared,
+            next_prepared: &next_prepared,
+            prev_row_starts: &prev_row_starts,
+            next_row_starts: &next_row_starts,
+            inv_cross,
+            length,
+            cross,
+            min_count,
+        };
         let mut stationary = 1.0;
         let mut candidates = Vec::with_capacity(span);
         for shift in -effective_max_shift..=effective_max_shift {
-            if let Some(ratio) = exact_score(shift) {
+            if let Some(ratio) = scorer.score_unbounded(shift) {
                 if shift == 0 {
                     stationary = ratio;
                 }
@@ -841,10 +1155,26 @@ fn match_frames(previous: &mut GrayFrame, next: &mut GrayFrame, axis: Axis) -> R
         (along_bins, across_bins),
     );
     if prev_coarse.len() + next_coarse.len() < 64 {
+        let scorer = ExactScorer {
+            previous,
+            next,
+            previous_edges,
+            next_edges,
+            dynamic: &dynamic,
+            row_activity: &row_activity,
+            prev_prepared: &prev_prepared,
+            next_prepared: &next_prepared,
+            prev_row_starts: &prev_row_starts,
+            next_row_starts: &next_row_starts,
+            inv_cross,
+            length,
+            cross,
+            min_count,
+        };
         let mut stationary = 1.0;
         let mut candidates = Vec::with_capacity(span);
         for shift in -effective_max_shift..=effective_max_shift {
-            if let Some(ratio) = exact_score(shift) {
+            if let Some(ratio) = scorer.score_unbounded(shift) {
                 if shift == 0 {
                     stationary = ratio;
                 }
@@ -854,12 +1184,32 @@ fn match_frames(previous: &mut GrayFrame, next: &mut GrayFrame, axis: Axis) -> R
         return finalize_motion(candidates, stationary, first, last, cross, length);
     }
 
+    let prev_ub_prefix = populate_weight_ub_prefix(&mut prev_prepared, inv_cross, next_max_edge);
+    let next_ub_prefix =
+        populate_weight_ub_prefix(&mut next_prepared, inv_cross, previous_max_edge);
+    let scorer = ExactScorer {
+        previous,
+        next,
+        previous_edges,
+        next_edges,
+        dynamic: &dynamic,
+        row_activity: &row_activity,
+        prev_prepared: &prev_prepared,
+        next_prepared: &next_prepared,
+        prev_row_starts: &prev_row_starts,
+        next_row_starts: &next_row_starts,
+        inv_cross,
+        length,
+        cross,
+        min_count,
+    };
+
     let prev_coarse_starts = build_row_starts(&prev_coarse, length_usize, |s| s.along as usize);
     let next_coarse_starts = build_row_starts(&next_coarse, length_usize, |s| s.along as usize);
     let row_activity_f32: Vec<f32> = row_activity.iter().map(|&v| v as f32).collect();
     let inv_cross_f32 = inv_cross as f32;
 
-    let coarse_score = |shift: i32| -> CoarseOutcome {
+    let coarse_score = |shift: i32| -> CoarseEval {
         let start = shift.max(0) as usize;
         let stop = (length + shift.min(0)) as usize;
         let n_start = (-shift).max(0) as usize;
@@ -906,28 +1256,38 @@ fn match_frames(previous: &mut GrayFrame, next: &mut GrayFrame, axis: Axis) -> R
                 mismatches += w;
             }
         }
-        if count < 4 || weight_sum == 0.0 {
-            return CoarseOutcome::LowCount;
-        }
-        let mean = sum / weight_sum;
-        let variance = squared / weight_sum - mean * mean;
-        if variance < 4.0 && edge_sum < count * 8 {
-            return if count >= 32 {
-                CoarseOutcome::Flat
+        let outcome = if count < 4 || weight_sum == 0.0 {
+            CoarseOutcome::LowCount
+        } else {
+            let mean = sum / weight_sum;
+            let variance = squared / weight_sum - mean * mean;
+            if variance < 4.0 && edge_sum < count * 8 {
+                if count >= 32 {
+                    CoarseOutcome::Flat
+                } else {
+                    CoarseOutcome::LowCount
+                }
             } else {
-                CoarseOutcome::LowCount
-            };
-        }
-        CoarseOutcome::Scored {
-            ratio: mismatches / weight_sum,
-            count,
+                CoarseOutcome::Scored {
+                    ratio: mismatches / weight_sum,
+                    count,
+                }
+            }
+        };
+        CoarseEval {
+            outcome,
+            mismatches,
         }
     };
 
     let mut coarse_scored: Vec<(f32, u32, i32)> = Vec::with_capacity(span);
     let mut low_count_shifts: Vec<i32> = Vec::new();
+    let mut coarse_mismatches = vec![0.0f32; span];
     for shift in -effective_max_shift..=effective_max_shift {
-        match coarse_score(shift) {
+        let idx = (shift + effective_max_shift) as usize;
+        let eval = coarse_score(shift);
+        coarse_mismatches[idx] = eval.mismatches;
+        match eval.outcome {
             CoarseOutcome::LowCount => low_count_shifts.push(shift),
             CoarseOutcome::Flat => {}
             CoarseOutcome::Scored { ratio, count } => {
@@ -939,60 +1299,77 @@ fn match_frames(previous: &mut GrayFrame, next: &mut GrayFrame, axis: Axis) -> R
         }
     }
 
-    // Stage 2: Select diverse coarse peaks, local refinements, small shifts, and near-best shifts.
-    let mut to_eval = vec![false; span];
-    let mut eval_count = 0usize;
-    let mark_eval = |s: i32, to_eval: &mut [bool], eval_count: &mut usize| {
-        if s >= -effective_max_shift && s <= effective_max_shift {
+    // Always evaluate shift 0 first so stationary establishes the global acceptance ceiling.
+    let mut evaluated = vec![false; span];
+    let zero_idx = effective_max_shift as usize;
+    evaluated[zero_idx] = true;
+    let zero_res = scorer.score_unbounded(0);
+    let stationary = zero_res.unwrap_or(1.0);
+    if stationary == 0.0 {
+        bail!("no reliable scrolling overlap; use a smaller scroll step");
+    }
+
+    // Stage 2: Prioritize the best coarse peaks first so the dynamic pruning bound
+    // tightens immediately, then local refinements, small shifts, and near-best shifts.
+    coarse_scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.2.abs().cmp(&b.2.abs())));
+    let mut queued = vec![false; span];
+    queued[zero_idx] = true;
+    let mut eval_order: Vec<i32> = Vec::with_capacity(160);
+    let enqueue = |s: i32, queued: &mut [bool], eval_order: &mut Vec<i32>| {
+        if (-effective_max_shift..=effective_max_shift).contains(&s) {
             let idx = (s + effective_max_shift) as usize;
-            if !to_eval[idx] {
-                to_eval[idx] = true;
-                *eval_count += 1;
+            if !queued[idx] {
+                queued[idx] = true;
+                eval_order.push(s);
             }
         }
     };
 
-    for s in -8..=8 {
-        mark_eval(s, &mut to_eval, &mut eval_count);
+    let mut peaks: Vec<i32> = Vec::with_capacity(24);
+    for &(_, _, shift) in &coarse_scored {
+        if peaks.iter().all(|&p| shift.abs_diff(p) > 6) {
+            peaks.push(shift);
+            if peaks.len() == 24 {
+                break;
+            }
+        }
+    }
+    for &peak in peaks.iter().take(6) {
+        enqueue(peak, &mut queued, &mut eval_order);
+    }
+    for &peak in peaks.iter().take(6) {
+        for delta in [-1, 1, -2, 2] {
+            enqueue(peak + delta, &mut queued, &mut eval_order);
+        }
+    }
+    for &peak in peaks.iter().skip(6) {
+        enqueue(peak, &mut queued, &mut eval_order);
+    }
+    for step in 1..=8 {
+        enqueue(step, &mut queued, &mut eval_order);
+        enqueue(-step, &mut queued, &mut eval_order);
     }
     let has_uneval_low_count = if low_count_shifts.len() <= 64 {
         for &s in &low_count_shifts {
-            mark_eval(s, &mut to_eval, &mut eval_count);
+            enqueue(s, &mut queued, &mut eval_order);
         }
         false
     } else {
         true
     };
 
-    coarse_scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.2.abs().cmp(&b.2.abs())));
     let mut all_near_evaluated = true;
     if let Some(&(best_coarse, _, _)) = coarse_scored.first() {
-        let mut peaks: Vec<i32> = Vec::with_capacity(24);
-        for &(_, _, shift) in &coarse_scored {
-            if peaks.iter().all(|&p| (shift - p).abs() > 6) {
-                peaks.push(shift);
-                if peaks.len() <= 6 {
-                    for delta in -2..=2 {
-                        mark_eval(shift + delta, &mut to_eval, &mut eval_count);
-                    }
-                } else {
-                    mark_eval(shift, &mut to_eval, &mut eval_count);
-                }
-                if peaks.len() == 24 {
-                    break;
-                }
-            }
-        }
         let promo_cutoff = (best_coarse + 0.14).max(0.24);
-        let promo_budget = eval_count.max(160);
+        let promo_budget = (eval_order.len() + 1).max(160);
         for &(ratio, _, shift) in &coarse_scored {
             if ratio > promo_cutoff {
                 break;
             }
             let idx = (shift + effective_max_shift) as usize;
-            if !to_eval[idx] {
-                if eval_count < promo_budget {
-                    mark_eval(shift, &mut to_eval, &mut eval_count);
+            if !queued[idx] {
+                if eval_order.len() + 1 < promo_budget {
+                    enqueue(shift, &mut queued, &mut eval_order);
                 } else {
                     all_near_evaluated = false;
                     break;
@@ -1001,43 +1378,63 @@ fn match_frames(previous: &mut GrayFrame, next: &mut GrayFrame, axis: Axis) -> R
         }
     }
 
-    let mut exact_cache: Vec<Option<Option<f64>>> = vec![None; span];
-    let mut exact_candidates: Vec<(f64, i32)> = Vec::with_capacity(eval_count);
-    for (idx, &marked) in to_eval.iter().enumerate() {
-        if marked {
-            let shift = idx as i32 - effective_max_shift;
-            let res = exact_score(shift);
-            exact_cache[idx] = Some(res);
-            if let Some(ratio) = res {
-                exact_candidates.push((ratio, shift));
+    let mut state = SearchState::new(stationary, eval_order.len() + 1);
+    if let Some(ratio) = zero_res {
+        state.record(ratio, 0);
+    }
+
+    let eval_shift =
+        |shift: i32, bound: f64, evaluated: &mut [bool], state: &mut SearchState| -> ExactOutcome {
+            let idx = (shift + effective_max_shift) as usize;
+            evaluated[idx] = true;
+            let total_ub = scorer.weight_upper_bound(shift, &prev_ub_prefix, &next_ub_prefix);
+            if total_ub == 0.0 {
+                return ExactOutcome::Invalid;
             }
+            // Strict subset lower bound: coarse samples are a distinct subset of exact samples
+            // with per-sample weight <= exact weight; 0.999 absorbs f32 summation rounding.
+            let coarse_lb = f64::from(coarse_mismatches[idx]) * 0.999;
+            if coarse_lb > (bound + 1e-9) * total_ub {
+                return ExactOutcome::Pruned;
+            }
+            let outcome = scorer.score_bounded(shift, bound, &prev_ub_prefix, &next_ub_prefix);
+            if let ExactOutcome::Scored(ratio) = outcome {
+                state.record(ratio, shift);
+            }
+            outcome
+        };
+
+    let mut pruned_above_025 = false;
+    for shift in eval_order {
+        let bound = if state.best.is_some_and(|(r, _)| r <= 0.25) {
+            state.active_bound()
+        } else {
+            0.25
+        };
+        let outcome = eval_shift(shift, bound, &mut evaluated, &mut state);
+        if outcome == ExactOutcome::Pruned && bound >= 0.25 {
+            pruned_above_025 = true;
+        }
+        // Mathematically proven ambiguity: two shifts > 12 px apart both <= 0.005 guarantee
+        // any global optimum has a runner-up > 6 px away within +0.005.
+        if state.is_proven_ambiguous() {
+            bail!("ambiguous repeated scroll content");
         }
     }
-    exact_candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.abs().cmp(&b.1.abs())));
-    let stationary = exact_cache[effective_max_shift as usize]
-        .flatten()
-        .unwrap_or(1.0);
 
-    // Mathematically proven ambiguity: two shifts > 12 px apart both <= 0.005 guarantee
-    // any global optimum has a runner-up > 6 px away within +0.005.
-    if let Some(&(best_r, best_s)) = exact_candidates.first()
-        && best_r <= 0.005
-        && exact_candidates
-            .iter()
-            .take_while(|&&(r, _)| r <= 0.005)
-            .any(|&(_, s)| (s - best_s).abs() > 12)
-    {
-        bail!("ambiguous repeated scroll content");
-    }
+    state
+        .candidates
+        .sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.abs().cmp(&b.1.abs())));
 
     // High-confidence fast accept when all near-best and low-count shifts were verified
     // and every remaining coarse shift lies well above the winning exact ratio.
     if all_near_evaluated
         && !has_uneval_low_count
-        && let Some(&(ratio, shift)) = exact_candidates.first()
+        && let Some(&(ratio, shift)) = state.candidates.first()
     {
         let passes_threshold = ratio <= 0.18 && ratio < stationary * 0.85;
-        let passes_ambiguity = exact_candidates
+        let passes_ambiguity = state
+            .candidates
             .iter()
             .find(|&&(_, other)| (other - shift).abs() > 6)
             .is_none_or(|&(runner_up, _)| runner_up > ratio + 0.005);
@@ -1045,44 +1442,51 @@ fn match_frames(previous: &mut GrayFrame, next: &mut GrayFrame, axis: Axis) -> R
             let required_margin = (ratio + 0.12).max(0.24);
             let safe = coarse_scored.iter().all(|&(c_ratio, c_count, c_shift)| {
                 let idx = (c_shift + effective_max_shift) as usize;
-                exact_cache[idx].is_some()
-                    || (c_count >= 32 && f64::from(c_ratio) >= required_margin)
+                evaluated[idx] || (c_count >= 32 && f64::from(c_ratio) >= required_margin)
             });
             if safe {
-                return Ok(make_motion(shift, first, last, cross, length));
+                return make_motion(shift, first, last, cross, length);
             }
         }
     }
 
     // High-confidence fast reject for clearly unrelated / jumped viewports.
-    if !has_uneval_low_count
-        && !coarse_scored.is_empty()
-        && !exact_candidates.is_empty()
-        && exact_candidates[0].0 > 0.25
-    {
+    let stage2_all_above_025 = state
+        .candidates
+        .first()
+        .map_or(pruned_above_025, |&(r, _)| r > 0.25);
+    if !has_uneval_low_count && !coarse_scored.is_empty() && stage2_all_above_025 {
         let clearly_unmatchable = coarse_scored.iter().all(|&(c_ratio, c_count, c_shift)| {
             let idx = (c_shift + effective_max_shift) as usize;
-            exact_cache[idx].is_some() || (c_count >= 48 && c_ratio >= 0.45)
+            evaluated[idx] || (c_count >= 48 && c_ratio >= 0.45)
         });
         if clearly_unmatchable {
             bail!("no reliable scrolling overlap; use a smaller scroll step");
         }
     }
 
-    // Uncertain or borderline case: evaluate all remaining shifts with exact scoring.
-    for shift in -effective_max_shift..=effective_max_shift {
+    // Uncertain or borderline case (including exhausted promo_budget): verify all remaining
+    // shifts in best-coarse-first order using strict lower-bound pruning and early termination.
+    for &(_, _, shift) in &coarse_scored {
         let idx = (shift + effective_max_shift) as usize;
-        if exact_cache[idx].is_none()
-            && let Some(ratio) = exact_score(shift)
-        {
-            exact_candidates.push((ratio, shift));
+        if !evaluated[idx] {
+            eval_shift(shift, state.active_bound(), &mut evaluated, &mut state);
+            if state.is_proven_ambiguous() {
+                bail!("ambiguous repeated scroll content");
+            }
         }
     }
-    finalize_motion(exact_candidates, stationary, first, last, cross, length)
+    for shift in -effective_max_shift..=effective_max_shift {
+        let idx = (shift + effective_max_shift) as usize;
+        if !evaluated[idx] {
+            eval_shift(shift, state.active_bound(), &mut evaluated, &mut state);
+            if state.is_proven_ambiguous() {
+                bail!("ambiguous repeated scroll content");
+            }
+        }
+    }
+    finalize_motion(state.candidates, stationary, first, last, cross, length)
 }
-
-#[cfg(test)]
-mod stitch_tests;
 
 #[derive(Clone, Debug)]
 pub struct AutoScrollOptions {
@@ -4664,3 +5068,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod stitch_tests;

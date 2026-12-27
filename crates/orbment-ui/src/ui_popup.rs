@@ -7,9 +7,9 @@ use orbment_core::{
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::{Path, PathBuf},
-    sync::{Arc, mpsc},
+    sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
 };
 use windows::Win32::Foundation::HWND;
@@ -87,86 +87,412 @@ pub(crate) enum PopupCommand {
 
 const PAGE: usize = 128;
 static NEXT_QUERY: AtomicU64 = AtomicU64::new(1);
+const MAX_THUMB_QUEUE: usize = 16;
+const MAX_THUMB_RESULTS: usize = 32;
+const MAX_THUMB_TEXTURES: usize = 48;
+const MAX_PREVIEW_TEXTURES: usize = 6;
+const MAX_PREVIEW_BYTES: usize = 32 * 1024 * 1024;
+
 type ImageKey = (PathBuf, bool);
-type DecodedImage = (ImageKey, Result<egui::ColorImage, String>);
-struct Images {
-    requests: mpsc::SyncSender<ImageKey>,
-    results: mpsc::Receiver<DecodedImage>,
-    pending: BTreeSet<ImageKey>,
-    textures: BTreeMap<ImageKey, Option<egui::TextureHandle>>,
-    _context: Arc<Context>,
+type ImageDecodeResult = Result<egui::ColorImage, String>;
+type DecodedImage = (PathBuf, ImageDecodeResult);
+
+#[derive(Clone, Copy)]
+struct ImageLimits {
+    max_thumb_queue: usize,
+    max_thumb_textures: usize,
+    max_preview_textures: usize,
+    max_preview_bytes: usize,
 }
+
+impl Default for ImageLimits {
+    fn default() -> Self {
+        Self {
+            max_thumb_queue: MAX_THUMB_QUEUE,
+            max_thumb_textures: MAX_THUMB_TEXTURES,
+            max_preview_textures: MAX_PREVIEW_TEXTURES,
+            max_preview_bytes: MAX_PREVIEW_BYTES,
+        }
+    }
+}
+
+struct CachedTexture {
+    texture: Option<egui::TextureHandle>,
+    bytes: usize,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct ImageQueueState {
+    active_preview: Option<PathBuf>,
+    queued_preview: Option<PathBuf>,
+    thumb_requests: VecDeque<PathBuf>,
+    in_flight: Option<ImageKey>,
+    preview_result: Option<DecodedImage>,
+    thumb_results: VecDeque<DecodedImage>,
+    closed: bool,
+}
+
+struct ImageQueue {
+    state: Mutex<ImageQueueState>,
+    wake: Condvar,
+}
+
+impl ImageQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(ImageQueueState::default()),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ImageQueueState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+fn decode_image(path: &Path, preview: bool) -> ImageDecodeResult {
+    (|| -> anyhow::Result<egui::ColorImage> {
+        let mut reader = image::ImageReader::open(path)?;
+        let mut limits = image::Limits::default();
+        limits.max_alloc = Some(128 * 1024 * 1024);
+        reader.limits(limits);
+        let image = reader.decode()?;
+        let edge = if preview { 1600 } else { 512 };
+        let image = image.thumbnail(edge, edge).to_rgba8();
+        Ok(egui::ColorImage::from_rgba_unmultiplied(
+            [image.width() as usize, image.height() as usize],
+            image.as_raw(),
+        ))
+    })()
+    .map_err(|error| error.to_string())
+}
+
+fn image_bytes(image: &egui::ColorImage) -> usize {
+    image.size[0]
+        .saturating_mul(image.size[1])
+        .saturating_mul(4)
+}
+
+fn upload_texture(
+    context: &Context,
+    result: ImageDecodeResult,
+) -> (Option<egui::TextureHandle>, usize) {
+    match result {
+        Ok(image) => {
+            let bytes = image_bytes(&image);
+            let texture =
+                context.load_texture("clipboard-image", image, egui::TextureOptions::LINEAR);
+            (Some(texture), bytes)
+        }
+        Err(_) => (None, 0),
+    }
+}
+
+fn oldest_evictable_key(cache: &BTreeMap<PathBuf, CachedTexture>, keep: &Path) -> Option<PathBuf> {
+    cache
+        .iter()
+        .filter(|(path, _)| path.as_path() != keep)
+        .min_by_key(|(_, entry)| entry.last_used)
+        .map(|(path, _)| path.clone())
+}
+
+struct Images {
+    queue: Arc<ImageQueue>,
+    thumbs: BTreeMap<PathBuf, CachedTexture>,
+    previews: BTreeMap<PathBuf, CachedTexture>,
+    preview_bytes: usize,
+    access_clock: u64,
+    limits: ImageLimits,
+    _context: Arc<Context>,
+    #[cfg(test)]
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Images {
+    fn drop(&mut self) {
+        {
+            let mut state = self.queue.lock();
+            state.closed = true;
+            state.active_preview = None;
+            state.queued_preview = None;
+            state.thumb_requests.clear();
+            state.preview_result = None;
+            state.thumb_results.clear();
+        }
+        self.queue.wake.notify_all();
+    }
+}
+
 impl Images {
     fn new(context: Context) -> anyhow::Result<Self> {
-        let (requests, receiver) = mpsc::sync_channel::<ImageKey>(16);
-        let (sender, results) = mpsc::sync_channel(2);
+        Self::with_decoder(context, ImageLimits::default(), decode_image)
+    }
+
+    fn with_decoder<F>(context: Context, limits: ImageLimits, mut decode: F) -> anyhow::Result<Self>
+    where
+        F: FnMut(&Path, bool) -> ImageDecodeResult + Send + 'static,
+    {
+        let queue = Arc::new(ImageQueue::new());
+        let worker_queue = Arc::clone(&queue);
         let context = Arc::new(context);
         let weak_context = Arc::downgrade(&context);
-        let _worker = std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("orbment-popup-images".into())
             .spawn(move || {
-                while let Ok(key) = receiver.recv() {
-                    if weak_context.strong_count() == 0 {
-                        break;
-                    }
-                    let result = (|| -> anyhow::Result<egui::ColorImage> {
-                        let mut reader = image::ImageReader::open(&key.0)?;
-                        let mut limits = image::Limits::default();
-                        limits.max_alloc = Some(128 * 1024 * 1024);
-                        reader.limits(limits);
-                        let image = reader.decode()?;
-                        let edge = if key.1 { 1600 } else { 512 };
-                        let image = image.thumbnail(edge, edge).to_rgba8();
-                        Ok(egui::ColorImage::from_rgba_unmultiplied(
-                            [image.width() as usize, image.height() as usize],
-                            image.as_raw(),
-                        ))
-                    })()
-                    .map_err(|error| error.to_string());
-                    if sender.send((key, result)).is_err() {
-                        break;
-                    }
-                    if let Some(context) = weak_context.upgrade() {
+                loop {
+                    let key = {
+                        let mut state = worker_queue.lock();
+                        loop {
+                            if state.closed || weak_context.strong_count() == 0 {
+                                return;
+                            }
+                            if let Some(path) = state.queued_preview.take() {
+                                if state.active_preview.as_ref() == Some(&path) {
+                                    let key = (path, true);
+                                    state.in_flight = Some(key.clone());
+                                    break key;
+                                }
+                                continue;
+                            }
+                            if let Some(path) = state.thumb_requests.pop_front() {
+                                let key = (path, false);
+                                state.in_flight = Some(key.clone());
+                                break key;
+                            }
+                            state = worker_queue
+                                .wake
+                                .wait(state)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        }
+                    };
+
+                    let result = decode(&key.0, key.1);
+
+                    let notify_ui = {
+                        let mut state = worker_queue.lock();
+                        if state.in_flight.as_ref() == Some(&key) {
+                            state.in_flight = None;
+                        }
+                        if state.closed || weak_context.strong_count() == 0 {
+                            return;
+                        }
+                        if key.1 {
+                            if state.active_preview.as_ref() == Some(&key.0) {
+                                state.preview_result = Some((key.0, result));
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            if state.thumb_results.len() >= MAX_THUMB_RESULTS {
+                                state.thumb_results.pop_front();
+                            }
+                            state.thumb_results.push_back((key.0, result));
+                            true
+                        }
+                    };
+
+                    if notify_ui && let Some(context) = weak_context.upgrade() {
                         context.request_repaint();
                     }
                 }
             })?;
+        #[cfg(not(test))]
+        let _ = worker;
         Ok(Self {
-            requests,
-            results,
-            pending: BTreeSet::new(),
-            textures: BTreeMap::new(),
+            queue,
+            thumbs: BTreeMap::new(),
+            previews: BTreeMap::new(),
+            preview_bytes: 0,
+            access_clock: 0,
+            limits,
             _context: context,
+            #[cfg(test)]
+            worker: Some(worker),
         })
     }
+
+    fn next_access(&mut self) -> u64 {
+        self.access_clock += 1;
+        self.access_clock
+    }
+
+    fn clear_preview(&mut self) {
+        let mut state = self.queue.lock();
+        state.active_preview = None;
+        state.queued_preview = None;
+        state.preview_result = None;
+    }
+
+    fn is_failed(&self, path: &Path, preview: bool) -> bool {
+        let cache = if preview {
+            &self.previews
+        } else {
+            &self.thumbs
+        };
+        matches!(cache.get(path), Some(entry) if entry.texture.is_none())
+    }
+
+    fn drain_results(&mut self, context: &Context, active_preview: Option<&Path>) {
+        let (preview_result, thumb_results) = {
+            let mut state = self.queue.lock();
+            if let Some(path) = active_preview
+                && state.active_preview.as_deref() != Some(path)
+            {
+                state.active_preview = Some(path.to_path_buf());
+                if state.queued_preview.as_deref() != Some(path) {
+                    state.queued_preview = None;
+                }
+                if state
+                    .preview_result
+                    .as_ref()
+                    .is_some_and(|(ready, _)| ready.as_path() != path)
+                {
+                    state.preview_result = None;
+                }
+            }
+            let preview_result = state
+                .preview_result
+                .take()
+                .filter(|(path, _)| state.active_preview.as_ref() == Some(path));
+            let thumb_results = std::mem::take(&mut state.thumb_results);
+            (preview_result, thumb_results)
+        };
+        if let Some((path, result)) = preview_result {
+            self.insert_preview(context, path, result);
+        }
+        for (path, result) in thumb_results {
+            self.insert_thumb(context, path, result);
+        }
+    }
+
+    fn insert_thumb(&mut self, context: &Context, path: PathBuf, result: ImageDecodeResult) {
+        let (texture, bytes) = upload_texture(context, result);
+        let used = self.next_access();
+        self.thumbs.insert(
+            path.clone(),
+            CachedTexture {
+                texture,
+                bytes,
+                last_used: used,
+            },
+        );
+        let max_thumbs = self.limits.max_thumb_textures.max(1);
+        while self.thumbs.len() > max_thumbs {
+            let Some(oldest) = oldest_evictable_key(&self.thumbs, &path) else {
+                break;
+            };
+            self.thumbs.remove(&oldest);
+        }
+    }
+
+    fn insert_preview(&mut self, context: &Context, path: PathBuf, result: ImageDecodeResult) {
+        let (texture, bytes) = upload_texture(context, result);
+        let used = self.next_access();
+        if let Some(previous) = self.previews.insert(
+            path.clone(),
+            CachedTexture {
+                texture,
+                bytes,
+                last_used: used,
+            },
+        ) {
+            self.preview_bytes = self.preview_bytes.saturating_sub(previous.bytes);
+        }
+        self.preview_bytes = self.preview_bytes.saturating_add(bytes);
+        let max_previews = self.limits.max_preview_textures.max(1);
+        while self.previews.len() > max_previews
+            || (self.preview_bytes > self.limits.max_preview_bytes && self.previews.len() > 1)
+        {
+            let Some(oldest) = oldest_evictable_key(&self.previews, &path) else {
+                break;
+            };
+            if let Some(removed) = self.previews.remove(&oldest) {
+                self.preview_bytes = self.preview_bytes.saturating_sub(removed.bytes);
+            }
+        }
+    }
+
+    fn enqueue_preview(&mut self, path: &Path) {
+        let mut state = self.queue.lock();
+        if state.closed {
+            return;
+        }
+        state.active_preview = Some(path.to_path_buf());
+        if state
+            .preview_result
+            .as_ref()
+            .is_some_and(|(ready, _)| ready.as_path() == path)
+        {
+            return;
+        }
+        if state
+            .in_flight
+            .as_ref()
+            .is_some_and(|(current, is_preview)| *is_preview && current.as_path() == path)
+        {
+            state.queued_preview = None;
+            return;
+        }
+        if state.queued_preview.as_deref() != Some(path) {
+            state.queued_preview = Some(path.to_path_buf());
+            self.queue.wake.notify_one();
+        }
+    }
+
+    fn enqueue_thumb(&mut self, path: &Path) {
+        let mut state = self.queue.lock();
+        if state.closed {
+            return;
+        }
+        if state
+            .in_flight
+            .as_ref()
+            .is_some_and(|(current, is_preview)| !*is_preview && current.as_path() == path)
+            || state
+                .thumb_requests
+                .iter()
+                .any(|queued| queued.as_path() == path)
+            || state
+                .thumb_results
+                .iter()
+                .any(|(ready, _)| ready.as_path() == path)
+        {
+            return;
+        }
+        if state.thumb_requests.len() < self.limits.max_thumb_queue {
+            state.thumb_requests.push_back(path.to_path_buf());
+            self.queue.wake.notify_one();
+        }
+    }
+
     fn texture(
         &mut self,
         context: &Context,
-        path: &std::path::Path,
+        path: &Path,
         preview: bool,
     ) -> Option<egui::TextureHandle> {
-        while let Ok((key, result)) = self.results.try_recv() {
-            self.pending.remove(&key);
-            let texture = result.ok().map(|image| {
-                context.load_texture("clipboard-image", image, egui::TextureOptions::LINEAR)
-            });
-            // Bounded CPU/GPU cache, released with the popup's view tree.
-            if key.1 {
-                self.textures.retain(|(_, full), _| !full);
+        self.drain_results(context, preview.then_some(path));
+        if preview {
+            let used = self.next_access();
+            if let Some(entry) = self.previews.get_mut(path) {
+                entry.last_used = used;
+                return entry.texture.clone();
             }
-            if self.textures.len() >= 48 {
-                self.textures.pop_first();
+            self.enqueue_preview(path);
+            None
+        } else {
+            let used = self.next_access();
+            if let Some(entry) = self.thumbs.get_mut(path) {
+                entry.last_used = used;
+                return entry.texture.clone();
             }
-            self.textures.insert(key, texture);
+            self.enqueue_thumb(path);
+            None
         }
-        let key = (path.to_owned(), preview);
-        if let Some(texture) = self.textures.get(&key) {
-            return texture.clone();
-        }
-        if !self.pending.contains(&key) && self.requests.try_send(key.clone()).is_ok() {
-            self.pending.insert(key);
-        }
-        None
     }
 }
 
@@ -269,6 +595,9 @@ impl ClipboardView {
         }
         self.preview_open = false;
         self.reveal_sensitive_for = None;
+        if let Some(images) = &mut self.images {
+            images.clear_preview();
+        }
         self.reset_results();
     }
     pub fn hidden(&mut self) {
@@ -277,6 +606,9 @@ impl ClipboardView {
         }
         self.preview_open = false;
         self.reveal_sensitive_for = None;
+        if let Some(images) = &mut self.images {
+            images.clear_preview();
+        }
         self.confirm_delete = None;
         self.note_editor = None;
         self.group_editor = None;
@@ -593,6 +925,9 @@ impl ClipboardView {
             self.preview_open = open;
             if !open {
                 self.reveal_sensitive_for = None;
+                if let Some(images) = &mut self.images {
+                    images.clear_preview();
+                }
             }
             self.commands.push(PopupCommand::Preview(open));
         }
@@ -1003,6 +1338,14 @@ impl ClipboardView {
                     });
                 });
                 ui.add_space(6.0);
+                let has_preview_image = self.selected_row().is_some_and(|row| {
+                    !self.is_sensitive_redacted(&row)
+                        && row.kind == "image"
+                        && row.image_path.is_some()
+                });
+                if !has_preview_image && let Some(images) = &mut self.images {
+                    images.clear_preview();
+                }
                 let Some(row) = self.selected_row() else {
                     ui.add_space(40.0);
                     ui.vertical_centered(|ui| {
@@ -1302,6 +1645,8 @@ impl ClipboardView {
                 self.dialogs(context);
                 return std::mem::take(&mut self.commands);
             }
+        } else if let Some(images) = &mut self.images {
+            images.clear_preview();
         }
         self.draw_header(context);
         egui::CentralPanel::default()
@@ -1911,9 +2256,10 @@ impl ClipboardView {
                 }),
             );
         } else {
-            let failed = self.images.as_ref().is_some_and(|images| {
-                matches!(images.textures.get(&(path.clone(), preview)), Some(None))
-            });
+            let failed = self
+                .images
+                .as_ref()
+                .is_some_and(|images| images.is_failed(path, preview));
             ui.label(theme::faint(tr(if failed {
                 "clipboard.image_unavailable"
             } else {
@@ -3106,5 +3452,432 @@ mod tests {
             command,
             PopupCommand::Paste { .. } | PopupCommand::Hide | PopupCommand::Preview(_)
         )));
+    }
+
+    fn test_color_image(width: usize, height: usize) -> egui::ColorImage {
+        egui::ColorImage::new([width, height], egui::Color32::WHITE)
+    }
+
+    fn wait_for_texture(
+        images: &mut Images,
+        context: &Context,
+        path: &Path,
+        preview: bool,
+    ) -> egui::TextureHandle {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Some(texture) = images.texture(context, path, preview) {
+                return texture;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("timed out waiting for texture {path:?} (preview={preview})");
+    }
+
+    fn wait_until(mut condition: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if condition() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("timed out waiting for image worker state");
+    }
+
+    #[test]
+    fn image_preview_prioritizes_latest_replaces_stale_and_drops_in_flight_stale() {
+        let context = Context::default();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let mut images = Images::with_decoder(
+            context.clone(),
+            ImageLimits::default(),
+            move |path, preview| {
+                let _ = started_tx.send((path.to_path_buf(), preview));
+                let _ = release_rx.recv();
+                Ok(test_color_image(4, 4))
+            },
+        )
+        .unwrap();
+
+        let p0 = PathBuf::from("p0.png");
+        assert!(images.texture(&context, &p0, true).is_none());
+        assert_eq!(
+            started_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (p0.clone(), true)
+        );
+        release_tx.send(()).unwrap();
+        let _ = wait_for_texture(&mut images, &context, &p0, true);
+
+        let p1 = PathBuf::from("p1.png");
+        assert!(images.texture(&context, &p1, true).is_none());
+        assert_eq!(
+            started_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (p1.clone(), true)
+        );
+
+        let t1 = PathBuf::from("t1.png");
+        let t2 = PathBuf::from("t2.png");
+        assert!(images.texture(&context, &t1, false).is_none());
+        assert!(images.texture(&context, &t2, false).is_none());
+        for index in 2..=8 {
+            let next = PathBuf::from(format!("p{index}.png"));
+            assert!(images.texture(&context, &next, true).is_none());
+        }
+
+        // Release stale p1: it must be discarded, and p8 must jump ahead of queued thumbs.
+        release_tx.send(()).unwrap();
+        let p8 = PathBuf::from("p8.png");
+        assert_eq!(
+            started_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (p8.clone(), true)
+        );
+        images.drain_results(&context, None);
+        assert!(!images.previews.contains_key(&p1));
+        assert!(images.previews.contains_key(&p0));
+
+        release_tx.send(()).unwrap();
+        let _ = wait_for_texture(&mut images, &context, &p8, true);
+        assert!(images.previews.contains_key(&p0));
+        assert!(images.previews.contains_key(&p8));
+        for index in 1..=7 {
+            assert!(
+                !images
+                    .previews
+                    .contains_key(&PathBuf::from(format!("p{index}.png")))
+            );
+        }
+
+        assert_eq!(
+            started_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (t1.clone(), false)
+        );
+        release_tx.send(()).unwrap();
+        let _ = wait_for_texture(&mut images, &context, &t1, false);
+        assert_eq!(
+            started_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (t2.clone(), false)
+        );
+        release_tx.send(()).unwrap();
+        let _ = wait_for_texture(&mut images, &context, &t2, false);
+
+        drop(release_tx);
+        let worker = images.worker.take().unwrap();
+        drop(images);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn image_preview_stale_wait_does_not_drop_new_or_returned_requests() {
+        let context = Context::default();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let mut images = Images::with_decoder(
+            context.clone(),
+            ImageLimits::default(),
+            move |path, preview| {
+                let _ = started_tx.send((path.to_path_buf(), preview));
+                let _ = release_rx.recv();
+                Ok(test_color_image(4, 4))
+            },
+        )
+        .unwrap();
+
+        // Returning to an in-flight preview reuses its decode and cancels the queued intermediate.
+        let p1 = PathBuf::from("a.png");
+        let p2 = PathBuf::from("b.png");
+        assert!(images.texture(&context, &p1, true).is_none());
+        assert_eq!(
+            started_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (p1.clone(), true)
+        );
+        assert!(images.texture(&context, &p2, true).is_none());
+        assert!(images.texture(&context, &p1, true).is_none());
+        release_tx.send(()).unwrap();
+        let _ = wait_for_texture(&mut images, &context, &p1, true);
+        assert!(started_rx.try_recv().is_err());
+        assert!(!images.previews.contains_key(&p2));
+
+        // A ready but undrained stale preview is dropped on switch without losing the new request
+        // or blocking a later retry of the dropped path.
+        let p3 = PathBuf::from("c.png");
+        let p4 = PathBuf::from("d.png");
+        assert!(images.texture(&context, &p3, true).is_none());
+        assert_eq!(
+            started_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (p3.clone(), true)
+        );
+        release_tx.send(()).unwrap();
+        wait_until(|| {
+            images
+                .queue
+                .lock()
+                .preview_result
+                .as_ref()
+                .is_some_and(|(ready, _)| ready == &p3)
+        });
+        assert!(images.texture(&context, &p4, true).is_none());
+        assert!(!images.previews.contains_key(&p3));
+        assert_eq!(
+            started_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (p4.clone(), true)
+        );
+        release_tx.send(()).unwrap();
+        let _ = wait_for_texture(&mut images, &context, &p4, true);
+
+        assert!(images.texture(&context, &p3, true).is_none());
+        assert_eq!(
+            started_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (p3.clone(), true)
+        );
+        release_tx.send(()).unwrap();
+        let _ = wait_for_texture(&mut images, &context, &p3, true);
+
+        drop(release_tx);
+        let worker = images.worker.take().unwrap();
+        drop(images);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn image_cache_handles_back_and_forth_lru_memory_caps_and_thumb_retry() {
+        let context = Context::default();
+        let decode_count = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&decode_count);
+        let mut images = Images::with_decoder(
+            context.clone(),
+            ImageLimits {
+                max_thumb_queue: 2,
+                max_thumb_textures: 2,
+                max_preview_textures: 3,
+                max_preview_bytes: 128,
+            },
+            move |path, _preview| {
+                counter.fetch_add(1, Ordering::Relaxed);
+                if path == Path::new("huge.png") {
+                    Ok(test_color_image(10, 10))
+                } else {
+                    Ok(test_color_image(4, 4))
+                }
+            },
+        )
+        .unwrap();
+
+        let p1 = PathBuf::from("1.png");
+        let p2 = PathBuf::from("2.png");
+        let p3 = PathBuf::from("3.png");
+        let _ = wait_for_texture(&mut images, &context, &p1, true);
+        let _ = wait_for_texture(&mut images, &context, &p2, true);
+        let after_two = decode_count.load(Ordering::Relaxed);
+        assert_eq!(after_two, 2);
+        assert_eq!(images.preview_bytes, 128);
+
+        // Switching back and forth between recent previews hits cache with zero extra decodes.
+        assert!(images.texture(&context, &p1, true).is_some());
+        assert!(images.texture(&context, &p2, true).is_some());
+        assert!(images.texture(&context, &p1, true).is_some());
+        assert_eq!(decode_count.load(Ordering::Relaxed), after_two);
+
+        // Memory cap (128B) evicts least recently used p2 while keeping p1 and p3.
+        let _ = wait_for_texture(&mut images, &context, &p3, true);
+        assert!(images.previews.contains_key(&p1));
+        assert!(!images.previews.contains_key(&p2));
+        assert!(images.previews.contains_key(&p3));
+        assert!(images.preview_bytes <= 128);
+
+        // A single oversized preview still stays cached while evicting older previews.
+        let huge = PathBuf::from("huge.png");
+        let _ = wait_for_texture(&mut images, &context, &huge, true);
+        assert_eq!(images.previews.len(), 1);
+        assert!(images.previews.contains_key(&huge));
+        assert_eq!(images.preview_bytes, 400);
+
+        // Thumbnail cache evicts by LRU rather than path order and does not touch previews.
+        let t1 = PathBuf::from("a_thumb.png");
+        let t2 = PathBuf::from("b_thumb.png");
+        let t3 = PathBuf::from("c_thumb.png");
+        let _ = wait_for_texture(&mut images, &context, &t1, false);
+        let _ = wait_for_texture(&mut images, &context, &t2, false);
+        assert!(images.texture(&context, &t1, false).is_some());
+        let _ = wait_for_texture(&mut images, &context, &t3, false);
+        assert!(images.thumbs.contains_key(&t1));
+        assert!(!images.thumbs.contains_key(&t2));
+        assert!(images.thumbs.contains_key(&t3));
+        assert!(images.previews.contains_key(&huge));
+
+        let worker = images.worker.take().unwrap();
+        drop(images);
+        worker.join().unwrap();
+
+        // Thumbnail requests rejected while the bounded queue is full retry on later frames.
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let mut bounded = Images::with_decoder(
+            context.clone(),
+            ImageLimits {
+                max_thumb_queue: 2,
+                max_thumb_textures: 4,
+                max_preview_textures: 2,
+                max_preview_bytes: 1024,
+            },
+            move |path, preview| {
+                let _ = started_tx.send((path.to_path_buf(), preview));
+                let _ = release_rx.recv();
+                Ok(test_color_image(2, 2))
+            },
+        )
+        .unwrap();
+        // Preview count cap evicts by LRU even when total memory stays well below the byte limit.
+        let c1 = PathBuf::from("c1.png");
+        let c2 = PathBuf::from("c2.png");
+        let c3 = PathBuf::from("c3.png");
+        assert!(bounded.texture(&context, &c1, true).is_none());
+        assert_eq!(
+            started_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (c1.clone(), true)
+        );
+        release_tx.send(()).unwrap();
+        let _ = wait_for_texture(&mut bounded, &context, &c1, true);
+        assert!(bounded.texture(&context, &c2, true).is_none());
+        assert_eq!(
+            started_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (c2.clone(), true)
+        );
+        release_tx.send(()).unwrap();
+        let _ = wait_for_texture(&mut bounded, &context, &c2, true);
+        assert!(bounded.texture(&context, &c1, true).is_some());
+        assert!(bounded.texture(&context, &c3, true).is_none());
+        assert_eq!(
+            started_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (c3.clone(), true)
+        );
+        release_tx.send(()).unwrap();
+        let _ = wait_for_texture(&mut bounded, &context, &c3, true);
+        assert!(bounded.previews.contains_key(&c1));
+        assert!(!bounded.previews.contains_key(&c2));
+        assert!(bounded.previews.contains_key(&c3));
+
+        let q1 = PathBuf::from("q1.png");
+        let q2 = PathBuf::from("q2.png");
+        let q3 = PathBuf::from("q3.png");
+        let q4 = PathBuf::from("q4.png");
+        assert!(bounded.texture(&context, &q1, false).is_none());
+        assert_eq!(
+            started_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (q1.clone(), false)
+        );
+        assert!(bounded.texture(&context, &q2, false).is_none());
+        assert!(bounded.texture(&context, &q3, false).is_none());
+        // Queue is now full (q2, q3); q4 is deferred and retried later.
+        assert!(bounded.texture(&context, &q4, false).is_none());
+
+        release_tx.send(()).unwrap();
+        let _ = wait_for_texture(&mut bounded, &context, &q1, false);
+        assert_eq!(
+            started_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (q2.clone(), false)
+        );
+        release_tx.send(()).unwrap();
+        let _ = wait_for_texture(&mut bounded, &context, &q2, false);
+        assert_eq!(
+            started_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (q3.clone(), false)
+        );
+        release_tx.send(()).unwrap();
+        let _ = wait_for_texture(&mut bounded, &context, &q3, false);
+
+        assert!(bounded.texture(&context, &q4, false).is_none());
+        assert_eq!(
+            started_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (q4.clone(), false)
+        );
+        release_tx.send(()).unwrap();
+        let _ = wait_for_texture(&mut bounded, &context, &q4, false);
+
+        drop(release_tx);
+        let worker = bounded.worker.take().unwrap();
+        drop(bounded);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn image_unavailable_feedback_and_preview_only_when_expanded_and_unredacted() {
+        let context = Context::default();
+        let (requested_tx, requested_rx) = std::sync::mpsc::channel();
+        let mut images = Images::with_decoder(
+            context.clone(),
+            ImageLimits::default(),
+            move |path, preview| {
+                let _ = requested_tx.send((path.to_path_buf(), preview));
+                if path == Path::new("broken.png") {
+                    Err("decode failed".into())
+                } else {
+                    Ok(test_color_image(4, 4))
+                }
+            },
+        )
+        .unwrap();
+
+        let broken = PathBuf::from("broken.png");
+        assert!(images.texture(&context, &broken, true).is_none());
+        assert!(!images.is_failed(&broken, true));
+        assert_eq!(
+            requested_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (broken.clone(), true)
+        );
+        wait_until(|| {
+            images.drain_results(&context, None);
+            images.is_failed(&broken, true)
+        });
+        assert!(images.texture(&context, &broken, true).is_none());
+        assert!(requested_rx.try_recv().is_err());
+
+        let mut config = ClipboardConfig::default();
+        config.content.show_original_preview = true;
+        config.sensitive.redact_secrets = true;
+        let mut normal = row("img", "image");
+        normal.image_path = Some(PathBuf::from("normal.png"));
+        let mut secret = row("secret", "image");
+        secret.is_sensitive = true;
+        secret.image_path = Some(PathBuf::from("secret.png"));
+        let mut view = ClipboardView::with_rows(config, vec![normal, secret], vec![], 0);
+        view.images = Some(images);
+
+        // Collapsed view only requests thumbnails and never full previews.
+        draw_frame(&mut view, &context, 420.0);
+        assert_eq!(
+            requested_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (PathBuf::from("normal.png"), false)
+        );
+        assert!(requested_rx.try_recv().is_err());
+
+        // Expanded preview on a redacted sensitive image must not request its full preview.
+        view.selected = 1;
+        view.set_preview_open(true);
+        draw_frame(&mut view, &context, 720.0);
+        assert!(requested_rx.try_recv().is_err());
+
+        // Revealing the sensitive image triggers the full preview request; closing cancels it.
+        view.reveal_sensitive_for = Some("secret".into());
+        draw_frame(&mut view, &context, 720.0);
+        assert_eq!(
+            requested_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (PathBuf::from("secret.png"), true)
+        );
+        view.set_preview_open(false);
+        assert!(
+            view.images
+                .as_ref()
+                .unwrap()
+                .queue
+                .lock()
+                .active_preview
+                .is_none()
+        );
+
+        let worker = view.images.as_mut().unwrap().worker.take().unwrap();
+        view.images = None;
+        worker.join().unwrap();
     }
 }
