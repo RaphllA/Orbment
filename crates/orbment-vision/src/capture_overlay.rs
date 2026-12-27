@@ -5680,7 +5680,146 @@ impl OverlayState {
         let mosaic_controls = self.mosaic_controls_active();
         let more_open = self.editing.more_open && self.toolbar.has_more();
 
-        let (
+        struct StackLayout {
+            bar_w: f64,
+            bar_h: f64,
+            bar_items: Vec<(CaptureBarItem, Rect)>,
+            bar_dividers: Vec<CaptureDivider>,
+            more_w: f64,
+            more_h: f64,
+            more_items: Vec<(ToolbarIcon, Rect)>,
+            more_dividers: Vec<CaptureDivider>,
+            style_w: f64,
+            style_h: f64,
+            style_items: Vec<(usize, Rect)>,
+            style_dividers: Vec<CaptureDivider>,
+            mosaic_strength_rect: Option<Rect>,
+            total_h: f64,
+            max_stack_w: f64,
+        }
+
+        let measure_stack = |scale: f64, max_w: f64| {
+            let (bar_w, bar_h, bar_items, bar_dividers) =
+                layout_bar_items(&self.toolbar, scale, max_w);
+            let (more_w, more_h, more_items, more_dividers) = if more_open {
+                layout_more_items(&self.toolbar.more, scale, max_w)
+            } else {
+                (0., 0., Vec::new(), Vec::new())
+            };
+            let (style_w, style_h, style_items, style_dividers, mosaic_strength_rect) =
+                if mosaic_controls {
+                    let layout = layout_mosaic_style_items(scale, max_w);
+                    (
+                        layout.width,
+                        layout.height,
+                        layout.items,
+                        layout.dividers,
+                        Some(layout.strength_rect),
+                    )
+                } else {
+                    let (w, h, items, dividers) = layout_style_items(scale, max_w);
+                    (w, h, items, dividers, None)
+                };
+            let sub_gap = 6. * scale;
+            let total_h = bar_h
+                + if more_open { sub_gap + more_h } else { 0. }
+                + if styles_visible {
+                    sub_gap + style_h
+                } else {
+                    0.
+                };
+            let max_stack_w = bar_w
+                .max(if more_open { more_w } else { 0. })
+                .max(if styles_visible { style_w } else { 0. });
+            StackLayout {
+                bar_w,
+                bar_h,
+                bar_items,
+                bar_dividers,
+                more_w,
+                more_h,
+                more_items,
+                more_dividers,
+                style_w,
+                style_h,
+                style_items,
+                style_dividers,
+                mosaic_strength_rect,
+                total_h,
+                max_stack_w,
+            }
+        };
+
+        let mut stack = {
+            let mut attempt = 0;
+            loop {
+                let max_w = (monitor.width - 8. * s).max(1.);
+                let stack = measure_stack(s, max_w);
+                if stack.total_h + 8. * s <= monitor.height || s <= 0.25 || attempt >= 4 {
+                    break stack;
+                }
+                s = (s * 0.95 * (monitor.height - 8. * s).max(1.) / stack.total_h).max(0.25);
+                attempt += 1;
+            }
+        };
+
+        let preferred_gap = 8. * s;
+        let min_gap = 2. * s;
+        let sub_gap = 6. * s;
+        let margin = 4. * s;
+
+        #[derive(Clone, Copy)]
+        enum Placement {
+            Below,
+            Above,
+            Right,
+            Left,
+            Inside,
+        }
+
+        let below_space = monitor.y + monitor.height - margin - (rect.y + rect.height);
+        let above_space = rect.y - (monitor.y + margin);
+        let right_space = monitor.x + monitor.width - margin - (rect.x + rect.width);
+        let left_space = rect.x - (monitor.x + margin);
+
+        let fit_side = |min_required_gap: f64, total_h: f64, max_stack_w: f64| {
+            [
+                (Placement::Below, below_space - total_h),
+                (Placement::Above, above_space - total_h),
+                (Placement::Right, right_space - max_stack_w),
+                (Placement::Left, left_space - max_stack_w),
+            ]
+            .into_iter()
+            .find_map(|(placement, available_gap)| {
+                (available_gap >= min_required_gap)
+                    .then_some((placement, available_gap.min(preferred_gap)))
+            })
+        };
+
+        let (placement, gap) = fit_side(preferred_gap, stack.total_h, stack.max_stack_w)
+            .or_else(|| fit_side(min_gap, stack.total_h, stack.max_stack_w))
+            .or_else(|| {
+                // Only wrap when all four sides are too tight. Prefer the wider
+                // side so a narrow sliver can't turn the controls into a tower.
+                let (side, space) = if right_space >= left_space {
+                    (Placement::Right, right_space)
+                } else {
+                    (Placement::Left, left_space)
+                };
+                if space <= min_gap {
+                    return None;
+                }
+                let wrapped = measure_stack(s, space - min_gap);
+                let gap = (space - wrapped.max_stack_w).min(preferred_gap);
+                if gap < min_gap || wrapped.total_h + 2. * margin > monitor.height {
+                    return None;
+                }
+                stack = wrapped;
+                Some((side, gap))
+            })
+            .unwrap_or((Placement::Inside, preferred_gap));
+
+        let StackLayout {
             bar_w,
             bar_h,
             mut bar_items,
@@ -5694,97 +5833,9 @@ impl OverlayState {
             mut style_items,
             mut style_dividers,
             mut mosaic_strength_rect,
-        ) = {
-            let mut attempt = 0;
-            loop {
-                let max_w = (monitor.width - 8. * s).max(1.);
-                let (bar_w, bar_h, bar_items, bar_dividers) =
-                    layout_bar_items(&self.toolbar, s, max_w);
-                let (more_w, more_h, more_items, more_dividers) = if more_open {
-                    layout_more_items(&self.toolbar.more, s, max_w)
-                } else {
-                    (0., 0., Vec::new(), Vec::new())
-                };
-                let (style_w, style_h, style_items, style_dividers, mosaic_strength_rect) =
-                    if mosaic_controls {
-                        let layout = layout_mosaic_style_items(s, max_w);
-                        (
-                            layout.width,
-                            layout.height,
-                            layout.items,
-                            layout.dividers,
-                            Some(layout.strength_rect),
-                        )
-                    } else {
-                        let (w, h, items, dividers) = layout_style_items(s, max_w);
-                        (w, h, items, dividers, None)
-                    };
-                let sub_gap = 6. * s;
-                let total_h = bar_h
-                    + if more_open { sub_gap + more_h } else { 0. }
-                    + if styles_visible {
-                        sub_gap + style_h
-                    } else {
-                        0.
-                    };
-                if total_h + 8. * s <= monitor.height || s <= 0.25 || attempt >= 4 {
-                    break (
-                        bar_w,
-                        bar_h,
-                        bar_items,
-                        bar_dividers,
-                        more_w,
-                        more_h,
-                        more_items,
-                        more_dividers,
-                        style_w,
-                        style_h,
-                        style_items,
-                        style_dividers,
-                        mosaic_strength_rect,
-                    );
-                }
-                s = (s * 0.95 * (monitor.height - 8. * s).max(1.) / total_h).max(0.25);
-                attempt += 1;
-            }
-        };
-
-        let gap = 8. * s;
-        let sub_gap = 6. * s;
-        let margin = 4. * s;
-        let extra_h = (if more_open { sub_gap + more_h } else { 0. })
-            + if styles_visible {
-                sub_gap + style_h
-            } else {
-                0.
-            };
-        let total_h = bar_h + extra_h;
-        let max_stack_w = bar_w
-            .max(if more_open { more_w } else { 0. })
-            .max(if styles_visible { style_w } else { 0. });
-
-        #[derive(Clone, Copy)]
-        enum Placement {
-            Below,
-            Above,
-            Right,
-            Left,
-            Inside,
-        }
-
-        let placement = if rect.y + rect.height + gap + total_h + margin
-            <= monitor.y + monitor.height
-        {
-            Placement::Below
-        } else if rect.y - gap - total_h >= monitor.y + margin {
-            Placement::Above
-        } else if rect.x + rect.width + gap + max_stack_w + margin <= monitor.x + monitor.width {
-            Placement::Right
-        } else if rect.x - gap - max_stack_w >= monitor.x + margin {
-            Placement::Left
-        } else {
-            Placement::Inside
-        };
+            total_h,
+            ..
+        } = stack;
 
         let clamp_x = |preferred: f64, width: f64| {
             preferred.clamp(
@@ -11877,6 +11928,20 @@ mod tests {
                 ui_rect(0., 0., 1920., 1080.),
                 192,
                 ui_rect(100., 0., 400., 1080.),
+                true,
+                true,
+            ),
+            (
+                ui_rect(0., 0., 1920., 1080.),
+                192,
+                ui_rect(1420., 0., 400., 1080.),
+                true,
+                true,
+            ),
+            (
+                ui_rect(0., 0., 1920., 1080.),
+                192,
+                ui_rect(100., 0., 800., 1080.),
                 true,
                 true,
             ),

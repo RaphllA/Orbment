@@ -6973,6 +6973,7 @@ mod regression_tests {
             [
                 if selected { 1 } else { 24 },
                 25,
+                MENU_ADD_TO_COLLAGE as u32,
                 MENU_PRIVACY_MASK as u32,
                 sub,
                 sub,
@@ -6991,7 +6992,7 @@ mod regression_tests {
             20..=27,
             30..=35,
             40..=47,
-            49..=52,
+            49..=53,
             60..=66,
             70..=78,
         ] {
@@ -7239,7 +7240,13 @@ mod regression_tests {
             assert_pin_menu(menu, false);
             let mut auto_label = [0u16; 64];
             let auto_len = unsafe {
-                GetMenuStringW(GetSubMenu(menu, 4), 49, Some(&mut auto_label), MF_BYCOMMAND)
+                // The first submenu contains annotation tools. Top-level commands
+                // and separators can move its absolute index.
+                let marks = (0..GetMenuItemCount(Some(menu)))
+                    .map(|index| GetSubMenu(menu, index))
+                    .find(|submenu| !submenu.is_invalid())
+                    .expect("annotation submenu");
+                GetMenuStringW(marks, 49, Some(&mut auto_label), MF_BYCOMMAND)
             };
             assert!(auto_len > 0);
             unsafe {
