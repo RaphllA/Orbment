@@ -1,3 +1,7 @@
+mod scaled;
+mod viewport;
+use scaled::View;
+
 use crate::{
     CapturedImage, PinHistoryEntry, Point, PrivacyApply, PrivacyNotice, PrivacySession, Rect,
     arrow_comment::{ArrowComment, ArrowCommentEditor, EditResult, FontStyle, Orientation},
@@ -568,6 +572,7 @@ struct TemporaryVisibility {
     depth: Cell<usize>,
     visible: Cell<[bool; 2]>,
     alive: Cell<bool>,
+    needs_present: Cell<bool>,
 }
 
 /// Temporarily hides a pin without borrowing its manager or changing saved visibility.
@@ -605,6 +610,9 @@ impl Drop for PinVisibilityGuard {
         if remaining != 0 || !self.visibility.alive.get() {
             return;
         }
+        if self.visibility.visible.get()[0] {
+            self.visibility.needs_present.set(true);
+        }
         for (hwnd, visible) in self.windows.into_iter().zip(self.visibility.visible.get()) {
             if visible && unsafe { IsWindow(Some(hwnd)).as_bool() } {
                 unsafe {
@@ -630,6 +638,8 @@ const REFINE_DELAY_MS: u32 = 120;
 const REFINE_READY_MESSAGE: u32 = WM_APP + 163;
 const PRIVACY_NOTICE_TIMER_ID: usize = 4;
 const PRIVACY_READY_MESSAGE: u32 = WM_APP + 165;
+const META_FLUSH_TIMER_ID: usize = 5;
+const META_FLUSH_DELAY_MS: u32 = 120;
 const MENU_PRIVACY_MASK: usize = 51;
 const MENU_PRECISE_OCR: usize = 52;
 const MENU_ADD_TO_COLLAGE: usize = 53;
@@ -637,6 +647,7 @@ const ASYNC_REFINE_MIN_PIXELS: u64 = 250_000;
 // Large previews use nearest sampling only while the wheel is active.
 // Both paths converge to the same triangle-filtered image on settle.
 const BILINEAR_PREVIEW_MAX_PIXELS: u64 = 1_920_000;
+const PAN_MARGIN: i32 = 192;
 
 #[derive(Clone, PartialEq)]
 struct PinContentKey {
@@ -651,6 +662,7 @@ struct PinContentKey {
 
 #[derive(Clone, PartialEq, Eq)]
 struct PinRenderKey {
+    view: Option<View>,
     scene_revision: u64,
     selected: Option<u64>,
     highlight_range: Option<std::ops::Range<usize>>,
@@ -832,9 +844,7 @@ fn refine_worker_loop(shared: Arc<Mutex<RefineShared>>, worker_id: u64, hwnd_raw
         };
         let (composed, image) = match &job.source {
             RefineSource::Composed(source) => {
-                let Ok(image) =
-                    build_refined_image(source, job.key.width, job.key.height, job.key.penetrate)
-                else {
+                let Ok(image) = job.key.refine(source) else {
                     continue;
                 };
                 (None, image)
@@ -855,12 +865,7 @@ fn refine_worker_loop(shared: Arc<Mutex<RefineShared>>, worker_id: u64, hwnd_raw
                     continue;
                 }
                 let composed = Arc::new(composed);
-                let Ok(image) = build_refined_image(
-                    &composed,
-                    job.key.width,
-                    job.key.height,
-                    job.key.penetrate,
-                ) else {
+                let Ok(image) = job.key.refine(&composed) else {
                     continue;
                 };
                 (Some(composed), image)
@@ -943,6 +948,7 @@ fn collect_redaction_marks(scene: &Scene) -> Vec<Mark> {
 }
 
 struct PinState {
+    viewport: Option<View>,
     info: PinInfo,
     image: Arc<CapturedImage>,
     transform: PinTransform,
@@ -960,6 +966,8 @@ struct PinState {
     render_cache: Option<PinRenderCache>,
     refine: RefineWorker,
     refine_generation: u64,
+    refine_timer_deferred: bool,
+    meta_dirty_pending: Cell<bool>,
     privacy: PrivacySession<PinPrivacySnapshot>,
     capture_excluded: bool,
     stream: Option<CaptureStream>,
@@ -1011,6 +1019,8 @@ impl PinWindow {
                 state.toolbar_pressed = None;
                 state.drag = None;
                 state.cancel_refine();
+                state.flush_dirty_meta();
+                state.temporary_visibility.needs_present.set(true);
             }
             if state.temporary_visibility.depth.get() != 0 {
                 state.temporary_visibility.visible.set(if visible {
@@ -1057,6 +1067,7 @@ impl Drop for PinWindow {
             if !self.hwnd.is_invalid() {
                 let _ = KillTimer(Some(self.hwnd), REFINE_TIMER_ID);
                 let _ = KillTimer(Some(self.hwnd), PRIVACY_NOTICE_TIMER_ID);
+                let _ = KillTimer(Some(self.hwnd), META_FLUSH_TIMER_ID);
             }
             for hwnd in [self.toolbar, self.hwnd] {
                 if !hwnd.is_invalid() {
@@ -1625,6 +1636,7 @@ impl PinManager {
             };
             let redaction_marks = collect_redaction_marks(&document.scene);
             let state = Box::new(RefCell::new(PinState {
+                viewport: None,
                 info,
                 image: Arc::new(image),
                 transform: document.transform,
@@ -1642,6 +1654,8 @@ impl PinManager {
                 render_cache: None,
                 refine: RefineWorker::default(),
                 refine_generation: 0,
+                refine_timer_deferred: false,
+                meta_dirty_pending: Cell::new(false),
                 privacy: PrivacySession::with_engine(self.privacy_ocr.clone()),
                 capture_excluded: false,
                 stream,
@@ -1676,6 +1690,7 @@ impl PinManager {
                 keys_down: [false; PIN_KEYS.len()],
                 temporary_visibility: Rc::new(TemporaryVisibility {
                     alive: Cell::new(true),
+                    needs_present: Cell::new(true),
                     ..Default::default()
                 }),
                 closing: false,
@@ -1769,6 +1784,7 @@ impl PinManager {
         };
         self.db.execute("INSERT INTO pin_records(id,pin_kind,group_name,title,image_rel_path,text_content,annotations_json,monitor_name,monitor_dpi,pos_x,pos_y,width,height,scale_pct,opacity_pct,is_topmost,is_locked,is_penetrate,is_thumbnail,is_active_pin,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,1,strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(id) DO UPDATE SET pin_kind=excluded.pin_kind,group_name=excluded.group_name,title=excluded.title,image_rel_path=excluded.image_rel_path,text_content=excluded.text_content,annotations_json=excluded.annotations_json,monitor_name=excluded.monitor_name,monitor_dpi=excluded.monitor_dpi,pos_x=excluded.pos_x,pos_y=excluded.pos_y,width=excluded.width,height=excluded.height,scale_pct=excluded.scale_pct,opacity_pct=excluded.opacity_pct,is_topmost=excluded.is_topmost,is_locked=excluded.is_locked,is_penetrate=excluded.is_penetrate,is_thumbnail=excluded.is_thumbnail,is_active_pin=1,closed_at=NULL",
             params![id,info.kind,info.group,info.title,relative,state.text,serde_json::to_string(&document)?,monitor.as_ref().map(|m|m.name.as_str()),monitor.as_ref().map_or(96,|m|m.dpi),info.bounds.x as i32,info.bounds.y as i32,info.bounds.width as u32,info.bounds.height as u32,info.scale_pct,info.opacity_pct,info.topmost,info.locked,info.penetrate,info.thumbnail])?;
+        state.clear_dirty_meta_pending();
         Ok(())
     }
     pub fn save(&mut self, id: &str, directory: &Path) -> Result<PathBuf> {
@@ -1902,8 +1918,11 @@ impl PinManager {
         Ok(id)
     }
     pub fn show_group(&mut self, group: Option<&str>, visible: bool) -> Result<()> {
-        for pin in self.pins.values() {
+        for (id, pin) in &self.pins {
             if group.is_none_or(|group| pin.state.borrow().info.group == group) {
+                if !visible && pin.state.borrow().meta_dirty_pending.get() {
+                    self.persist_meta(id)?;
+                }
                 pin.show(visible);
             }
         }
@@ -1914,6 +1933,8 @@ impl PinManager {
         ensure!(!pin.state.borrow().closing, "Pin is closing");
         if visible {
             pin.state.borrow().styles(pin.hwnd)?;
+        } else if pin.state.borrow().meta_dirty_pending.get() {
+            self.persist_meta(id)?;
         }
         pin.show(visible);
         Ok(())
@@ -1987,6 +2008,12 @@ impl PinManager {
                         .any(|(other, pin)| other != &id && pin.state.borrow().info.visible);
                     for (other, pin) in &self.pins {
                         if other != &id {
+                            if others_visible
+                                && pin.state.borrow().meta_dirty_pending.get()
+                                && let Err(error) = self.persist_meta(other)
+                            {
+                                events.push(PinEvent::Error(error.to_string()));
+                            }
                             pin.show(!others_visible);
                         }
                     }
@@ -2022,6 +2049,11 @@ impl PinManager {
 }
 impl Drop for PinManager {
     fn drop(&mut self) {
+        for (id, pin) in &self.pins {
+            if pin.state.borrow().meta_dirty_pending.get() {
+                let _ = self.persist_meta(id);
+            }
+        }
         self.pins.clear();
         self.release_owner_if_empty();
     }
@@ -2359,6 +2391,30 @@ fn bilinear_sample_coord(dst_index: usize, src_len: usize, dst_len: usize) -> (u
     (lo, hi, weight.min(256))
 }
 
+// Independent horizontal stripes. Keep one on the calling thread and bound
+// the rest by the same worker limit as rotations. No idle pool per pin.
+fn preview_bands(
+    width: u32,
+    height: u32,
+    dst: &mut [u8],
+    render: impl Fn(usize, &mut [u8]) + Sync,
+) {
+    let count = transform_thread_count(width as usize * height as usize, height as usize);
+    if count == 1 {
+        return render(0, dst);
+    }
+    let rows = (height as usize).div_ceil(count);
+    let bytes = rows * width as usize * 4;
+    let (first, rest) = dst.split_at_mut(bytes);
+    std::thread::scope(|scope| {
+        let render = &render;
+        for (i, band) in rest.chunks_mut(bytes).enumerate() {
+            scope.spawn(move || render((i + 1) * rows, band));
+        }
+        render(0, first);
+    });
+}
+
 fn fill_fast_preview_premultiplied_bgra(
     source: &CapturedImage,
     width: u32,
@@ -2382,49 +2438,55 @@ fn fill_fast_preview_premultiplied_bgra(
     } else if u64::from(width) * u64::from(height) > BILINEAR_PREVIEW_MAX_PIXELS
         || (src_w == 1 && src_h == 1)
     {
-        let x_map: Vec<usize> = (0..dst_w)
-            .map(|dx| {
-                ((dx as u64 * 2 + 1) * src_w as u64 / (dst_w as u64 * 2)).min(src_w as u64 - 1)
-                    as usize
-            })
-            .collect();
-        for (dy, dst_row) in dst_pixels.chunks_exact_mut(dst_w).enumerate() {
-            let sy = ((dy as u64 * 2 + 1) * src_h as u64 / (dst_h as u64 * 2)).min(src_h as u64 - 1)
-                as usize;
-            let src_row = &src_pixels[sy * src_w..(sy + 1) * src_w];
-            for (dst_px, &sx) in dst_row.iter_mut().zip(&x_map) {
-                *dst_px = premultiply_bgra(src_row[sx]);
-            }
-        }
+        scaled::preview(
+            source,
+            (width, height),
+            View {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            },
+            penetrate,
+            dst,
+        );
+        return;
     } else {
         const MASK_LOW8_PER_16: u64 = 0x00ff_00ff_00ff_00ff;
         const ROUND_HALF_8: u64 = 0x0080_0080_0080_0080;
         let x_samples: Vec<(usize, usize, u32)> = (0..dst_w)
             .map(|dx| bilinear_sample_coord(dx, src_w, dst_w))
             .collect();
-        for (dy, dst_row) in dst_pixels.chunks_exact_mut(dst_w).enumerate() {
-            let (y0, y1, wy) = bilinear_sample_coord(dy, src_h, dst_h);
-            let wy_inv = u64::from(256 - wy);
-            let wy = u64::from(wy);
-            let row0 = &src_pixels[y0 * src_w..(y0 + 1) * src_w];
-            let row1 = &src_pixels[y1 * src_w..(y1 + 1) * src_w];
-            for (dst_px, &(x0, x1, wx)) in dst_row.iter_mut().zip(&x_samples) {
-                let wx_inv = u64::from(256 - wx);
-                let wx = u64::from(wx);
-                let top = unpack_bgra_u64(row0[x0]) * wx_inv + unpack_bgra_u64(row0[x1]) * wx;
-                let bot = unpack_bgra_u64(row1[x0]) * wx_inv + unpack_bgra_u64(row1[x1]) * wx;
-                let top_r = ((top + ROUND_HALF_8) >> 8) & MASK_LOW8_PER_16;
-                let bot_r = ((bot + ROUND_HALF_8) >> 8) & MASK_LOW8_PER_16;
-                let blended =
-                    ((top_r * wy_inv + bot_r * wy + ROUND_HALF_8) >> 8) & MASK_LOW8_PER_16;
-                *dst_px = premultiply_bgra([
-                    blended as u8,
-                    (blended >> 16) as u8,
-                    (blended >> 32) as u8,
-                    (blended >> 48) as u8,
-                ]);
+        preview_bands(width, height, dst, |start, band| {
+            for (dy, dst_row) in band
+                .as_chunks_mut::<4>()
+                .0
+                .chunks_exact_mut(dst_w)
+                .enumerate()
+            {
+                let (y0, y1, wy) = bilinear_sample_coord(start + dy, src_h, dst_h);
+                let wy_inv = u64::from(256 - wy);
+                let wy = u64::from(wy);
+                let row0 = &src_pixels[y0 * src_w..(y0 + 1) * src_w];
+                let row1 = &src_pixels[y1 * src_w..(y1 + 1) * src_w];
+                for (dst_px, &(x0, x1, wx)) in dst_row.iter_mut().zip(&x_samples) {
+                    let wx_inv = u64::from(256 - wx);
+                    let wx = u64::from(wx);
+                    let top = unpack_bgra_u64(row0[x0]) * wx_inv + unpack_bgra_u64(row0[x1]) * wx;
+                    let bot = unpack_bgra_u64(row1[x0]) * wx_inv + unpack_bgra_u64(row1[x1]) * wx;
+                    let top_r = ((top + ROUND_HALF_8) >> 8) & MASK_LOW8_PER_16;
+                    let bot_r = ((bot + ROUND_HALF_8) >> 8) & MASK_LOW8_PER_16;
+                    let blended =
+                        ((top_r * wy_inv + bot_r * wy + ROUND_HALF_8) >> 8) & MASK_LOW8_PER_16;
+                    *dst_px = premultiply_bgra([
+                        blended as u8,
+                        (blended >> 16) as u8,
+                        (blended >> 32) as u8,
+                        (blended >> 48) as u8,
+                    ]);
+                }
             }
-        }
+        });
     }
     if penetrate {
         draw_penetration_border_pixels(dst, width, height);
@@ -2655,18 +2717,36 @@ fn fill_fast_transformed_preview_premultiplied_bgra(
 
 fn fast_scale_premultiplied_dib(
     source: &CapturedImage,
-    width: u32,
-    height: u32,
-    penetrate: bool,
+    key: &PinRenderKey,
     reusable: Option<Dib>,
 ) -> Result<Dib> {
+    let (width, height) = key.buffer_size();
     let dib = match reusable {
         Some(dib) if dib.width == width && dib.height == height => dib,
         _ => Dib::new(width, height)?,
     };
-    let byte_len = width as usize * height as usize * 4;
-    let dst = unsafe { std::slice::from_raw_parts_mut(dib.bits, byte_len) };
-    fill_fast_preview_premultiplied_bgra(source, width, height, penetrate, dst);
+    // SAFETY: take_reusable_dib checks both dimensions. Until presentation,
+    // the pin exclusively owns the entire 32-bit top-down DIB.
+    let len = width as usize * height as usize * 4;
+    let pixels = unsafe { std::slice::from_raw_parts_mut(dib.bits, len) };
+    if key.view.is_none() && u64::from(width) * u64::from(height) <= BILINEAR_PREVIEW_MAX_PIXELS {
+        fill_fast_preview_premultiplied_bgra(source, width, height, key.penetrate, pixels);
+    } else {
+        let view = key.view.unwrap_or(View {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        });
+        preview_bands(width, height, pixels, |start, band| {
+            let stripe = View {
+                y: view.y + start as u32,
+                height: (band.len() / (width as usize * 4)) as u32,
+                ..view
+            };
+            scaled::preview(source, (key.width, key.height), stripe, key.penetrate, band);
+        });
+    }
     Ok(dib)
 }
 
@@ -3045,8 +3125,10 @@ impl PinState {
         self.toolbar_hover = None;
         self.toolbar_pressed = None;
         self.cancel_refine();
+        self.flush_dirty_meta();
         self.info.visible = false;
         self.temporary_visibility.visible.set([false; 2]);
+        self.temporary_visibility.needs_present.set(true);
         unsafe {
             let capture = GetCapture();
             if capture == self.host || capture == self.toolbar {
@@ -3060,6 +3142,7 @@ impl PinState {
     }
 
     fn cancel_refine(&mut self) {
+        self.refine_timer_deferred = false;
         self.refine_generation = self.refine_generation.wrapping_add(1);
         self.refine.clear_stale(self.refine_generation);
         if !self.host.is_invalid() {
@@ -3277,18 +3360,7 @@ impl PinState {
             PinKeyAction::Move(delta) => {
                 self.info.bounds.x += delta.x;
                 self.info.bounds.y += delta.y;
-                unsafe {
-                    SetWindowPos(
-                        self.host,
-                        None,
-                        self.info.bounds.x as i32,
-                        self.info.bounds.y as i32,
-                        0,
-                        0,
-                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                    )?;
-                }
-                self.position_toolbar()?;
+                self.move_host(self.host)?;
                 self.queue_dirty_meta();
             }
             PinKeyAction::Event(action) => self
@@ -3383,14 +3455,43 @@ impl PinState {
     }
 
     fn queue_dirty(&self) {
+        self.clear_dirty_meta_timer();
         self.events
             .borrow_mut()
             .push(Pending::Dirty(self.info.id.clone()));
     }
     fn queue_dirty_meta(&self) {
+        self.clear_dirty_meta_timer();
         self.events
             .borrow_mut()
             .push(Pending::DirtyMeta(self.info.id.clone()));
+    }
+    fn schedule_dirty_meta(&self, hwnd: HWND) {
+        self.meta_dirty_pending.set(true);
+        if !hwnd.is_invalid() {
+            unsafe {
+                SetTimer(Some(hwnd), META_FLUSH_TIMER_ID, META_FLUSH_DELAY_MS, None);
+            }
+        }
+    }
+    fn clear_dirty_meta_timer(&self) {
+        if !self.host.is_invalid() {
+            unsafe {
+                let _ = KillTimer(Some(self.host), META_FLUSH_TIMER_ID);
+            }
+        }
+    }
+    fn clear_dirty_meta_pending(&self) {
+        self.meta_dirty_pending.set(false);
+        self.clear_dirty_meta_timer();
+    }
+    fn flush_dirty_meta(&self) {
+        self.clear_dirty_meta_timer();
+        if self.meta_dirty_pending.get() {
+            self.events
+                .borrow_mut()
+                .push(Pending::DirtyMeta(self.info.id.clone()));
+        }
     }
     fn styles(&self, hwnd: HWND) -> Result<()> {
         unsafe {
@@ -3460,6 +3561,7 @@ impl PinState {
     fn current_render_key(&self) -> PinRenderKey {
         let (width, height) = self.expanded_display_size();
         PinRenderKey {
+            view: self.viewport,
             scene_revision: self.scene.revision(),
             selected: self.scene.selected(),
             highlight_range: self.ocr.as_ref().and_then(PinTextSelection::selected_range),
@@ -3632,14 +3734,15 @@ impl PinState {
             return Ok(());
         }
         let reusable_dib = if self.target.is_none() {
-            self.take_reusable_dib(key.width, key.height)
+            let (w, h) = key.buffer_size();
+            self.take_reusable_dib(w, h)
         } else {
             self.preview_cache = None;
             self.render_cache = None;
             None
         };
         let (content, composed) = self.prepare_composed_image()?;
-        let image = build_refined_image(&composed, key.width, key.height, key.penetrate)?;
+        let image = key.refine(&composed)?;
         let dib = if self.target.is_none() {
             Some(self.decorate_dib(premultiplied_dib_into(&image, reusable_dib)?))
         } else {
@@ -3676,24 +3779,28 @@ impl PinState {
                     )
                 })
                 .collect::<Vec<_>>();
-            editor.reposition(hwnd, &points, Point::default(), self.display_scale());
+            let (x, y) = self.view_offset();
+            let scale = self.display_scale();
+            editor.reposition(
+                hwnd,
+                &points,
+                Point {
+                    x: x as f64 / scale,
+                    y: y as f64 / scale,
+                },
+                scale,
+            );
         }
     }
 
     fn present_static_dib(&self, hwnd: HWND, dib: &Dib, opacity: f64) -> Result<()> {
         unsafe {
-            SetWindowPos(
-                hwnd,
-                None,
-                self.info.bounds.x as i32,
-                self.info.bounds.y as i32,
-                dib.width as i32,
-                dib.height as i32,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            )?;
+            // UpdateLayeredWindow moves and sizes atomically. A preceding
+            // SetWindowPos would invalidate the client and expose a stale frame.
+            let (x, y) = self.view_offset();
             let pos = POINT {
-                x: self.info.bounds.x as i32,
-                y: self.info.bounds.y as i32,
+                x: self.info.bounds.x as i32 + x,
+                y: self.info.bounds.y as i32 + y,
             };
             let size = SIZE {
                 cx: dib.width as i32,
@@ -3717,8 +3824,29 @@ impl PinState {
                 Some(&blend),
                 ULW_ALPHA,
             )?;
+            self.temporary_visibility.needs_present.set(false);
         }
         Ok(())
+    }
+
+    fn can_skip_static_paint(&self) -> bool {
+        if self.target.is_some()
+            || self.collapsed
+            || self.temporary_visibility.needs_present.get()
+            || self.privacy.is_in_flight()
+            || self.privacy_notice().is_some()
+        {
+            return false;
+        }
+        let key = self.current_render_key();
+        self.preview_cache
+            .as_ref()
+            .is_some_and(|preview| preview.key == key && self.content_matches(&preview.content))
+            || (self.render_cache_matches(&key)
+                && self
+                    .render_cache
+                    .as_ref()
+                    .is_some_and(|cache| cache.dib.is_some()))
     }
 
     fn current_privacy_snapshot(&self) -> Option<PinPrivacySnapshot> {
@@ -4006,6 +4134,7 @@ impl PinState {
         if self.collapsed || self.target.is_some() || self.privacy_notice().is_some() {
             return self.draw(hwnd);
         }
+        self.viewport = self.visible_view(PAN_MARGIN);
         let (expanded_width, expanded_height) = self.expanded_display_size();
         self.info.bounds.width = f64::from(expanded_width);
         self.info.bounds.height = f64::from(expanded_height);
@@ -4022,10 +4151,8 @@ impl PinState {
             let opacity = self.effective_opacity();
             self.present_static_dib(hwnd, &preview.dib, opacity)?;
             self.position_toolbar()?;
-            if !self.toolbar.is_invalid() && unsafe { IsWindowVisible(self.toolbar).as_bool() } {
-                self.draw_toolbar()?;
-            }
             if needs_refine {
+                self.refine_timer_deferred = false;
                 unsafe {
                     SetTimer(Some(hwnd), REFINE_TIMER_ID, REFINE_DELAY_MS, None);
                 }
@@ -4039,7 +4166,7 @@ impl PinState {
         if max_pixels < ASYNC_REFINE_MIN_PIXELS {
             return self.draw(hwnd);
         }
-        if key.width == transformed_w && key.height == transformed_h {
+        if key.view.is_none() && key.width == transformed_w && key.height == transformed_h {
             self.cancel_refine();
             let reusable_dib = self.take_reusable_dib(key.width, key.height);
             let dib = self.decorate_dib(transformed_premultiplied_dib(
@@ -4057,12 +4184,9 @@ impl PinState {
                 needs_refine: false,
             });
             self.position_toolbar()?;
-            if !self.toolbar.is_invalid() && unsafe { IsWindowVisible(self.toolbar).as_bool() } {
-                self.draw_toolbar()?;
-            }
             return Ok(());
         }
-        let composed = if self.transform.is_identity() {
+        let composed = if key.view.is_some() || self.transform.is_identity() {
             Some(self.prepare_composed_image()?.1)
         } else {
             self.composed_cache
@@ -4072,18 +4196,14 @@ impl PinState {
                 })
                 .map(|composed| Arc::clone(&composed.image))
         };
+        self.refine_timer_deferred = false;
         self.refine_generation = self.refine_generation.wrapping_add(1);
         self.refine.clear_stale(self.refine_generation);
         // Release the previous scaled exact cache so interactive zoom does not hold duplicate DIBs.
-        let reusable_dib = self.take_reusable_dib(key.width, key.height);
+        let (w, h) = key.buffer_size();
+        let reusable_dib = self.take_reusable_dib(w, h);
         let dib = if let Some(composed) = composed {
-            fast_scale_premultiplied_dib(
-                &composed,
-                key.width,
-                key.height,
-                key.penetrate,
-                reusable_dib,
-            )?
+            fast_scale_premultiplied_dib(&composed, &key, reusable_dib)?
         } else {
             fast_transform_scale_premultiplied_dib(
                 &base,
@@ -4106,9 +4226,6 @@ impl PinState {
             needs_refine: true,
         });
         self.position_toolbar()?;
-        if !self.toolbar.is_invalid() && unsafe { IsWindowVisible(self.toolbar).as_bool() } {
-            self.draw_toolbar()?;
-        }
         unsafe {
             SetTimer(Some(hwnd), REFINE_TIMER_ID, REFINE_DELAY_MS, None);
         }
@@ -4129,6 +4246,11 @@ impl PinState {
         if !preview.needs_refine {
             return Ok(());
         }
+        if self.drag.is_some() {
+            self.refine_timer_deferred = true;
+            return Ok(());
+        }
+        self.refine_timer_deferred = false;
         let key = self.current_render_key();
         if preview.key != key || !self.content_matches(&preview.content) {
             return self.draw(hwnd);
@@ -4171,6 +4293,9 @@ impl PinState {
     }
 
     fn apply_ready_refine(&mut self, hwnd: HWND) -> Result<()> {
+        if self.drag.is_some() {
+            return Ok(());
+        }
         let Some(result) = self.refine.take_ready() else {
             return Ok(());
         };
@@ -4187,8 +4312,8 @@ impl PinState {
         let reusable_dib = self.take_reusable_dib(result.image.width, result.image.height);
         let dib = self.decorate_dib(premultiplied_dib_into(&result.image, reusable_dib)?);
         let opacity = self.effective_opacity();
-        self.info.bounds.width = f64::from(result.image.width);
-        self.info.bounds.height = f64::from(result.image.height);
+        self.info.bounds.width = f64::from(key.width);
+        self.info.bounds.height = f64::from(key.height);
         self.present_static_dib(hwnd, &dib, opacity)?;
         if let Some(composed) = result.composed {
             self.composed_cache = Some(PinComposedCache {
@@ -4211,9 +4336,22 @@ impl PinState {
         Ok(())
     }
 
+    fn resume_deferred_refine(&mut self, hwnd: HWND) -> Result<()> {
+        if self.closing || self.collapsed || self.target.is_some() || self.drag.is_some() {
+            return Ok(());
+        }
+        self.apply_ready_refine(hwnd)?;
+        if self.refine_timer_deferred {
+            self.refine_timer_deferred = false;
+            self.start_background_refine(hwnd)?;
+        }
+        Ok(())
+    }
+
     fn draw(&mut self, hwnd: HWND) -> Result<()> {
         self.invalidate_stale_privacy();
         let notice = self.privacy_notice();
+        self.viewport = self.visible_view(PAN_MARGIN);
         let (expanded_width, expanded_height) = self.expanded_display_size();
         self.info.bounds.width = f64::from(expanded_width);
         self.info.bounds.height = f64::from(expanded_height);
@@ -4274,8 +4412,6 @@ impl PinState {
                 .expect("prepared pin render cache");
             (cache.image.width, cache.image.height)
         };
-        self.info.bounds.width = width as f64;
-        self.info.bounds.height = height as f64;
         let badge = self.target.is_some().then(|| self.mask_close()).flatten();
         let overlaid = if notice.is_some() || badge.is_some() {
             let mut frame = self
@@ -4384,6 +4520,14 @@ impl PinState {
             };
             let orientation_changed = self.toolbar_above != above;
             self.toolbar_above = above;
+            if !orientation_changed
+                && self.toolbar_rect.x == f64::from(x)
+                && self.toolbar_rect.y == f64::from(y)
+                && self.toolbar_rect.width == f64::from(width)
+                && self.toolbar_rect.height == f64::from(height)
+            {
+                return Ok(());
+            }
             self.toolbar_rect = ui_rect(
                 f64::from(x),
                 f64::from(y),
@@ -4511,6 +4655,7 @@ impl PinState {
         self.toolbar_pressed = None;
         self.temporary_visibility.visible.set([false; 2]);
         self.cancel_refine();
+        self.clear_dirty_meta_timer();
         self.cancel_privacy(self.host);
         unsafe {
             let _ = KillTimer(Some(self.host), 2);
@@ -4688,7 +4833,10 @@ impl PinState {
 
     // Decorate just the display DIB once, never the source, export or refinement input.
     fn decorate_dib(&self, dib: Dib) -> Dib {
-        if let Some(button) = self.mask_close() {
+        if let Some(mut button) = self.mask_close() {
+            let (x, y) = self.view_offset();
+            button.0.x -= f64::from(x);
+            button.0.y -= f64::from(y);
             // SAFETY: a newly rendered, exclusively owned top-down 32-bit DIB.
             let pixels = unsafe {
                 std::slice::from_raw_parts_mut(
@@ -4912,10 +5060,11 @@ impl PinState {
 
     fn source_point(&self, point: Point) -> Point {
         let scale = self.display_scale();
+        let (x, y) = self.view_offset();
         self.transform.unmap_point(
             Point {
-                x: point.x / scale,
-                y: point.y / scale,
+                x: (point.x + f64::from(x)) / scale,
+                y: (point.y + f64::from(y)) / scale,
             },
             self.image.width as f64,
             self.image.height as f64,
@@ -5715,7 +5864,11 @@ unsafe extern "system" fn pin_proc(
                 WM_PAINT => {
                     let mut ps = PAINTSTRUCT::default();
                     BeginPaint(hwnd, &mut ps);
-                    let result = state.draw(hwnd);
+                    let result = if state.can_skip_static_paint() {
+                        Ok(())
+                    } else {
+                        state.draw(hwnd)
+                    };
                     let _ = EndPaint(hwnd, &ps);
                     result?;
                 }
@@ -5740,6 +5893,10 @@ unsafe extern "system" fn pin_proc(
                     }
                 }
                 WM_CLOSE => state.queue_close(),
+                WM_DESTROY => {
+                    state.flush_dirty_meta();
+                    return Ok(None);
+                }
                 WM_KEYDOWN => {
                     if state.editor.is_some() {
                         return Ok(None);
@@ -5787,6 +5944,9 @@ unsafe extern "system" fn pin_proc(
                 }
                 WM_TIMER if wparam.0 == PRIVACY_NOTICE_TIMER_ID => {
                     state.handle_privacy_notice_timer(hwnd)?;
+                }
+                WM_TIMER if wparam.0 == META_FLUSH_TIMER_ID => {
+                    state.flush_dirty_meta();
                 }
                 REFINE_READY_MESSAGE => {
                     state.apply_ready_refine(hwnd)?;
@@ -5861,11 +6021,13 @@ unsafe extern "system" fn pin_proc(
                         state.handle_key(PinKeyAction::DeleteSelected)?;
                         return Ok(Some(LRESULT(0)));
                     }
+                    let selected_before = state.scene.selected();
                     if !alt && state.begin_mark_edit(point) {
                         SetCapture(hwnd);
                         state.draw(hwnd)?;
                         return Ok(Some(LRESULT(0)));
                     }
+                    let mut needs_draw = state.scene.selected() != selected_before;
                     let (selection, highlight_changed) =
                         if state.text_selectable && state.tool.is_empty() {
                             state
@@ -5880,9 +6042,7 @@ unsafe extern "system" fn pin_proc(
                         } else {
                             (None, false)
                         };
-                    if highlight_changed {
-                        state.draw(hwnd)?;
-                    }
+                    needs_draw |= highlight_changed;
                     if matches!(selection, Some(PointerAction::SelectText)) {
                         let _ = SetForegroundWindow(hwnd);
                         let _ = SetFocus(Some(hwnd));
@@ -5892,6 +6052,7 @@ unsafe extern "system" fn pin_proc(
                         state.invalidate_render_caches();
                         state.mark_points = vec![point];
                         SetCapture(hwnd);
+                        needs_draw = true;
                     } else if !state.info.locked {
                         let mut cursor = POINT::default();
                         GetCursorPos(&mut cursor)?;
@@ -5910,7 +6071,9 @@ unsafe extern "system" fn pin_proc(
                         state.last_drag_x = cursor.x as f64;
                         SetCapture(hwnd);
                     }
-                    state.draw(hwnd)?;
+                    if needs_draw {
+                        state.draw(hwnd)?;
+                    }
                 }
                 WM_MOUSEMOVE => {
                     state.track_toolbar(hwnd)?;
@@ -5920,16 +6083,7 @@ unsafe extern "system" fn pin_proc(
                             GetCursorPos(&mut cursor)?;
                             state.info.bounds.x = origin.x + cursor.x as f64 - start.x;
                             state.info.bounds.y = origin.y + cursor.y as f64 - start.y;
-                            SetWindowPos(
-                                hwnd,
-                                None,
-                                state.info.bounds.x as i32,
-                                state.info.bounds.y as i32,
-                                0,
-                                0,
-                                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                            )?;
-                            state.position_toolbar()?;
+                            state.move_host(hwnd)?;
                             let delta = cursor.x as f64 - state.last_drag_x;
                             if delta.abs() > 12.0 {
                                 if delta.signum() != state.last_direction {
@@ -5967,16 +6121,7 @@ unsafe extern "system" fn pin_proc(
                         GetCursorPos(&mut cursor)?;
                         state.info.bounds.x = origin.x + cursor.x as f64 - start.x;
                         state.info.bounds.y = origin.y + cursor.y as f64 - start.y;
-                        SetWindowPos(
-                            hwnd,
-                            None,
-                            state.info.bounds.x as i32,
-                            state.info.bounds.y as i32,
-                            0,
-                            0,
-                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                        )?;
-                        state.position_toolbar()?;
+                        state.move_host(hwnd)?;
                         let delta = cursor.x as f64 - state.last_drag_x;
                         if delta.abs() > 12.0 {
                             if delta.signum() != state.last_direction {
@@ -6039,7 +6184,8 @@ unsafe extern "system" fn pin_proc(
                     }
                     let drawing = !state.mark_points.is_empty();
                     state.mark_points.clear();
-                    if state.drag.take().is_some() {
+                    let ended_drag = state.drag.take().is_some();
+                    if ended_drag {
                         state.queue_dirty_meta();
                     }
                     if message == WM_CANCELMODE && GetCapture() == hwnd {
@@ -6047,6 +6193,8 @@ unsafe extern "system" fn pin_proc(
                     }
                     if editing || drawing {
                         state.draw(hwnd)?;
+                    } else if ended_drag {
+                        state.resume_deferred_refine(hwnd)?;
                     }
                 }
                 WM_MOUSELEAVE => {
@@ -6079,6 +6227,7 @@ unsafe extern "system" fn pin_proc(
                     }
                     if state.drag.take().is_some() {
                         state.queue_dirty_meta();
+                        state.resume_deferred_refine(hwnd)?;
                     } else {
                         let (action, highlight_changed) = state
                             .ocr
@@ -6104,13 +6253,21 @@ unsafe extern "system" fn pin_proc(
                         state.info.opacity_pct =
                             (state.info.opacity_pct + delta * 5.0).clamp(5.0, 100.0);
                         state.draw_opacity(hwnd)?;
-                        state.queue_dirty_meta();
+                        state.schedule_dirty_meta(hwnd);
                     } else if !state.collapsed {
-                        state.info.scale_pct =
-                            (state.info.scale_pct * 1.1f64.powf(delta)).clamp(10.0, 800.0);
+                        let scale = (state.info.scale_pct * 1.1f64.powf(delta)).clamp(10.0, 800.0);
+                        if scale == state.info.scale_pct && !state.info.thumbnail {
+                            return Ok(Some(LRESULT(0)));
+                        }
+                        state.info.scale_pct = scale;
                         state.info.thumbnail = false;
                         state.draw_interactive(hwnd)?;
-                        state.queue_dirty_meta();
+                        state.schedule_dirty_meta(hwnd);
+                    }
+                }
+                WM_DISPLAYCHANGE if !state.collapsed && state.target.is_none() => {
+                    if state.viewport != state.visible_view(PAN_MARGIN) {
+                        state.draw_interactive(hwnd)?;
                     }
                 }
                 WM_DPICHANGED => {
@@ -6118,12 +6275,12 @@ unsafe extern "system" fn pin_proc(
                     let new_dpi = ((wparam.0 & 0xffff) as u32).max(96);
                     let old_dpi = state.last_dpi.max(96);
                     state.last_dpi = new_dpi;
-                    state.info.bounds.x = rect.left as f64;
-                    state.info.bounds.y = rect.top as f64;
-                    if state.collapsed {
-                        state.info.scale_pct = (state.info.scale_pct * f64::from(new_dpi)
-                            / f64::from(old_dpi))
-                        .clamp(10.0, 800.0);
+                    let (vx, vy) = state.view_offset();
+                    let ratio = f64::from(new_dpi) / f64::from(old_dpi);
+                    state.info.bounds.x = rect.left as f64 - (f64::from(vx) * ratio).round();
+                    state.info.bounds.y = rect.top as f64 - (f64::from(vy) * ratio).round();
+                    if state.collapsed || state.viewport.is_some() {
+                        state.info.scale_pct = (state.info.scale_pct * ratio).clamp(10.0, 800.0);
                     } else {
                         state.info.scale_pct = (rect.right - rect.left) as f64
                             / state.image_dimensions().0 as f64
@@ -9888,6 +10045,257 @@ mod interactive_scale_tests {
         assert!(wait_for_worker_idle(&worker, Duration::from_secs(5)));
 
         drop(manager);
+        std::fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    fn send_pointer_no_mods(hwnd: HWND, message: u32, x: i16, y: i16) {
+        let packed = u32::from(x as u16) | (u32::from(y as u16) << 16);
+        unsafe {
+            let mut keyboard = [0u8; 256];
+            GetKeyboardState(&mut keyboard).unwrap();
+            SetKeyboardState(&[0u8; 256]).unwrap();
+            SendMessageW(
+                hwnd,
+                message,
+                Some(WPARAM(0)),
+                Some(LPARAM(packed as isize)),
+            );
+            SetKeyboardState(&keyboard).unwrap();
+        }
+    }
+
+    #[test]
+    fn wheel_drag_and_paint_keep_preview_defer_refine_and_finish_crisp() -> Result<()> {
+        let _desktop = NATIVE_WINDOW_TEST_LOCK.lock().unwrap();
+        let directory = std::env::temp_dir().join(format!("orbment-pin-drag-zoom-{:?}", unsafe {
+            CoCreateGuid()?
+        }));
+        let mut manager = PinManager::new(&directory, Rc::new(D2dContext::new()?))?;
+        let id = manager.image_pin(synthetic_alpha_image(640, 480), Point { x: 40., y: 40. })?;
+        let _ = manager.poll();
+        let hwnd = manager.pins[&id].hwnd;
+
+        send_wheel(hwnd, -120, false);
+        let (preview_bits, target_size, worker) = {
+            let state = manager.pins[&id].state.borrow();
+            let preview = state.preview_cache.as_ref().unwrap();
+            assert!(preview.needs_refine);
+            assert!(state.render_cache.is_none());
+            (
+                preview.dib.bits,
+                state.expanded_display_size(),
+                state.refine.clone(),
+            )
+        };
+
+        // Immediate button down and WM_PAINT must keep the preview and avoid sync refine.
+        send_pointer_no_mods(hwnd, WM_LBUTTONDOWN, 20, 20);
+        unsafe {
+            SendMessageW(hwnd, WM_PAINT, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+        {
+            let state = manager.pins[&id].state.borrow();
+            assert!(state.drag.is_some());
+            assert!(state.render_cache.is_none());
+            let preview = state.preview_cache.as_ref().unwrap();
+            assert!(preview.needs_refine);
+            assert_eq!(preview.dib.bits, preview_bits);
+        }
+
+        // Refine timer firing mid-drag defers background work until release.
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_TIMER,
+                Some(WPARAM(REFINE_TIMER_ID)),
+                Some(LPARAM(0)),
+            );
+        }
+        {
+            let state = manager.pins[&id].state.borrow();
+            assert!(state.refine_timer_deferred);
+            assert!(state.render_cache.is_none());
+            let guard = worker
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(!guard.active && guard.pending.is_none());
+        }
+
+        // Releasing drag starts background refine.
+        send_pointer_no_mods(hwnd, WM_LBUTTONUP, 20, 20);
+        assert!(wait_for_refine_ready(&worker, Duration::from_secs(5)));
+
+        // A ready refine result arriving mid-drag is deferred, then applied on release.
+        send_pointer_no_mods(hwnd, WM_LBUTTONDOWN, 20, 20);
+        unsafe {
+            SendMessageW(hwnd, REFINE_READY_MESSAGE, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+        {
+            let state = manager.pins[&id].state.borrow();
+            assert!(state.drag.is_some());
+            assert!(state.render_cache.is_none());
+            assert!(state.preview_cache.is_some());
+            let guard = worker
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(guard.ready.is_some());
+        }
+        send_pointer_no_mods(hwnd, WM_LBUTTONUP, 20, 20);
+        drain_posted_refine_messages(hwnd);
+
+        let expected = {
+            let state = manager.pins[&id].state.borrow();
+            let composed = state.composed_cache.as_ref().unwrap().image.as_ref();
+            reference_triangle_resize(composed, target_size.0, target_size.1)?
+        };
+        {
+            let state = manager.pins[&id].state.borrow();
+            assert!(state.drag.is_none());
+            assert!(state.preview_cache.is_none());
+            let cache = state.render_cache.as_ref().unwrap();
+            assert_eq!((cache.image.width, cache.image.height), target_size);
+            assert_eq!(cache.image.pixels, expected.pixels);
+        }
+        assert!(wait_for_worker_idle(&worker, Duration::from_secs(5)));
+
+        // Hide/show marks the static surface for re-presentation on the next WM_PAINT.
+        manager.set_visible(&id, false)?;
+        manager.set_visible(&id, true)?;
+        assert!(
+            manager.pins[&id]
+                .state
+                .borrow()
+                .temporary_visibility
+                .needs_present
+                .get()
+        );
+        unsafe {
+            SendMessageW(hwnd, WM_PAINT, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+        assert!(
+            !manager.pins[&id]
+                .state
+                .borrow()
+                .temporary_visibility
+                .needs_present
+                .get()
+        );
+
+        // Clicking blank space still clears mark selection and OCR highlight.
+        {
+            let mut state = manager.pins[&id].state.borrow_mut();
+            state.info.scale_pct = 100.;
+            state.scene.add(
+                MarkKind::Rectangle {
+                    bounds: ui_rect(200., 200., 80., 60.),
+                },
+                MarkStyle::default(),
+            );
+            let bounds = orbment_core::ocr::OcrBoundingBox {
+                x: 320.,
+                y: 40.,
+                width: 80.,
+                height: 20.,
+            };
+            state.text_selectable = true;
+            let mut selection = PinTextSelection::new(OcrResult {
+                text: "Demo".into(),
+                lines: vec![orbment_core::ocr::OcrLine {
+                    text: "Demo".into(),
+                    bounding_box: bounds,
+                    words: vec![orbment_core::ocr::OcrWord {
+                        text: "Demo".into(),
+                        bounding_box: bounds,
+                    }],
+                }],
+            });
+            selection.select_word(Point { x: 340., y: 50. }, false);
+            state.ocr = Some(selection);
+            state.draw(hwnd)?;
+            assert!(state.scene.selected().is_some());
+            assert!(state.ocr.as_ref().unwrap().selected_range().is_some());
+        }
+        send_pointer_no_mods(hwnd, WM_LBUTTONDOWN, 10, 10);
+        send_pointer_no_mods(hwnd, WM_LBUTTONUP, 10, 10);
+        {
+            let state = manager.pins[&id].state.borrow();
+            assert!(state.scene.selected().is_none());
+            assert!(state.ocr.as_ref().unwrap().selected_range().is_none());
+            let cache = state.render_cache.as_ref().unwrap();
+            assert!(cache.key.selected.is_none());
+            assert!(cache.key.highlight_range.is_none());
+        }
+
+        drop(manager);
+        std::fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn wheel_metadata_coalesces_until_timer_and_flushes_on_hide_and_drop() -> Result<()> {
+        let _desktop = NATIVE_WINDOW_TEST_LOCK.lock().unwrap();
+        let directory =
+            std::env::temp_dir().join(format!("orbment-pin-meta-{:?}", unsafe { CoCreateGuid()? }));
+        let (id, final_scale) = {
+            let mut manager = PinManager::new(&directory, Rc::new(D2dContext::new()?))?;
+            let id =
+                manager.image_pin(synthetic_alpha_image(320, 240), Point { x: 40., y: 40. })?;
+            let _ = manager.poll();
+            let hwnd = manager.pins[&id].hwnd;
+            let stored_scale = |manager: &PinManager| -> Result<f64> {
+                Ok(manager.db.query_row(
+                    "SELECT scale_pct FROM pin_records WHERE id=?1",
+                    [&id],
+                    |row| row.get(0),
+                )?)
+            };
+
+            send_wheel(hwnd, -120, false);
+            send_wheel(hwnd, -120, false);
+            let zoomed = manager.pins[&id].state.borrow().info.scale_pct;
+            assert!(manager.pins[&id].state.borrow().meta_dirty_pending.get());
+            assert!(manager.poll().is_empty());
+            assert_eq!(stored_scale(&manager)?, 100.0);
+
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_TIMER,
+                    Some(WPARAM(META_FLUSH_TIMER_ID)),
+                    Some(LPARAM(0)),
+                );
+            }
+            assert!(manager.poll().is_empty());
+            assert!(!manager.pins[&id].state.borrow().meta_dirty_pending.get());
+            assert_eq!(stored_scale(&manager)?, zoomed);
+
+            // Hiding flushes pending wheel metadata immediately.
+            send_wheel(hwnd, 120, false);
+            let hidden_scale = manager.pins[&id].state.borrow().info.scale_pct;
+            manager.set_visible(&id, false)?;
+            assert!(!manager.pins[&id].state.borrow().meta_dirty_pending.get());
+            assert_eq!(stored_scale(&manager)?, hidden_scale);
+
+            // Dropping the manager without polling still persists pending wheel metadata.
+            manager.set_visible(&id, true)?;
+            send_wheel(hwnd, 120, false);
+            let final_scale = manager.pins[&id].state.borrow().info.scale_pct;
+            assert!(manager.pins[&id].state.borrow().meta_dirty_pending.get());
+            drop(manager);
+            (id, final_scale)
+        };
+
+        let db = orbment_core::db::open(&directory)?;
+        let persisted: f64 = db.query_row(
+            "SELECT scale_pct FROM pin_records WHERE id=?1",
+            [&id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(persisted, final_scale);
+        drop(db);
         std::fs::remove_dir_all(directory)?;
         Ok(())
     }
