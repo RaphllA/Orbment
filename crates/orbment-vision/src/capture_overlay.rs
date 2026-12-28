@@ -2156,25 +2156,25 @@ const CAPTURE_TOOLS: [ToolbarIcon; 19] = [
     ToolbarIcon::Cancel,
     ToolbarIcon::Copy,
 ];
-const CAPTURE_PANEL_BG: u32 = 0xfffdfcf9;
-const CAPTURE_SIDEBAR_BG: u32 = 0xfff5f3ec;
-const CAPTURE_MID_BG: u32 = 0xffeeebe2;
-const CAPTURE_PRESSED_BG: u32 = 0xffe3e4dd;
-const CAPTURE_TEXT_PRIMARY: u32 = 0xff1d2421;
-const CAPTURE_TEXT_SECONDARY: u32 = 0xff64706b;
-const CAPTURE_ACCENT: u32 = 0xff186a5b;
-const CAPTURE_ACCENT_HOVER: u32 = 0xff14594c;
-const CAPTURE_ACCENT_PRESSED: u32 = 0xff0f473d;
-const CAPTURE_SELECTED_BG: u32 = 0xffe6ede6;
-const CAPTURE_SELECTED_HOVER: u32 = 0xffdbe7dd;
-const CAPTURE_SELECTED_PRESSED: u32 = 0xffcfe0d2;
-const CAPTURE_BORDER: u32 = 0xffe3e4dd;
-const CAPTURE_SWATCH_BORDER: u32 = 0xffcbd0c8;
+pub(crate) const CAPTURE_PANEL_BG: u32 = 0xfffdfcf9;
+pub(crate) const CAPTURE_SIDEBAR_BG: u32 = 0xfff5f3ec;
+pub(crate) const CAPTURE_MID_BG: u32 = 0xffeeebe2;
+pub(crate) const CAPTURE_PRESSED_BG: u32 = 0xffe3e4dd;
+pub(crate) const CAPTURE_TEXT_PRIMARY: u32 = 0xff1d2421;
+pub(crate) const CAPTURE_TEXT_SECONDARY: u32 = 0xff64706b;
+pub(crate) const CAPTURE_ACCENT: u32 = 0xff186a5b;
+pub(crate) const CAPTURE_ACCENT_HOVER: u32 = 0xff14594c;
+pub(crate) const CAPTURE_ACCENT_PRESSED: u32 = 0xff0f473d;
+pub(crate) const CAPTURE_SELECTED_BG: u32 = 0xffe6ede6;
+pub(crate) const CAPTURE_SELECTED_HOVER: u32 = 0xffdbe7dd;
+pub(crate) const CAPTURE_SELECTED_PRESSED: u32 = 0xffcfe0d2;
+pub(crate) const CAPTURE_BORDER: u32 = 0xffe3e4dd;
+pub(crate) const CAPTURE_SWATCH_BORDER: u32 = 0xffcbd0c8;
 const CAPTURE_DANGER: u32 = 0xffc63d38;
 const CAPTURE_DANGER_HOVER: u32 = 0xfff9e8e7;
 const CAPTURE_DANGER_PRESSED: u32 = 0xfff2d5d3;
 const CAPTURE_SHADOW_RGB: u32 = 0x001d2421;
-const CAPTURE_CONTROL_RADIUS: f64 = 8.0;
+pub(crate) const CAPTURE_CONTROL_RADIUS: f64 = 8.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CaptureBarItem {
@@ -2183,10 +2183,10 @@ enum CaptureBarItem {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct CaptureDivider {
-    x: f64,
-    y0: f64,
-    y1: f64,
+pub(crate) struct CaptureDivider {
+    pub(crate) x: f64,
+    pub(crate) y0: f64,
+    pub(crate) y1: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -2577,15 +2577,15 @@ fn layout_style_items(
     (width, height, items, dividers)
 }
 
-struct MosaicStyleBarLayout {
-    width: f64,
-    height: f64,
-    items: Vec<(usize, Rect)>,
-    dividers: Vec<CaptureDivider>,
-    strength_rect: Rect,
+pub(crate) struct MosaicStyleBarLayout {
+    pub(crate) width: f64,
+    pub(crate) height: f64,
+    pub(crate) items: Vec<(usize, Rect)>,
+    pub(crate) dividers: Vec<CaptureDivider>,
+    pub(crate) strength_rect: Rect,
 }
 
-fn mosaic_mode_short_label(mode: MosaicMode) -> &'static str {
+pub(crate) fn mosaic_mode_short_label(mode: MosaicMode) -> &'static str {
     match mode {
         MosaicMode::Pixel => "像素",
         MosaicMode::Gaussian => "模糊",
@@ -2597,7 +2597,7 @@ fn mosaic_mode_short_label(mode: MosaicMode) -> &'static str {
     }
 }
 
-fn layout_mosaic_style_items(scale: f64, max_width: f64) -> MosaicStyleBarLayout {
+pub(crate) fn layout_mosaic_style_items(scale: f64, max_width: f64) -> MosaicStyleBarLayout {
     let pad_x = 7. * scale;
     let pad_y = 6. * scale;
     let item_h = 28. * scale;
@@ -2709,10 +2709,10 @@ fn layout_mosaic_style_items(scale: f64, max_width: f64) -> MosaicStyleBarLayout
         strength_rect,
     }
 }
-const COLORS: [u32; 7] = [
+pub(crate) const COLORS: [u32; 7] = [
     0xff1677ff, 0xfff5222d, 0xfffaad14, 0xff52c41a, 0xff13c2c2, 0xff262626, 0xffffffff,
 ];
-const WIDTHS: [f64; 5] = [2.0, 4.0, 8.0, 12.0, 18.0];
+pub(crate) const WIDTHS: [f64; 5] = [2.0, 4.0, 8.0, 12.0, 18.0];
 const COLOR_FORMATS: [&str; 9] = [
     "%HEX", "%RGB", "%HSL", "%HSB", "%CMYK", "%Oklab", "%Oklch", "%Lab", "%BGR",
 ];
@@ -2828,7 +2828,7 @@ impl UiCanvas {
         self.rounded(rect, radius, 0xfff8fafc, None);
         self.rounded(rect, radius, 0xffcbd5e1, Some(scale as f32));
     }
-    fn capture_panel(&mut self, rect: Rect, scale: f64) {
+    pub(crate) fn capture_panel(&mut self, rect: Rect, scale: f64) {
         let radius = CAPTURE_CONTROL_RADIUS * scale;
         for (spread, alpha) in [(3.0, 5), (2.0, 9), (1.0, 14)] {
             let spread = spread * scale;
@@ -2888,11 +2888,11 @@ impl UiCanvas {
             Some((border_width * scale) as f32),
         );
     }
-    fn capture_tooltip_box(&mut self, text: &tiny_skia::Pixmap, rect: Rect, scale: f64) {
+    pub(crate) fn capture_tooltip_box(&mut self, text: &tiny_skia::Pixmap, rect: Rect, scale: f64) {
         self.capture_badge(rect, scale, CAPTURE_BORDER, 1.0);
         self.centered(text, rect);
     }
-    fn capture_divider(&mut self, divider: CaptureDivider, scale: f64) {
+    pub(crate) fn capture_divider(&mut self, divider: CaptureDivider, scale: f64) {
         self.line(
             &[(divider.x, divider.y0), (divider.x, divider.y1)],
             CAPTURE_BORDER,
@@ -3251,7 +3251,7 @@ fn tooltip_bounds(text: &tiny_skia::Pixmap, anchor: Point, scale: f64, viewport:
     ui_rect(x, y, width, height)
 }
 
-fn capture_tooltip_bounds(
+pub(crate) fn capture_tooltip_bounds(
     text: &tiny_skia::Pixmap,
     button: Rect,
     stack_top: f64,
@@ -3605,7 +3605,11 @@ fn boxes_intersect(a: &D3D11_BOX, b: &D3D11_BOX) -> bool {
     a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
 }
 
-fn overlay_bounds(mark: &Mark, label: Option<&tiny_skia::Pixmap>, clip: Rect) -> Option<D3D11_BOX> {
+pub(crate) fn overlay_bounds(
+    mark: &Mark,
+    label: Option<&tiny_skia::Pixmap>,
+    clip: Rect,
+) -> Option<D3D11_BOX> {
     let pad = (mark.style.width * 0.5 + 2.).ceil().max(2.);
     let shift = |point: Point| Point {
         x: point.x + clip.x,
@@ -3797,8 +3801,29 @@ impl MarkPreview<'_> {
         (dy * self.clip.width as usize + dx) * 4
     }
 
-    /// Dirty bands cover antialiasing, selection chrome, arrowheads, rotated labels and mosaic blocks.
     fn regions(&self) -> Vec<D3D11_BOX> {
+        PreviewGeometry {
+            mark: &self.mark,
+            label: self.label.as_ref(),
+            clip: self.clip,
+            selected: self.selected,
+        }
+        .regions()
+    }
+}
+
+/// Both the screenshot overlay and scaled pins need the same stroke and
+/// selection bounds. Only the final projection into a window differs.
+pub(crate) struct PreviewGeometry<'a> {
+    pub mark: &'a Mark,
+    pub label: Option<&'a tiny_skia::Pixmap>,
+    pub clip: Rect,
+    pub selected: bool,
+}
+
+impl PreviewGeometry<'_> {
+    /// Dirty bands cover antialiasing, selection chrome, arrowheads, rotated labels and mosaic blocks.
+    pub(crate) fn regions(&self) -> Vec<D3D11_BOX> {
         let pad = (self.mark.style.width * 0.5 + 2.).ceil().max(7.);
         let shift = |point: Point| Point {
             x: point.x + self.clip.x,
@@ -3940,7 +3965,7 @@ impl MarkPreview<'_> {
                     );
                 }
             }
-            MarkKind::Brush { points } => {
+            MarkKind::Brush { points } | MarkKind::Highlighter { points } => {
                 if points.is_empty() {
                     return boxes;
                 }
@@ -4072,7 +4097,9 @@ impl MarkPreview<'_> {
         }
         boxes
     }
+}
 
+impl MarkPreview<'_> {
     fn prepare(
         &self,
         source: &Arc<CapturedImage>,

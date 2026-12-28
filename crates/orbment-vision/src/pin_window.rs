@@ -1,3 +1,5 @@
+mod edit_bar;
+mod mark_preview;
 mod scaled;
 mod viewport;
 use scaled::View;
@@ -964,6 +966,7 @@ struct PinState {
     composed_cache: Option<PinComposedCache>,
     preview_cache: Option<PinPreviewCache>,
     render_cache: Option<PinRenderCache>,
+    mark_preview: Option<mark_preview::PinMarkPreview>,
     refine: RefineWorker,
     refine_generation: u64,
     refine_timer_deferred: bool,
@@ -996,6 +999,7 @@ struct PinState {
     toolbar_pressed: Option<usize>,
     toolbar_above: bool,
     toolbar_rect: Rect,
+    edit_bar: edit_bar::EditBarState,
     collapsed: bool,
     last_dpi: u32,
     menu_open: bool,
@@ -1017,7 +1021,9 @@ impl PinWindow {
                 state.scene.restore_privacy_preview();
                 state.toolbar_hover = None;
                 state.toolbar_pressed = None;
+                state.edit_bar.close();
                 state.drag = None;
+                state.clear_mark_preview();
                 state.cancel_refine();
                 state.flush_dirty_meta();
                 state.temporary_visibility.needs_present.set(true);
@@ -1032,6 +1038,7 @@ impl PinWindow {
             }
             visible
                 && (state.scene.has_privacy_masks()
+                    || state.mark_preview.is_some()
                     || state
                         .preview_cache
                         .as_ref()
@@ -1424,8 +1431,11 @@ impl PinManager {
     }
     pub fn begin_annotation(&mut self, id: &str) -> Result<()> {
         let pin = self.pins.get(id).context("Pin not found")?;
-        pin.state.borrow_mut().tool = "rectangle".into();
-        Ok(())
+        let mut state = pin.state.borrow_mut();
+        if state.tool.is_empty() {
+            state.tool = "rectangle".into();
+        }
+        state.enter_edit_bar(pin.hwnd)
     }
     pub fn set_wake_hwnd(&mut self, hwnd: isize) {
         self.wake = Some(hwnd);
@@ -1453,6 +1463,12 @@ impl PinManager {
                     if GetCapture() == pin.hwnd {
                         let _ = ReleaseCapture();
                     }
+                } else if state.edit_bar.is_open()
+                    && !state.input_suspended()
+                    && !state.info.penetrate
+                    && !state.collapsed
+                {
+                    state.show_toolbar_window()?;
                 }
             }
         }
@@ -1652,6 +1668,7 @@ impl PinManager {
                 composed_cache: None,
                 preview_cache: None,
                 render_cache: None,
+                mark_preview: None,
                 refine: RefineWorker::default(),
                 refine_generation: 0,
                 refine_timer_deferred: false,
@@ -1684,6 +1701,7 @@ impl PinManager {
                 toolbar_pressed: None,
                 toolbar_above: false,
                 toolbar_rect: ui_rect(0., 0., 0., 0.),
+                edit_bar: edit_bar::EditBarState::default(),
                 collapsed: false,
                 last_dpi: GetDpiForWindow(hwnd).max(96),
                 menu_open: false,
@@ -1960,6 +1978,13 @@ impl PinManager {
             state.info.penetrate = penetrate;
             state.info.thumbnail = thumbnail;
             state.info.opacity_pct = opacity;
+            if penetrate {
+                state.edit_bar.close();
+                unsafe {
+                    let _ = ShowWindow(pin.toolbar, SW_HIDE);
+                    let _ = KillTimer(Some(pin.hwnd), 2);
+                }
+            }
             state.styles(pin.hwnd)?;
             state.draw(pin.hwnd)?;
         }
@@ -3097,11 +3122,15 @@ impl PinState {
         if self.collapsed == collapsed {
             return Ok(());
         }
+        let was_edit_open = self.edit_bar.is_open();
         if collapsed {
             self.scene.restore_privacy_preview();
             self.finish_editor(hwnd)?;
             self.finish_mark_edit();
             self.mark_points.clear();
+            self.exit_touchup();
+            self.tool.clear();
+            self.edit_bar.close();
             self.drag = None;
             self.cancel_refine();
             self.preview_cache = None;
@@ -3113,6 +3142,9 @@ impl PinState {
         }
         self.collapsed = collapsed;
         self.draw(hwnd)?;
+        if collapsed && was_edit_open {
+            self.hide_toolbar_outside();
+        }
         Ok(())
     }
 
@@ -3121,9 +3153,13 @@ impl PinState {
         self.finish_editor(self.host)?;
         self.finish_mark_edit();
         self.mark_points.clear();
+        self.exit_touchup();
+        self.tool.clear();
         self.drag = None;
         self.toolbar_hover = None;
         self.toolbar_pressed = None;
+        self.edit_bar.close();
+        self.clear_mark_preview();
         self.cancel_refine();
         self.flush_dirty_meta();
         self.info.visible = false;
@@ -3152,7 +3188,12 @@ impl PinState {
         }
     }
 
+    fn clear_mark_preview(&mut self) {
+        self.mark_preview = None;
+    }
+
     fn invalidate_render_caches(&mut self) {
+        self.clear_mark_preview();
         self.cancel_refine();
         self.base_cache = None;
         self.composed_cache = None;
@@ -3244,6 +3285,7 @@ impl PinState {
         self.text = None;
         self.info.kind = "image".into();
         self.tool.clear();
+        self.edit_bar.close();
         self.drag = None;
         self.collapsed = false;
     }
@@ -3329,13 +3371,33 @@ impl PinState {
             }
             PinKeyAction::Close if self.tool == "privacy" => {
                 self.exit_touchup();
-                self.draw(self.host)?;
+                self.draw_edit_feedback(self.host)?;
+            }
+            PinKeyAction::Close if self.edit_drag.is_some() || !self.mark_points.is_empty() => {
+                if self.edit_drag.take().is_some() {
+                    self.scene.cancel_edit();
+                }
+                self.mark_points.clear();
+                unsafe {
+                    if GetCapture() == self.host {
+                        let _ = ReleaseCapture();
+                    }
+                }
+                self.draw_edit_feedback(self.host)?;
+            }
+            PinKeyAction::Close if self.edit_bar.is_open() => {
+                self.finish_edit_bar(self.host)?;
+            }
+            PinKeyAction::Close if !self.tool.is_empty() || self.scene.selected().is_some() => {
+                self.tool.clear();
+                self.scene.clear_selection();
+                self.draw_edit_feedback(self.host)?;
             }
             PinKeyAction::Close if self.text_selection().is_some() => {
                 if let Some(ocr) = self.ocr.as_mut() {
                     ocr.clear();
                 }
-                self.draw(self.host)?;
+                self.draw_edit_feedback(self.host)?;
             }
             PinKeyAction::Close => self.queue_close(),
             PinKeyAction::DeleteSelected => {
@@ -3348,7 +3410,7 @@ impl PinState {
                             let _ = ReleaseCapture();
                         }
                     }
-                    self.draw(self.host)?;
+                    self.draw_edit_feedback(self.host)?;
                     self.queue_dirty();
                 }
             }
@@ -3376,7 +3438,7 @@ impl PinState {
                         self.scene.redo();
                     }
                     self.sync_redaction_state();
-                    self.draw(self.host)?;
+                    self.draw_edit_feedback(self.host)?;
                     self.queue_dirty();
                 }
             }
@@ -3830,12 +3892,14 @@ impl PinState {
     }
 
     fn can_skip_static_paint(&self) -> bool {
-        if self.target.is_some()
-            || self.collapsed
-            || self.temporary_visibility.needs_present.get()
-            || self.privacy.is_in_flight()
-            || self.privacy_notice().is_some()
+        if self.target.is_some() || self.collapsed || self.temporary_visibility.needs_present.get()
         {
+            return false;
+        }
+        if self.mark_preview.is_some() {
+            return true;
+        }
+        if self.privacy.is_in_flight() || self.privacy_notice().is_some() {
             return false;
         }
         let key = self.current_render_key();
@@ -4053,11 +4117,16 @@ impl PinState {
         Ok(())
     }
 
-    fn paint_privacy_notice(&self, image: &mut CapturedImage, notice: PrivacyNotice) -> Result<()> {
-        let w = f64::from(image.width);
-        let h = f64::from(image.height);
+    fn build_privacy_notice_badge(
+        &self,
+        notice: PrivacyNotice,
+        width: u32,
+        height: u32,
+    ) -> Result<Option<(CapturedImage, i32, i32)>> {
+        let w = f64::from(width);
+        let h = f64::from(height);
         if w < 28.0 || h < 20.0 {
-            return Ok(());
+            return Ok(None);
         }
         let scale = self.bar_scale();
         let (dot_color, border_color) = match notice {
@@ -4109,11 +4178,26 @@ impl PinState {
         let y = (10.0 * scale)
             .min((h - f64::from(canvas_h)).max(0.0))
             .round() as i32;
-        composite_image(image, &ui.image(), x, y);
+        Ok(Some((ui.image(), x, y)))
+    }
+
+    fn paint_privacy_notice(&self, image: &mut CapturedImage, notice: PrivacyNotice) -> Result<()> {
+        if let Some((badge, x, y)) =
+            self.build_privacy_notice_badge(notice, image.width, image.height)?
+        {
+            composite_image(image, &badge, x, y);
+        }
         Ok(())
     }
 
     fn draw_opacity(&mut self, hwnd: HWND) -> Result<()> {
+        if !self.collapsed
+            && self.target.is_none()
+            && let Some(preview) = &self.mark_preview
+        {
+            let opacity = self.effective_opacity();
+            return self.present_static_dib(hwnd, preview.dib(), opacity);
+        }
         if self.privacy_notice().is_some() {
             return self.draw(hwnd);
         }
@@ -4130,7 +4214,24 @@ impl PinState {
         self.draw(hwnd)
     }
 
+    // A zoomed pin must not resize the full image synchronously at press,
+    // release or on every style change. The final pass uses the same high
+    // quality resampler and cancellation rules as wheel zoom.
+    fn draw_edit_feedback(&mut self, hwnd: HWND) -> Result<()> {
+        self.invalidate_stale_privacy();
+        if self.expanded_display_size() == self.image_dimensions()
+            || self.collapsed
+            || self.target.is_some()
+            || self.privacy_notice().is_some()
+        {
+            return self.draw(hwnd);
+        }
+        self.draw_interactive(hwnd)?;
+        self.draw_toolbar()
+    }
+
     fn draw_interactive(&mut self, hwnd: HWND) -> Result<()> {
+        self.clear_mark_preview();
         if self.collapsed || self.target.is_some() || self.privacy_notice().is_some() {
             return self.draw(hwnd);
         }
@@ -4236,6 +4337,9 @@ impl PinState {
         if self.closing
             || self.collapsed
             || self.target.is_some()
+            || self.mark_preview.is_some()
+            || !self.mark_points.is_empty()
+            || self.edit_drag.is_some()
             || (!self.info.visible && self.temporary_visibility.depth.get() == 0)
         {
             return Ok(());
@@ -4293,7 +4397,11 @@ impl PinState {
     }
 
     fn apply_ready_refine(&mut self, hwnd: HWND) -> Result<()> {
-        if self.drag.is_some() {
+        if self.drag.is_some()
+            || self.mark_preview.is_some()
+            || !self.mark_points.is_empty()
+            || self.edit_drag.is_some()
+        {
             return Ok(());
         }
         let Some(result) = self.refine.take_ready() else {
@@ -4349,6 +4457,7 @@ impl PinState {
     }
 
     fn draw(&mut self, hwnd: HWND) -> Result<()> {
+        self.clear_mark_preview();
         self.invalidate_stale_privacy();
         let notice = self.privacy_notice();
         self.viewport = self.visible_view(PAN_MARGIN);
@@ -4490,6 +4599,9 @@ impl PinState {
         if self.toolbar.is_invalid() {
             return Ok(());
         }
+        if self.edit_bar.is_open() {
+            return self.position_edit_bar();
+        }
         let scale = self.toolbar_scale();
         let width = (f64::from(PIN_TOOLBAR_WIDTH) * scale).ceil() as i32;
         let height = (f64::from(PIN_TOOLBAR_HEIGHT) * scale).ceil() as i32;
@@ -4549,9 +4661,9 @@ impl PinState {
         }
         Ok(())
     }
-    fn track_toolbar(&mut self, hwnd: HWND) -> Result<()> {
+    fn show_toolbar_window(&mut self) -> Result<()> {
         unsafe {
-            if self.input_suspended() || self.info.penetrate {
+            if self.toolbar.is_invalid() || self.input_suspended() || self.info.penetrate {
                 return Ok(());
             }
             if !IsWindowVisible(self.toolbar).as_bool() {
@@ -4581,6 +4693,15 @@ impl PinState {
                 }
                 SetTimer(Some(self.host), 2, 75, None);
             }
+        }
+        Ok(())
+    }
+    fn track_toolbar(&mut self, hwnd: HWND) -> Result<()> {
+        unsafe {
+            if self.input_suspended() || self.info.penetrate {
+                return Ok(());
+            }
+            self.show_toolbar_window()?;
             let mut track = TRACKMOUSEEVENT {
                 cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                 dwFlags: TME_LEAVE,
@@ -4636,7 +4757,8 @@ impl PinState {
         }
     }
     fn hide_toolbar_outside(&mut self) {
-        if self.toolbar_pressed.is_some() || self.pointer_keeps_toolbar() {
+        if self.edit_bar.is_open() || self.toolbar_pressed.is_some() || self.pointer_keeps_toolbar()
+        {
             return;
         }
         unsafe {
@@ -4653,7 +4775,9 @@ impl PinState {
         self.info.visible = false;
         self.toolbar_hover = None;
         self.toolbar_pressed = None;
+        self.edit_bar.close();
         self.temporary_visibility.visible.set([false; 2]);
+        self.clear_mark_preview();
         self.cancel_refine();
         self.clear_dirty_meta_timer();
         self.cancel_privacy(self.host);
@@ -4685,6 +4809,9 @@ impl PinState {
     fn draw_toolbar(&self) -> Result<()> {
         if self.toolbar.is_invalid() {
             return Ok(());
+        }
+        if self.edit_bar.is_open() {
+            return self.draw_edit_bar();
         }
         let scale = self.toolbar_scale();
         let width = (f64::from(PIN_TOOLBAR_WIDTH) * scale).ceil() as u32;
@@ -4811,7 +4938,11 @@ impl PinState {
     }
 
     fn mask_close(&self) -> Option<crate::canvas_mark::MaskClose> {
-        if self.collapsed || !self.mark_points.is_empty() || self.tool == "eraser" {
+        if self.collapsed
+            || self.edit_drag.is_some()
+            || !self.mark_points.is_empty()
+            || self.tool == "eraser"
+        {
             return None;
         }
         let b = self.scene.selected_mark()?.mosaic_box()?;
@@ -4905,6 +5036,7 @@ impl PinState {
     }
 
     fn finish_mark_edit(&mut self) -> bool {
+        self.clear_mark_preview();
         if self.edit_drag.take().is_none() {
             return false;
         }
@@ -4922,22 +5054,7 @@ impl PinState {
         if !self.mark_points.is_empty() {
             self.invalidate_render_caches();
         }
-        let tool = match &mark.kind {
-            MarkKind::Rectangle { .. } | MarkKind::RoundedRectangle { .. } => "rectangle",
-            MarkKind::Ellipse { .. } => "ellipse",
-            MarkKind::Spotlight { .. } => "spotlight",
-            MarkKind::Brush { .. } => "pen",
-            MarkKind::Highlighter { .. } => "highlighter",
-            MarkKind::Arrow { .. } => "arrow",
-            MarkKind::Polyline { .. } => "polyline",
-            MarkKind::Magnifier { .. } => "magnifier",
-            MarkKind::Text { .. } => "text",
-            MarkKind::Watermark { .. } => "watermark",
-            MarkKind::Sequence { .. } => "sequence",
-            MarkKind::Mosaic { .. } => "mosaic",
-            MarkKind::AutoMosaic { .. } => "auto_mosaic",
-            MarkKind::Eraser { .. } => "eraser",
-        };
+        let tool = edit_bar::mark_tool_name(mark);
         let font = &mark.style.font;
         let text = VisionTextConfig {
             font: font.family.clone(),
@@ -4952,7 +5069,7 @@ impl PinState {
         };
         self.mark_config.common_color_argb = format!("{:08x}", mark.style.argb);
         let stroke = match tool {
-            "rectangle" | "ellipse" => &mut self.mark_config.geometry,
+            "rectangle" | "rounded" | "ellipse" => &mut self.mark_config.geometry,
             "arrow" => &mut self.mark_config.arrow,
             "polyline" => &mut self.mark_config.broken_line,
             "highlighter" => &mut self.mark_config.marker,
@@ -5350,7 +5467,7 @@ impl PinState {
         true
     }
     fn apply_menu_command(&mut self, hwnd: HWND, command: usize) -> Result<()> {
-        if matches!(command,30..=33|40..=50|70..=78) {
+        if matches!(command,30..=33|36|40..=50|70..=78) {
             self.exit_touchup();
             self.cancel_privacy(hwnd);
         }
@@ -5377,7 +5494,16 @@ impl PinState {
             }
             11 => self.info.topmost = !self.info.topmost,
             12 => self.info.locked = !self.info.locked,
-            13 => self.info.penetrate = !self.info.penetrate,
+            13 => {
+                self.info.penetrate = !self.info.penetrate;
+                if self.info.penetrate {
+                    self.edit_bar.close();
+                    unsafe {
+                        let _ = ShowWindow(self.toolbar, SW_HIDE);
+                        let _ = KillTimer(Some(self.host), 2);
+                    }
+                }
+            }
             14 => self.info.thumbnail = !self.info.thumbnail,
             15 => self
                 .events
@@ -5411,9 +5537,14 @@ impl PinState {
                     .borrow_mut()
                     .push(Pending::Action(self.info.id.clone(), action.into()));
             }
-            30 => {
+            30 | 36 => {
                 self.collapsed = false;
-                self.tool = "rectangle".into();
+                self.tool = if command == 36 {
+                    "rounded"
+                } else {
+                    "rectangle"
+                }
+                .into();
             }
             31 => {
                 self.collapsed = false;
@@ -5495,7 +5626,7 @@ impl PinState {
             _ => {}
         }
         self.styles(hwnd)?;
-        self.draw(hwnd)?;
+        self.draw_edit_feedback(hwnd)?;
         if matches!(command, 3 | 34 | 35) || updated_scene {
             self.queue_dirty();
         } else if matches!(command, 11..=14) {
@@ -5520,6 +5651,10 @@ impl PinState {
         }
         Some(match self.tool.as_str() {
             "rectangle" => MarkKind::Rectangle { bounds },
+            "rounded" => MarkKind::RoundedRectangle {
+                bounds,
+                radius: 12f64.min(bounds.width / 2.).min(bounds.height / 2.),
+            },
             "ellipse" => MarkKind::Ellipse { bounds },
             "spotlight" => MarkKind::Spotlight {
                 bounds,
@@ -5686,7 +5821,7 @@ impl PinState {
             return style;
         }
         let stroke = match self.tool.as_str() {
-            "rectangle" | "ellipse" => &self.mark_config.geometry,
+            "rectangle" | "rounded" | "ellipse" => &self.mark_config.geometry,
             "arrow" => &self.mark_config.arrow,
             "polyline" => &self.mark_config.broken_line,
             "highlighter" => &self.mark_config.marker,
@@ -5836,7 +5971,7 @@ unsafe extern "system" fn pin_proc(
                 let id = editor.mark_id;
                 match editor.handle_message(hwnd, message, wparam, lparam) {
                     EditResult::Changed => {
-                        state.draw(hwnd)?;
+                        state.draw_edit_feedback(hwnd)?;
                         return Ok(Some(LRESULT(0)));
                     }
                     EditResult::Commit(comment) => {
@@ -5844,7 +5979,7 @@ unsafe extern "system" fn pin_proc(
                         state.scene.commit_edit();
                         state.editor = None;
                         state.styles(hwnd)?;
-                        state.draw(hwnd)?;
+                        state.draw_edit_feedback(hwnd)?;
                         state.queue_dirty();
                         return Ok(Some(LRESULT(0)));
                     }
@@ -5852,7 +5987,7 @@ unsafe extern "system" fn pin_proc(
                         state.scene.cancel_edit();
                         state.editor = None;
                         state.styles(hwnd)?;
-                        state.draw(hwnd)?;
+                        state.draw_edit_feedback(hwnd)?;
                         return Ok(Some(LRESULT(0)));
                     }
                     EditResult::Unhandled => {}
@@ -5956,6 +6091,7 @@ unsafe extern "system" fn pin_proc(
                 }
                 WM_RBUTTONUP => {
                     if state.edit_drag.take().is_some() {
+                        state.clear_mark_preview();
                         state.scene.cancel_edit();
                         if GetCapture() == hwnd {
                             let _ = ReleaseCapture();
@@ -6024,7 +6160,9 @@ unsafe extern "system" fn pin_proc(
                     let selected_before = state.scene.selected();
                     if !alt && state.begin_mark_edit(point) {
                         SetCapture(hwnd);
-                        state.draw(hwnd)?;
+                        state.draw_mark_preview(hwnd)?;
+                        state.position_toolbar()?;
+                        state.draw_toolbar()?;
                         return Ok(Some(LRESULT(0)));
                     }
                     let mut needs_draw = state.scene.selected() != selected_before;
@@ -6049,10 +6187,18 @@ unsafe extern "system" fn pin_proc(
                         SetCapture(hwnd);
                     } else if !alt && !state.tool.is_empty() {
                         state.scene.clear_selection();
-                        state.invalidate_render_caches();
+                        state.clear_mark_preview();
                         state.mark_points = vec![point];
                         SetCapture(hwnd);
-                        needs_draw = true;
+                        if state.pending_mark().is_some()
+                            || selected_before.is_some()
+                            || highlight_changed
+                        {
+                            state.invalidate_render_caches();
+                            needs_draw = true;
+                        } else {
+                            state.cancel_refine();
+                        }
                     } else if !state.info.locked {
                         let mut cursor = POINT::default();
                         GetCursorPos(&mut cursor)?;
@@ -6072,7 +6218,7 @@ unsafe extern "system" fn pin_proc(
                         SetCapture(hwnd);
                     }
                     if needs_draw {
-                        state.draw(hwnd)?;
+                        state.draw_edit_feedback(hwnd)?;
                     }
                 }
                 WM_MOUSEMOVE => {
@@ -6113,9 +6259,9 @@ unsafe extern "system" fn pin_proc(
                     let alt = GetKeyState(VK_MENU.0 as i32) < 0;
                     if !state.mark_points.is_empty() {
                         state.mark_points.push(point);
-                        state.draw(hwnd)?;
+                        state.draw_mark_preview(hwnd)?;
                     } else if state.drag_mark(point) {
-                        state.draw(hwnd)?;
+                        state.draw_mark_preview(hwnd)?;
                     } else if let Some((start, origin)) = state.drag {
                         let mut cursor = POINT::default();
                         GetCursorPos(&mut cursor)?;
@@ -6184,6 +6330,7 @@ unsafe extern "system" fn pin_proc(
                     }
                     let drawing = !state.mark_points.is_empty();
                     state.mark_points.clear();
+                    let had_preview = state.mark_preview.take().is_some();
                     let ended_drag = state.drag.take().is_some();
                     if ended_drag {
                         state.queue_dirty_meta();
@@ -6191,8 +6338,8 @@ unsafe extern "system" fn pin_proc(
                     if message == WM_CANCELMODE && GetCapture() == hwnd {
                         let _ = ReleaseCapture();
                     }
-                    if editing || drawing {
-                        state.draw(hwnd)?;
+                    if editing || drawing || had_preview {
+                        state.draw_edit_feedback(hwnd)?;
                     } else if ended_drag {
                         state.resume_deferred_refine(hwnd)?;
                     }
@@ -6214,15 +6361,16 @@ unsafe extern "system" fn pin_proc(
                     }
                     let point = state.point(lparam);
                     if state.drag_mark(point) && state.finish_mark_edit() {
-                        state.draw(hwnd)?;
+                        state.draw_edit_feedback(hwnd)?;
                         state.queue_dirty();
                     }
                     if !state.mark_points.is_empty() {
                         if state.tool == "privacy" {
                             state.mark_points.push(point);
                         }
+                        state.clear_mark_preview();
                         state.commit_mark(hwnd)?;
-                        state.draw(hwnd)?;
+                        state.draw_edit_feedback(hwnd)?;
                         state.queue_dirty();
                     }
                     if state.drag.take().is_some() {
@@ -6239,7 +6387,7 @@ unsafe extern "system" fn pin_proc(
                             })
                             .unwrap_or((None, false));
                         if highlight_changed {
-                            state.draw(hwnd)?;
+                            state.draw_edit_feedback(hwnd)?;
                         }
                         if matches!(action, Some(PointerAction::SelectionMenu)) && state.text_popup
                         {
@@ -6357,7 +6505,6 @@ unsafe extern "system" fn pin_toolbar_proc(
         let Ok(mut state) = (*ptr).try_borrow_mut() else {
             return DefWindowProcW(hwnd, message, wparam, lparam);
         };
-        let mut deferred_menu: Option<(HWND, HMENU, POINT)> = None;
         let result = (|| -> Result<bool> {
             match message {
                 WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP
@@ -6378,19 +6525,33 @@ unsafe extern "system" fn pin_toolbar_proc(
                         x: (lparam.0 as u16 as i16) as f64,
                         y: ((lparam.0 >> 16) as u16 as i16) as f64,
                     };
-                    let hover = state.toolbar_hit(point);
-                    if hover != state.toolbar_hover {
-                        state.toolbar_hover = hover;
-                        state.draw_toolbar()?;
+                    if state.edit_bar.is_open() {
+                        let hover = state.edit_bar.hit_test(point);
+                        if hover != state.edit_bar.hover {
+                            state.edit_bar.hover = hover;
+                            state.draw_toolbar()?;
+                        }
+                    } else {
+                        let hover = state.toolbar_hit(point);
+                        if hover != state.toolbar_hover {
+                            state.toolbar_hover = hover;
+                            state.draw_toolbar()?;
+                        }
                     }
                 }
                 WM_MOUSELEAVE => {
-                    state.toolbar_hover = None;
-                    if state.toolbar_pressed.is_some() || state.pointer_keeps_toolbar() {
-                        state.draw_toolbar()?;
-                        SetTimer(Some(state.host), 2, 75, None);
+                    if state.edit_bar.is_open() {
+                        if state.edit_bar.hover.take().is_some() {
+                            state.draw_toolbar()?;
+                        }
                     } else {
-                        state.hide_toolbar_outside();
+                        state.toolbar_hover = None;
+                        if state.toolbar_pressed.is_some() || state.pointer_keeps_toolbar() {
+                            state.draw_toolbar()?;
+                            SetTimer(Some(state.host), 2, 75, None);
+                        } else {
+                            state.hide_toolbar_outside();
+                        }
                     }
                 }
                 WM_LBUTTONDOWN => {
@@ -6398,7 +6559,14 @@ unsafe extern "system" fn pin_toolbar_proc(
                         x: (lparam.0 as u16 as i16) as f64,
                         y: ((lparam.0 >> 16) as u16 as i16) as f64,
                     };
-                    if let Some(index) = state.toolbar_hit(point) {
+                    if state.edit_bar.is_open() {
+                        if let Some(hit) = state.edit_bar.hit_test(point) {
+                            state.edit_bar.pressed = Some(hit);
+                            state.edit_bar.hover = Some(hit);
+                            SetCapture(hwnd);
+                            state.draw_toolbar()?;
+                        }
+                    } else if let Some(index) = state.toolbar_hit(point) {
                         state.toolbar_pressed = Some(index);
                         state.toolbar_hover = Some(index);
                         SetCapture(hwnd);
@@ -6406,16 +6574,16 @@ unsafe extern "system" fn pin_toolbar_proc(
                     }
                 }
                 WM_CANCELMODE | WM_CAPTURECHANGED => {
-                    let had_press = state.toolbar_pressed.take().is_some();
+                    let had_compact = state.toolbar_pressed.take().is_some();
+                    let had_edit = state.edit_bar.pressed.take().is_some();
                     if message == WM_CANCELMODE && GetCapture() == hwnd {
                         let _ = ReleaseCapture();
                     }
-                    if had_press && IsWindowVisible(hwnd).as_bool() {
+                    if (had_compact || had_edit) && IsWindowVisible(hwnd).as_bool() {
                         state.draw_toolbar()?;
                     }
                 }
                 WM_LBUTTONUP => {
-                    let pressed = state.toolbar_pressed.take();
                     if GetCapture() == hwnd {
                         let _ = ReleaseCapture();
                     }
@@ -6424,18 +6592,26 @@ unsafe extern "system" fn pin_toolbar_proc(
                         x: (lparam.0 as u16 as i16) as f64,
                         y: ((lparam.0 >> 16) as u16 as i16) as f64,
                     };
+                    if state.edit_bar.is_open() {
+                        let pressed = state.edit_bar.pressed.take();
+                        let hit = state.edit_bar.hit_test(point);
+                        if let Some(target) = hit
+                            && pressed == Some(target)
+                        {
+                            state.handle_edit_bar_click(host, target)?;
+                        } else if pressed.is_some() && IsWindowVisible(hwnd).as_bool() {
+                            state.draw_toolbar()?;
+                        }
+                        return Ok(true);
+                    }
+                    let pressed = state.toolbar_pressed.take();
                     let hit = state.toolbar_hit(point);
                     if let Some(index) = hit
                         && pressed == Some(index)
                     {
                         match PIN_ACTIONS[index] {
                             PinToolbarAction::Annotate => {
-                                if IsWindowVisible(hwnd).as_bool() {
-                                    state.draw_toolbar()?;
-                                }
-                                if let Some((menu, cursor)) = state.build_menu(host, false)? {
-                                    deferred_menu = Some((host, menu, cursor));
-                                }
+                                state.enter_edit_bar(host)?;
                             }
                             PinToolbarAction::Privacy => {
                                 state.apply_menu_command(host, MENU_PRIVACY_MASK)?;
@@ -6501,9 +6677,6 @@ unsafe extern "system" fn pin_toolbar_proc(
             orbment_ui::wake(HWND(wake as *mut _));
         }
         drop(state);
-        if let Some((host, menu, cursor)) = deferred_menu {
-            run_deferred_menu(host, menu, cursor);
-        }
         if handled {
             LRESULT(0)
         } else {

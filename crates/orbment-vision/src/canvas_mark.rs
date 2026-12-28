@@ -277,6 +277,7 @@ impl Mark {
                 | MarkKind::RoundedRectangle { .. }
                 | MarkKind::Ellipse { .. }
                 | MarkKind::Brush { .. }
+                | MarkKind::Highlighter { .. }
                 | MarkKind::Arrow { .. }
                 | MarkKind::Polyline { .. }
                 | MarkKind::Text { .. }
@@ -1004,6 +1005,29 @@ impl Scene {
         Ok(image)
     }
 
+    /// Premultiplies `image` into BGRA and renders `marks` directly in premultiplied BGRA.
+    pub(crate) fn render_premultiplied_bgra(
+        marks: &[Mark],
+        image: &CapturedImage,
+        editor: Option<&ArrowCommentEditor>,
+        selected: Option<u64>,
+    ) -> Result<CapturedImage> {
+        image.validate()?;
+        let mut pixels = image.pixels.clone();
+        premultiply_bgra_pixels(&mut pixels);
+        Self::render_opaque_scene(
+            marks,
+            CapturedImage {
+                width: image.width,
+                height: image.height,
+                pixels,
+            },
+            editor,
+            None,
+            selected,
+        )
+    }
+
     pub(crate) fn render_scene(
         &self,
         image: &CapturedImage,
@@ -1598,6 +1622,48 @@ fn draw_shape_mark(canvas: &mut PixmapMut<'_>, mark: &Mark, swap_rb: bool) {
     }
 }
 
+pub(crate) fn premultiply_bgra_pixels(pixels: &mut [u8]) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        let alpha = pixel[3];
+        if alpha == 255 {
+            continue;
+        }
+        if alpha == 0 {
+            pixel[0] = 0;
+            pixel[1] = 0;
+            pixel[2] = 0;
+            continue;
+        }
+        for channel in &mut pixel[..3] {
+            *channel = ((u32::from(*channel) * u32::from(alpha) + 127) / 255) as u8;
+        }
+    }
+}
+
+pub(crate) fn paint_eraser_mask(mask: &mut Pixmap, points: &[Point], style: &MarkStyle) {
+    draw_path(
+        &mut mask.as_mut(),
+        points,
+        &paint_for(0xffffffff, false),
+        &mark_stroke(style),
+    );
+}
+
+#[inline]
+pub(crate) fn erase_pixel(dst: &mut [u8; 4], src: &[u8; 4], alpha: u8) {
+    if alpha == 0 {
+        return;
+    }
+    if alpha == 255 {
+        *dst = *src;
+        return;
+    }
+    let a = u32::from(alpha);
+    for c in 0..4 {
+        dst[c] = ((u32::from(dst[c]) * (255 - a) + u32::from(src[c]) * a + 127) / 255) as u8;
+    }
+}
+
 fn draw_mark(
     canvas: &mut PixmapMut<'_>,
     original: Option<&[u8]>,
@@ -1651,12 +1717,7 @@ fn draw_mark(
                 let original = original.context("Missing eraser source image")?;
                 let mut mask = Pixmap::new(canvas.width(), canvas.height())
                     .context("Cannot allocate eraser mask")?;
-                draw_path(
-                    &mut mask.as_mut(),
-                    points,
-                    &paint_for(0xffffffff, false),
-                    &stroke,
-                );
+                paint_eraser_mask(&mut mask, points, style);
                 for ((dst, src), alpha) in canvas
                     .data_mut()
                     .as_chunks_mut::<4>()
@@ -1665,18 +1726,7 @@ fn draw_mark(
                     .zip(original.as_chunks::<4>().0)
                     .zip(mask.data().as_chunks::<4>().0)
                 {
-                    let a = alpha[3] as u32;
-                    if a == 0 {
-                        continue;
-                    }
-                    if a == 255 {
-                        dst.copy_from_slice(src);
-                        continue;
-                    }
-                    for c in 0..4 {
-                        dst[c] =
-                            ((dst[c] as u32 * (255 - a) + src[c] as u32 * a + 127) / 255) as u8;
-                    }
+                    erase_pixel(dst, src, alpha[3]);
                 }
             } else {
                 draw_path(canvas, points, &paint_for(color, swap_rb), &stroke);
