@@ -13,13 +13,13 @@
 - **启动权限**：普通双击不会请求管理员权限。剪贴板、截图、音频切换等可直接使用。内置 NTFS 索引、内存清理、强制关闭其他进程的句柄、PawnIO 温度等需要额外权限；需要时在「通用与启动」选择「以管理员身份重启」。开机自启需另行开启。
 - **剪贴板隐私**：历史保存在本机，识别到的敏感文本默认不收录，已有历史不会自动删除。识别依赖格式匹配；主动开启「记录敏感凭据」时，内容会存原文，界面打码不会加密数据库。
 - **数据位置**：便携包自带 `portable.flag`，配置、数据库、剪贴板媒体和缓存保存在程序旁的 `OrbmentData/`。没有标记和现成的 `OrbmentData/` 时，默认使用 `%APPDATA%Orbment`。`--data-dir` 或 `ORBMENT_DATA_DIR` 可以指定实际数据目录，前者优先。AI 的 API Key 单独存于 Windows 凭据管理器。
-- **可选组件**：要复用 [Everything](https://www.voidtools.com/) 的索引，先安装并运行 Everything，再在「文件快速搜索」选择「Everything IPC 桥接」。Windows OCR 使用已安装的系统语言支持。可选 ONNX OCR 需要把 `onnxruntime.dll`、`ch_PP-OCRv4_det_infer.onnx`、`ch_PP-OCRv4_rec_infer.onnx` 和 `ppocr_keys_v1.txt` 放进数据目录的 `models/`；便携包不含这些文件。PawnIO 驱动和签名模块也需另行安装。
+- **可选组件**：要复用 [Everything](https://www.voidtools.com/) 的索引，先安装并运行 Everything，再在「文件快速搜索」选择「Everything IPC 桥接」。Windows 便携包内置 PP-OCRv6 Small 和 ONNX Runtime，解压时请保留同目录的 `OrbmentData/models/`。首次识别无需联网。自定义了数据目录时，请把这个 `models` 文件夹也放进该目录。PawnIO 驱动和签名模块也需另行安装。
 
 ## 核心特性
 
 ### 1. 剪贴板历史管理（`orbment-clipboard`）
 - **全格式捕获**：支持纯文本、HTML、RTF 富文本、图片（去重后存为 PNG）与文件列表，识别 Windows 的 `ExcludeClipboardContentFromMonitorProcessing` 和 `CanIncludeInClipboardHistory` 标记，并默认跳过识别到的密码、API Key 等敏感文本。
-- **双引擎图片 OCR 索引**：复制图片时可自动通过 **Windows 原生 OCR（`Windows.Media.Ocr`）** 或可选的离线 ONNX 模型提取图中文字并写入 SQLite **FTS5 Trigram** 全文索引，直接搜图内文字即可秒查历史截图。
+- **双引擎图片 OCR 索引**：复制图片时可自动通过 **Windows 原生 OCR（`Windows.Media.Ocr`）** 或随包提供的离线 ONNX 模型提取图中文字并写入 SQLite **FTS5 Trigram** 全文索引，直接搜图内文字即可秒查历史截图。
 - **暖白剪贴板弹窗**（默认 `Alt+C`）
   - 默认宽 420、高 620，点「展开」打开右侧预览，宽度增至 720。实际尺寸随系统缩放和屏幕可用空间调整。
   - 点「新组」创建分组，再点记录上的文件夹按钮勾选一个或多个组。加入组时自动收藏。「收藏」显示所有收藏，组名只筛选该组。移出组或删除分组保留收藏，取消收藏会清除多组关联。旧版单组归类仍单独保留。
@@ -36,6 +36,8 @@
   - 框选松开鼠标后进入编辑态，提供 **8 个圆形缩放控制点**、左上角实时坐标与像素尺寸胶囊，以及按显示器 DPI 自动缩放的**双层圆角矢量图标工具栏**（支持 2× 超采样抗锯齿字体渲染与悬停提示）；
   - **实时画板标注**：支持矩形、圆角矩形、椭圆、画笔、箭头（支持双击箭头添加折线避让批注文本）、文字、递增序号 `①②③`、像素/高斯模糊马赛克、橡皮擦与多步撤销/重做；
   - **一键完成动作**：支持回车/双击直接复制并完成、`F2`（或自定义热键）直接将选区贴到桌面、`Ctrl+S` 原生对话框保存 PNG、发起滚动长截图、区域录屏、OCR 识字或送入 AI 快速提问。
+  - **文字识别**。框选后点击 OCR，在识别窗口里编辑文字，点「复制全文」或「贴图」使用修改后的内容。没有结果时可用原图重试，按 Esc 关闭。贴图上仍能直接选字并按 Ctrl+C。
+  - **智能档**。主动提取全文优先用本地 V6。普通贴图选字和剪贴板图片索引先用 Windows OCR，系统组件不可用或调用出错时再用 V6。识别成功但没有文字时不重复推理。默认空闲 15 秒释放模型。可在设置中改为「极速」指定 Windows，或「高精度」优先离线。
 - **多张桌面贴图与贴图历史管理**：
   - 支持在桌面上同时钉住任意多张图片、文本或色卡贴图（坐标重合时自动级联错位），支持滚轮缩放、`Ctrl+滚轮` 调透明度、窗口置顶、鼠标穿透、缩略图折叠及贴图内文字直接框选复制；
   - 悬停显示工具条，移开隐藏。双击贴图空白处折叠成标题条，再双击展开。右键托盘图标可以逐张恢复隐藏的贴图，或一次恢复全部。按 `Esc`、`Delete` 或点关闭可关闭贴图。
@@ -141,7 +143,23 @@ rustup component add rust-docs
 ./scripts/package-portable.ps1
 ```
 
-### 接入 MCP 或 CLI
+打包脚本首次运行时会从 RapidAI/RapidOCR 和 Microsoft 的固定版本下载 OCR 模型与运行库，校验 SHA-256 后缓存到 `target/ocr-assets`。来源和许可见 `THIRD-PARTY-NOTICES.txt`。
+
+### 用 Windows 上的 Codex 桌面端管理设置
+
+在「MCP 接口与权限」开启本地接口，并单独勾选授权 Codex 管理全部设置。该授权默认关闭，允许修改外部程序路径、自启动、AI 渠道和 MCP 自身权限。授权前请确认你信任本机 Codex。API 密钥仍由 Windows 凭据管理器保存，配置接口只处理凭据引用。
+
+将 Codex 中 Orbment 的启动参数设为 `["mcp", "--codex-settings"]`，重新连接 MCP。主程序核验同用户本机管道、同一份 Orbment 可执行文件及其直接父进程的 Codex 桌面包身份。常规 CLI、内置 AI 和原只读入口不会获得新授权。此入口仍按原开关提供剪贴板历史和文件名查询。
+
+- 用 `settings_search` 搜索中文名称或配置路径，返回当前值、默认值和可用的枚举选项。
+- 用 `settings_get` 读取点路径，省略路径时读取配置全表。
+- 用 `settings_update` 批量写入。以下示例只预检，不写磁盘。去掉 `dry_run` 后会整批校验、保存一次并按变更模块应用，返回实际配置值。关闭 MCP 或撤销授权后，需要在设置中心手动重新开启。
+
+```json
+{"changes":[{"path":"app.ocr_engine_tier","value":"SmartOcr"},{"path":"app.ocr_idle_unload_seconds","value":15}],"dry_run":true}
+```
+
+### 接入常规 MCP 或 CLI
 
 先启动主程序，在「MCP 接口与权限」打开本地接口总开关。CLI 可以用 `orbment.exe cli app.status` 检查连接。使用 MCP 时，在客户端配置中添加以下内容，并把路径替换为解压后的实际位置：
 

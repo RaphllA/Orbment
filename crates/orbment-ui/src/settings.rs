@@ -609,7 +609,12 @@ fn form_tabs(module: &str) -> &'static [FormTab] {
             &[
                 (
                     "命名管道与 MCP 开关",
-                    &["enabled", "clipboard_history_only", "allow_file_names"],
+                    &[
+                        "enabled",
+                        "clipboard_history_only",
+                        "allow_file_names",
+                        "allow_codex_settings",
+                    ],
                 ),
                 (
                     "细粒度权限控制",
@@ -5958,6 +5963,53 @@ fn edit_mouse_bindings(ui: &mut Ui, path: &str, value: &mut Value) -> bool {
     changed
 }
 
+/// Use the same translations and choices as the settings controls. Walk the
+/// effective configuration so this also covers dynamic channels and defaults.
+pub fn search_settings(current: &Value, query: &str) -> Vec<Value> {
+    fn visit(path: &str, v: &Value, default: &Value, query: &str, hits: &mut Vec<Value>) {
+        if let Some(fields) = v.as_object().filter(|m| !m.is_empty()) {
+            for (field, item) in fields {
+                let child = if path.is_empty() {
+                    field.clone()
+                } else {
+                    format!("{path}.{field}")
+                };
+                visit(&child, item, &default[field], query, hits);
+            }
+            return;
+        }
+        let key = path.rsplit('.').next().unwrap_or(path);
+        let module = path.split('.').next().unwrap_or(path);
+        let section = tr(&format!("settings.module.{module}"));
+        let name = label(key);
+        let choices = stage6_options(path)
+            .or_else(|| clipboard_options(path))
+            .or_else(|| options(key));
+        let mut haystack = format!("{section} {path} {name} {}", v.as_str().unwrap_or_default());
+        for part in path.split('.').skip(1) {
+            haystack.push_str(&label(part));
+        }
+        let haystack = haystack.to_lowercase();
+        if !query.split_whitespace().all(|word| haystack.contains(word)) {
+            return;
+        }
+        let mut hit = serde_json::json!({"path":path,"label":name,"section":section,"value":v,"default":default});
+        if let Some(list) = choices {
+            hit["options"] = serde_json::json!(list);
+        }
+        hits.push(hit);
+    }
+    let mut hits = Vec::new();
+    visit(
+        "",
+        current,
+        &serde_json::json!(OrbmentConfig::default()),
+        &query.to_lowercase(),
+        &mut hits,
+    );
+    hits
+}
+
 fn stage6_options(path: &str) -> Option<&'static [&'static str]> {
     Some(match path {
         "vision.screenshot.select_mode" => {
@@ -8045,6 +8097,23 @@ mod tests {
                 "渠道连接、模型缓存与 Windows 凭据状态不参与「只看已修改」筛选，以下保持展示。"
             )
             .is_some()
+        );
+    }
+
+    #[test]
+    fn settings_bridge_finds_localized_fields_and_their_allowed_values() {
+        let current = serde_json::json!(OrbmentConfig::default());
+        let results = search_settings(&current, "OCR 档位");
+        let ocr = results
+            .iter()
+            .find(|v| v["path"] == "app.ocr_engine_tier")
+            .unwrap();
+        assert_eq!(ocr["default"], "SmartOcr");
+        assert_eq!(ocr["options"][2], "OfflineOnnx");
+        assert!(
+            search_settings(&current, "allow_codex_settings")
+                .iter()
+                .any(|v| v["value"] == false)
         );
     }
 

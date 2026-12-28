@@ -19,6 +19,7 @@ pub mod utilities;
 mod utility_overlay;
 mod windows;
 pub use ocr_prompt::choose_ocr_engine;
+pub use settings::search_settings;
 
 pub use audio_osd::AudioOsd;
 pub use d2d_context::{D2dContext, TextRun};

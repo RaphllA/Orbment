@@ -404,6 +404,7 @@ impl ClipboardModule {
             ],
             "sort": content.sort,
             "vision_ocr": ctx.config.vision.ocr,
+            "ocr_engine_tier": ctx.config.app.ocr_engine_tier,
             "ocr_idle_unload_seconds": ctx.config.app.ocr_idle_unload_seconds,
         });
         if self.applied_config.as_ref() == Some(&snapshot)

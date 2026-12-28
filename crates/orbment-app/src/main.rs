@@ -510,6 +510,7 @@ struct App {
     hwnd: HWND,
     autostart_enabled: bool,
     pipe: Option<PipeServer>,
+    settings_exchange: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     requests: RequestSender,
     events: Sender<Event>,
 }
@@ -1200,29 +1201,48 @@ impl App {
         if self.ctx.config.mcp.enabled && self.pipe.is_none() {
             let requests = self.requests.clone();
             self.pipe = Some(PipeServer::start(move |request| requests.call(request))?);
-        } else if !self.ctx.config.mcp.enabled {
+        } else if !self.ctx.config.mcp.enabled && self.settings_exchange.is_none() {
             self.pipe.take();
         }
         Ok(())
     }
     fn apply_config(&mut self, path: &str) -> Result<()> {
+        self.apply_paths(&[path])
+    }
+
+    fn apply_paths(&mut self, paths: &[&str]) -> Result<()> {
         self.ctx.config = self.store.config.clone();
+        let affects = |section: &str| {
+            paths.iter().any(|&path| {
+                path.is_empty()
+                    || path == section
+                    || path
+                        .strip_prefix(section)
+                        .is_some_and(|rest| rest.starts_with('.'))
+            })
+        };
+        let app_field = |field: &str| {
+            paths
+                .iter()
+                .any(|&path| path.is_empty() || path == "app" || path == field)
+        };
+        let ocr = paths
+            .iter()
+            .any(|&path| path == "app" || path.starts_with("app.ocr_"));
         let mut errors = Vec::new();
         let mut hotkeys_dirty = false;
-        if (path.is_empty() || path == "app" || path == "app.autostart")
-            && self.autostart_enabled != self.ctx.config.app.autostart
-        {
+        if app_field("app.autostart") && self.autostart_enabled != self.ctx.config.app.autostart {
             match autostart::set_enabled(self.ctx.config.app.autostart, &self.ctx.data_dir) {
                 Ok(()) => self.autostart_enabled = self.ctx.config.app.autostart,
                 Err(error) => errors.push(error),
             }
         }
-        if (path.is_empty() || path == "app" || path == "app.log_level")
+        if app_field("app.log_level")
             && let Err(error) = logging::set_level(&self.ctx.config.app.log_level)
         {
             errors.push(error);
         }
-        if (path.is_empty() || path == "app" || path == "app.log_retention_days")
+        if app_field("app.log_retention_days")
             && let Err(error) = logging::cleanup_old_logs(
                 &self.ctx.data_dir,
                 self.ctx.config.app.log_retention_days,
@@ -1230,12 +1250,7 @@ impl App {
         {
             errors.push(error);
         }
-        if path.is_empty()
-            || path == "vision"
-            || path.starts_with("vision.")
-            || path == "app"
-            || path.starts_with("app.ocr_")
-        {
+        if affects("vision") || ocr {
             if let Err(error) = self.notes.configure(self.ctx.config.vision.enabled) {
                 errors.push(error);
             }
@@ -1247,13 +1262,13 @@ impl App {
             }
             hotkeys_dirty = true;
         }
-        if path.is_empty() || path == "quick_ask" || path.starts_with("quick_ask.") {
+        if affects("quick_ask") {
             if let Err(error) = self.quickask.borrow_mut().start_service(&self.ctx) {
                 errors.push(error);
             }
             hotkeys_dirty = true;
         }
-        if path.is_empty() || path == "audio" || path.starts_with("audio.") {
+        if affects("audio") {
             if let Err(error) = self.audio.borrow_mut().apply_config(&self.ctx) {
                 errors.push(error);
             }
@@ -1262,14 +1277,14 @@ impl App {
                 errors.push(error);
             }
         }
-        if path.is_empty() || path == "monitor" || path.starts_with("monitor.") {
+        if affects("monitor") {
             self.monitor_unavailable.clear();
             self.sync_monitor_notices();
             if let Err(error) = self.monitor.borrow_mut().apply_config(&self.ctx) {
                 errors.push(error);
             }
         }
-        if path.is_empty() || path == "memory" || path.starts_with("memory.") {
+        if affects("memory") {
             if let Err(error) = self.memory.borrow_mut().apply_config(&self.ctx) {
                 errors.push(error);
             }
@@ -1278,22 +1293,13 @@ impl App {
             }
             hotkeys_dirty = true;
         }
-        if path.is_empty() || path == "utilities" || path.starts_with("utilities.") {
+        if affects("utilities") {
             if let Err(error) = self.utilities.borrow_mut().apply_config(&self.ctx) {
                 errors.push(error);
             }
             hotkeys_dirty = true;
         }
-        if path.is_empty()
-            || path == "clipboard"
-            || path.starts_with("clipboard.")
-            || path == "quick_ask"
-            || path.starts_with("quick_ask.")
-            || path == "app"
-            || path.starts_with("app.ocr_")
-            || path == "vision"
-            || path.starts_with("vision.")
-        {
+        if affects("clipboard") || affects("quick_ask") || ocr || affects("vision") {
             if let Err(error) = self.clipboard.borrow_mut().apply_config(&self.ctx) {
                 errors.push(error);
             }
@@ -1302,12 +1308,7 @@ impl App {
             }
             hotkeys_dirty = true;
         }
-        if path.is_empty()
-            || path == "file_search"
-            || path.starts_with("file_search.")
-            || path == "disk_analyzer"
-            || path.starts_with("disk_analyzer.")
-        {
+        if affects("file_search") || affects("disk_analyzer") {
             if !self.ctx.config.file_search.enabled {
                 self.search_popup.hide();
             }
@@ -1328,10 +1329,11 @@ impl App {
         if let Err(error) = self.sync_pipe() {
             errors.push(error);
         }
+        let path = if paths.len() == 1 { paths[0] } else { "" };
         if let Err(error) = self.sync_settings(path) {
             errors.push(error);
         }
-        if path.is_empty() {
+        if paths.contains(&"") {
             self.pin_revision = None;
             if self
                 .settings
@@ -1353,6 +1355,67 @@ impl App {
             );
         }
         Ok(())
+    }
+    fn codex_settings(&mut self, request: &ipc::ActionRequest) -> Result<Value> {
+        let policy = &self.ctx.config.mcp;
+        ensure!(
+            policy.enabled && policy.allow_codex_settings && request.from_codex_desktop(),
+            "仅允许已授权的本机 Codex 桌面端管理设置"
+        );
+        match request.action.as_str() {
+            "codex.settings_search" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Search {
+                    #[serde(default)]
+                    query: String,
+                }
+                let q: Search = parameters(request.params.clone())?;
+                Ok(Value::Array(orbment_ui::search_settings(
+                    &self.store.get("")?,
+                    &q.query,
+                )))
+            }
+            "codex.settings_get" => self
+                .store
+                .get(&parameters::<GetConfig>(request.params.clone())?.path),
+            "codex.settings_update" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Update {
+                    changes: Vec<orbment_core::config::SettingChange>,
+                    #[serde(default)]
+                    dry_run: bool,
+                }
+                let update: Update = parameters(request.params.clone())?;
+                let paths = update
+                    .changes
+                    .iter()
+                    .map(|c| c.path.as_str())
+                    .collect::<Vec<_>>();
+                let before = paths
+                    .iter()
+                    .map(|path| self.store.get(path))
+                    .collect::<Result<Vec<_>>>()?;
+                let values = self
+                    .store
+                    .apply_settings_batch(&update.changes, update.dry_run)?;
+                let changed = paths
+                    .iter()
+                    .zip(&before)
+                    .filter_map(|(&path, old)| (values[path] != *old).then_some(path))
+                    .collect::<Vec<_>>();
+                if !update.dry_run && !changed.is_empty() {
+                    if !self.store.config.mcp.enabled {
+                        self.settings_exchange = request.exchange_finished();
+                    }
+                    self.apply_paths(&changed)
+                        .context("设置已保存，部分运行时更新失败")?;
+                }
+                Ok(json!({"dry_run":update.dry_run,"changed":changed,"values":values}))
+            }
+            _ => bail!("未知的设置请求"),
+        }
     }
     fn set_config(&mut self, path: &str, value: Value, external: bool) -> Result<()> {
         if external {
@@ -2158,6 +2221,16 @@ impl App {
         Ok(())
     }
     fn maintenance(&mut self) -> Result<()> {
+        // A settings call can disable its own server. Let the pipe finish the
+        // reply before dropping the worker that is waiting on this UI thread.
+        if self
+            .settings_exchange
+            .as_ref()
+            .is_some_and(|done| done.load(std::sync::atomic::Ordering::Acquire))
+        {
+            self.settings_exchange = None;
+            self.sync_pipe()?;
+        }
         self.audio.borrow_mut().osd.retain_alive();
         let mut failure = None;
         for result in [
@@ -2495,6 +2568,7 @@ fn run() -> Result<()> {
         audio_icon_recording: false,
         autostart_enabled,
         pipe: None,
+        settings_exchange: None,
         requests,
         events: sender.clone(),
     }));
@@ -2724,6 +2798,11 @@ fn run() -> Result<()> {
                     // Gate on the owning UI thread; blocking analyzer work replies from a worker.
                     while let Ok(pending) = pending_requests.try_recv() {
                         if pending.is_cancelled() {
+                            continue;
+                        }
+                        if pending.request.action.starts_with("codex.") {
+                            let result = app.borrow_mut().codex_settings(&pending.request);
+                            pending.reply(result);
                             continue;
                         }
                         if let Err(error) = app.borrow().external_allowed(&pending.request.action) {

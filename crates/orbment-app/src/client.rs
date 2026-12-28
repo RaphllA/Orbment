@@ -41,8 +41,11 @@ pub fn run_if_requested() -> Option<Result<()>> {
             Some("--history-and-files") if args.next().is_none() => {
                 orbment_mcp::run_history_and_files_stdio()
             }
+            Some("--codex-settings") if args.next().is_none() => {
+                orbment_mcp::run_codex_settings_stdio()
+            }
             _ => Err(anyhow::anyhow!(
-                "usage: orbment mcp [--clipboard-history-only|--history-and-files]"
+                "usage: orbment mcp [--clipboard-history-only|--history-and-files|--codex-settings]"
             )),
         }
     } else {

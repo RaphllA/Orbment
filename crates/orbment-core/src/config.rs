@@ -57,6 +57,7 @@ impl Default for AppConfig {
 pub struct McpConfig {
     pub enabled: bool,
     pub clipboard_history_only: bool,
+    pub allow_codex_settings: bool,
     pub allow_file_names: bool,
     pub allow_memory_clean: bool,
     pub allow_process_kill: bool,
@@ -2636,6 +2637,13 @@ pub fn resolve_data_dir(
         .join("Orbment"))
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SettingChange {
+    pub path: String,
+    pub value: serde_json::Value,
+}
+
 pub struct ConfigStore {
     path: PathBuf,
     document: DocumentMut,
@@ -2893,7 +2901,46 @@ impl ConfigStore {
         self.commit_update(document, config)
     }
 
+    /// The owner-only settings bridge stages edits against the same effective
+    /// defaults and Quick Ask mirrors as the settings window. No partial writes.
+    pub fn apply_settings_batch(
+        &mut self,
+        changes: &[SettingChange],
+        dry_run: bool,
+    ) -> Result<serde_json::Value> {
+        ensure!(!changes.is_empty(), "至少需要一项设置");
+        let mut stage = Self {
+            config: self.config.clone(),
+            document: self.document.clone(),
+            path: self.path.clone(),
+        };
+        for change in changes {
+            (stage.document, stage.config) = stage
+                .stage_update(&change.path, &change.value)
+                .with_context(|| format!("配置项 {} 无效", change.path))?;
+        }
+        stage.config.validate()?;
+        let mut values = serde_json::Map::new();
+        for change in changes {
+            values.insert(change.path.clone(), stage.get(&change.path)?);
+        }
+        if !dry_run && serde_json::to_value(&self.config)? != serde_json::to_value(&stage.config)? {
+            self.commit_update(stage.document, stage.config)?;
+        }
+        Ok(serde_json::Value::Object(values))
+    }
+
     fn prepare_update(
+        &self,
+        dotted_key: &str,
+        value: &serde_json::Value,
+    ) -> Result<(DocumentMut, OrbmentConfig)> {
+        let (document, config) = self.stage_update(dotted_key, value)?;
+        config.validate()?;
+        Ok((document, config))
+    }
+
+    fn stage_update(
         &self,
         dotted_key: &str,
         value: &serde_json::Value,
@@ -2947,7 +2994,6 @@ impl ConfigStore {
             }
             config.quick_ask.channel_order = order;
         }
-        config.validate()?;
         let mut document = self.document.clone();
         let normalized = serde_json::to_value(&config)?;
         update_document(
@@ -4001,6 +4047,43 @@ max_tokens = 2048
         assert_eq!(config.delete_policy(true, true, false), Protected);
         config.delete_favorite_items_only_in_fav_group = false;
         assert_eq!(config.delete_policy(true, true, false), Allowed);
+    }
+
+    #[test]
+    fn owner_settings_validate_before_writing_and_read_back_effective_values() -> Result<()> {
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("orbment-config-batch-{}", std::process::id()));
+        let mut store = ConfigStore::load(&dir)?;
+        let original = fs::read(store.path())?;
+        let mut changes = vec![
+            SettingChange {
+                path: "mcp.allow_codex_settings".into(),
+                value: json!(true),
+            },
+            SettingChange {
+                path: "app.ocr_engine_tier".into(),
+                value: json!("broken"),
+            },
+        ];
+        assert!(store.apply_settings_batch(&changes, false).is_err());
+        assert!(!store.config.mcp.allow_codex_settings);
+        changes[1].value = json!("OfflineOnnx");
+        let preview = store.apply_settings_batch(&changes, true)?;
+        assert_eq!(preview["mcp.allow_codex_settings"], true);
+        assert!(!store.config.mcp.allow_codex_settings);
+        assert_eq!(original, fs::read(store.path())?);
+        assert_eq!(store.apply_settings_batch(&changes, false)?, preview);
+        store.reload()?;
+        assert!(store.config.mcp.allow_codex_settings);
+        assert_eq!(store.config.app.ocr_engine_tier, "OfflineOnnx");
+        assert!(
+            store
+                .set_external("mcp.allow_codex_settings", json!(false))
+                .is_err()
+        );
+        fs::remove_file(store.path())?;
+        fs::remove_dir(dir)?;
+        Ok(())
     }
 
     #[test]

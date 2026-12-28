@@ -2,6 +2,7 @@ use crate::i18n::tr;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::sync::{Arc, RwLock};
 use windows::{
     Foundation::IClosable,
     Globalization::Language,
@@ -43,9 +44,51 @@ pub enum OcrDecision {
     OfflineOnnx,
 }
 
+type OfflineSlot = Arc<RwLock<Option<Arc<dyn OcrEngine>>>>;
+
+fn read_ready_offline(slot: &OfflineSlot) -> Option<Arc<dyn OcrEngine>> {
+    let engine = slot.read().expect("OCR registration lock poisoned").clone();
+    engine.filter(|engine| engine.is_ready())
+}
+
+// The clipboard holds its engine for a long time. Resolve the current
+// offline registration only on errors, without keeping the model alive.
+struct SmartFallbackOcr {
+    primary: Arc<dyn OcrEngine>,
+    offline: OfflineSlot,
+}
+
+impl SmartFallbackOcr {
+    fn fallback(
+        &self,
+        error: anyhow::Error,
+        run: impl FnOnce(&dyn OcrEngine) -> Option<Result<OcrResult>>,
+    ) -> Result<OcrResult> {
+        let Some(result) =
+            read_ready_offline(&self.offline).and_then(|engine| run(engine.as_ref()))
+        else {
+            return Err(error.context("Windows 文字识别失败，离线模型不可用"));
+        };
+        result.with_context(|| format!("Windows 文字识别失败（{error:#}），离线重试也失败"))
+    }
+}
+
+impl OcrEngine for SmartFallbackOcr {
+    fn recognize(&self, image_path: &Path) -> Result<OcrResult> {
+        self.primary
+            .recognize(image_path)
+            .or_else(|error| self.fallback(error, |engine| Some(engine.recognize(image_path))))
+    }
+
+    fn recognize_bgra(&self, width: u32, height: u32, bgra: &[u8]) -> Option<Result<OcrResult>> {
+        let recognize = |engine: &dyn OcrEngine| engine.recognize_bgra(width, height, bgra);
+        Some(recognize(self.primary.as_ref())?.or_else(|error| self.fallback(error, recognize)))
+    }
+}
+
 #[derive(Default)]
 pub struct OcrRouter {
-    offline: std::sync::RwLock<Option<std::sync::Arc<dyn OcrEngine>>>,
+    offline: OfflineSlot,
 }
 
 impl OcrRouter {
@@ -91,7 +134,16 @@ impl OcrRouter {
                     });
                 }
             }
-            "WindowsNative" | "SmartOcr" => {}
+            "SmartOcr" => {
+                return Ok((
+                    OcrDecision::WindowsNative,
+                    Some(Arc::new(SmartFallbackOcr {
+                        primary: Arc::new(WindowsNativeOcr::default()),
+                        offline: self.offline.clone(),
+                    })),
+                ));
+            }
+            "WindowsNative" => {}
             _ => anyhow::bail!("Invalid OCR tier: {configured_tier}"),
         }
         Ok((
@@ -263,7 +315,7 @@ impl WindowsNativeOcr {
     }
 
     fn check_dimensions(width: u32, height: u32) -> Result<()> {
-        let maximum = NativeOcrEngine::MaxImageDimension()?;
+        let maximum = NativeOcrEngine::MaxImageDimension().context("无法访问 Windows OCR 组件")?;
         ensure!(
             width > 0 && height > 0 && width <= maximum && height <= maximum,
             "{}: {width}x{height}; {maximum}",
@@ -274,7 +326,8 @@ impl WindowsNativeOcr {
 
     fn recognize_native(engine: &NativeOcrEngine, bitmap: &SoftwareBitmap) -> Result<OcrResult> {
         let result = engine
-            .RecognizeAsync(bitmap)?
+            .RecognizeAsync(bitmap)
+            .with_context(|| tr("ocr.recognition_failed"))?
             .get()
             .with_context(|| tr("ocr.recognition_failed"))?;
         let mut lines = Vec::new();
@@ -488,6 +541,48 @@ mod tests {
         fn recognize(&self, _: &Path) -> Result<OcrResult> {
             Ok(OcrResult::default())
         }
+    }
+
+    #[test]
+    fn smart_ocr_retries_only_errors_with_current_engine_and_same_input() {
+        struct Stub(&'static str);
+        impl OcrEngine for Stub {
+            fn recognize(&self, path: &Path) -> Result<OcrResult> {
+                assert_eq!(path, Path::new("abc.png"));
+                ensure!(self.0 != "missing", "no OCR component");
+                Ok(OcrResult {
+                    text: self.0.into(),
+                    lines: Vec::new(),
+                })
+            }
+            fn recognize_bgra(&self, w: u32, h: u32, b: &[u8]) -> Option<Result<OcrResult>> {
+                assert_eq!((w, h), (1, 1));
+                assert_eq!(b, [1, 2, 3, 255]);
+                Some(self.recognize(Path::new("abc.png")))
+            }
+        }
+        let router = OcrRouter::default();
+        let mut smart = SmartFallbackOcr {
+            primary: Arc::new(Stub("missing")),
+            offline: router.offline.clone(),
+        };
+        let path = Path::new("abc.png");
+        assert!(smart.recognize(path).is_err());
+        router.register_offline(Arc::new(Stub("offline")));
+        assert_eq!(smart.recognize(path).unwrap().text, "offline");
+        assert_eq!(
+            smart
+                .recognize_bgra(1, 1, &[1, 2, 3, 255])
+                .unwrap()
+                .unwrap()
+                .text,
+            "offline"
+        );
+        smart.primary = Arc::new(Stub(""));
+        assert_eq!(smart.recognize(path).unwrap().text, "");
+        router.unregister_offline();
+        smart.primary = Arc::new(Stub("missing"));
+        assert!(smart.recognize(path).is_err());
     }
 
     #[test]

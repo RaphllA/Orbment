@@ -316,7 +316,7 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "disk_analyzer_file_unlock",
         action: "disk_analyzer.file_unlock",
-        description: "使用 file_lock_query 返回的进程创建时间和文件路径解除占用；指定 handle 关闭该句柄，否则结束进程。需要启用 mcp.allow_file_unlock，强制解锁可能导致数据丢失或进程异常。",
+        description: "使用 file_lock_query 返回的进程创建时间和文件路径解除占用，指定 handle 关闭该句柄，否则结束进程。需要启用 mcp.allow_file_unlock，强制解锁可能导致数据丢失或进程异常。",
         schema: || {
             object_schema(
                 json!({
@@ -456,6 +456,65 @@ fn read_only_tools() -> Vec<Tool> {
     tools
 }
 
+// Separate from the regular registry and read-only presets so only the
+// dedicated `--codex-settings` stdio entry exposes settings tools.
+const CODEX_SETTINGS_TOOLS: &[Tool] = &[
+    Tool {
+        name: "settings_search",
+        action: "codex.settings_search",
+        description: "按中文或关键词搜索 Orbment 设置项，省略 query 返回全部。返回键名、当前值、默认值和枚举选项。",
+        schema: || {
+            object_schema(
+                json!({
+                    "query":{"type":"string","description":"中文或关键词，省略时返回全部可搜索设置项。"}
+                }),
+                &[],
+            )
+        },
+    },
+    Tool {
+        name: "settings_get",
+        action: "codex.settings_get",
+        description: "按点路径读取 Orbment 设置，省略 path 或传空字符串读取全部设置。",
+        schema: || {
+            object_schema(
+                json!({
+                    "path":{"type":"string","description":"点分隔设置路径，省略或空字符串读取全部设置。"}
+                }),
+                &[],
+            )
+        },
+    },
+    Tool {
+        name: "settings_update",
+        action: "codex.settings_update",
+        description: "成组验证或更新 Orbment 设置。该工具可修改包括 MCP 自身配置、程序路径在内的设置，只有在用户明确要求时才能修改，可用 dry_run 先成组验证。",
+        schema: || {
+            object_schema(
+                json!({
+                    "changes":{
+                        "type":"array",
+                        "minItems":1,
+                        "items":object_schema(
+                            json!({"path":{"type":"string"},"value":{}}),
+                            &["path", "value"],
+                        ),
+                        "description":"必填非空变更列表，每项严格为 {path, value}。"
+                    },
+                    "dry_run":{"type":"boolean","default":false,"description":"为 true 时仅成组验证变更而不写入。"}
+                }),
+                &["changes"],
+            )
+        },
+    },
+];
+
+fn codex_settings_tools() -> Vec<Tool> {
+    let mut tools = read_only_tools();
+    tools.extend_from_slice(CODEX_SETTINGS_TOOLS);
+    tools
+}
+
 pub fn is_history_action(action: &str) -> bool {
     HISTORY_TOOLS.iter().any(|tool| tool.action == action)
 }
@@ -588,6 +647,10 @@ pub fn run_history_stdio() -> Result<()> {
 
 pub fn run_history_and_files_stdio() -> Result<()> {
     run_tools(&read_only_tools())
+}
+
+pub fn run_codex_settings_stdio() -> Result<()> {
+    run_tools(&codex_settings_tools())
 }
 
 fn run_tools(tools: &[Tool]) -> Result<()> {
@@ -892,6 +955,7 @@ mod tests {
             let config = orbment_core::config::McpConfig {
                 enabled: true,
                 clipboard_history_only: false,
+                allow_codex_settings: false,
                 allow_file_names: false,
                 allow_memory_clean: enabled == 0,
                 allow_process_kill: enabled == 1,
@@ -937,6 +1001,7 @@ mod tests {
         let config = orbment_core::config::McpConfig {
             enabled: false,
             clipboard_history_only: false,
+            allow_codex_settings: false,
             allow_file_names: false,
             allow_memory_clean: true,
             allow_process_kill: true,
@@ -1093,5 +1158,42 @@ mod history_tests {
             assert_eq!(forwarded, action);
             assert_eq!(result.get("error").is_some(), action.is_empty());
         }
+    }
+}
+
+#[cfg(test)]
+mod codex_settings_tests {
+    use super::*;
+
+    #[test]
+    fn dedicated_bridge_preserves_queries_and_isolates_settings_tools() {
+        let tools = codex_settings_tools();
+        assert_eq!(tools.len(), read_only_tools().len() + 3);
+        for tool in CODEX_SETTINGS_TOOLS {
+            assert!(resolve(TOOLS, tool.name).is_none());
+            assert!(resolve(&read_only_tools(), tool.name).is_none());
+            assert!(
+                check_external_action(
+                    &orbment_core::config::McpConfig {
+                        enabled: true,
+                        allow_codex_settings: true,
+                        ..Default::default()
+                    },
+                    tool.action
+                )
+                .is_err()
+            );
+        }
+        let edits =
+            json!({"dry_run":true, "changes":[{"path":"app.ocr_engine_tier","value":"SmartOcr"}]});
+        let call = json!({"jsonrpc":"2.0","id":7,"method":"tools/call",
+            "params":{"name":"settings_update","arguments":edits}});
+        let response = handle(&tools, call, &mut |action, args| {
+            assert_eq!(action, "codex.settings_update");
+            assert_eq!(args, edits);
+            Ok(json!(true))
+        })
+        .unwrap();
+        assert_eq!(response["result"]["isError"], false);
     }
 }

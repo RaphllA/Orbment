@@ -4,6 +4,7 @@ $root = Split-Path -Parent $PSScriptRoot
 $target = 'x86_64-pc-windows-msvc'
 $buildDir = Join-Path $root 'target'
 . (Join-Path $PSScriptRoot 'dependency-notices.ps1')
+. (Join-Path $PSScriptRoot 'ocr-assets.ps1')
 
 Push-Location -LiteralPath $root
 try {
@@ -14,6 +15,7 @@ try {
     cargo build --locked --release --target $target --target-dir $buildDir -p orbment-app
     if ($LASTEXITCODE -ne 0) { throw 'Orbment release build failed.' }
 
+    $ocrFiles = Get-OrbmentOcrAssets $buildDir
     $dist = Join-Path $root 'dist'
     New-Item -ItemType Directory -Path $dist -Force | Out-Null
     $archivePath = Join-Path $dist "Orbment-v$version-windows-x64-portable.zip"
@@ -39,6 +41,7 @@ try {
                 'licenses/DEPENDENCIES.txt' = $dependencyNotices.FullName
                 'licenses/RUST-STANDARD-LIBRARY.html' = $rustNotice
             }
+            $files += $ocrFiles
             foreach ($entry in $files.GetEnumerator()) {
                 [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $entry.Value, $entry.Key) | Out-Null
             }

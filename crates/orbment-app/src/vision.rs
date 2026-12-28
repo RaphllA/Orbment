@@ -1,3 +1,5 @@
+mod ocr_panel;
+
 use anyhow::{Context, Result, bail, ensure};
 use orbment_core::{
     OcrEngine, OcrResult,
@@ -23,7 +25,7 @@ use std::{
         mpsc::{self, Receiver, Sender},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows::Win32::{
     Foundation::{HWND, POINT, RECT},
@@ -218,6 +220,7 @@ impl PendingImageActions {
     }
 }
 
+#[derive(Clone)]
 pub struct OcrJob {
     engine: Arc<dyn OcrEngine>,
     path: PathBuf,
@@ -273,6 +276,11 @@ enum Completion {
     LongShot(Rect, Result<LongShotOutcome>),
     PinOcr(String, u64, PathBuf, Option<u64>, Result<OcrResult>),
     Ocr(Option<PathBuf>, Result<OcrResult>),
+    OcrShow {
+        req_id: u64,
+        path: Option<PathBuf>,
+        result: Result<OcrResult>,
+    },
     Export(Result<PathBuf>),
     Capture(PathBuf, Result<Value>),
     QuickSaved(PathBuf, Result<PathBuf>),
@@ -316,6 +324,7 @@ pub struct VisionModule {
     collage_images: Vec<CapturedImage>,
     export_cancel: Option<Arc<AtomicBool>>,
     ocr_pins: std::collections::HashMap<String, PinRead>,
+    ocr_panel: ocr_panel::OcrPanel,
     editor: Option<crate::recording_editor::RecordingEditor>,
     feedback: Option<orbment_ui::OverlayFloatingWindow>,
 }
@@ -323,6 +332,7 @@ pub struct VisionModule {
 impl VisionModule {
     pub fn new(graphics: Rc<D2dContext>, hwnd: HWND) -> Self {
         let (tx, rx) = mpsc::channel();
+        let ocr_panel = ocr_panel::OcrPanel::new(graphics.clone(), hwnd, Instant::now());
         Self {
             graphics,
             hwnd: hwnd.0 as usize,
@@ -352,6 +362,7 @@ impl VisionModule {
             collage_images: Vec::new(),
             export_cancel: None,
             ocr_pins: Default::default(),
+            ocr_panel,
             editor: None,
             feedback: None,
         }
@@ -417,9 +428,12 @@ impl VisionModule {
         self.pending_capture = None;
     }
     pub fn take_device_lost(&mut self) -> bool {
-        self.editor
+        let editor = self
+            .editor
             .as_mut()
-            .is_some_and(crate::recording_editor::RecordingEditor::take_device_lost)
+            .is_some_and(crate::recording_editor::RecordingEditor::take_device_lost);
+        let ocr = self.ocr_panel.take_device_lost();
+        editor || ocr
     }
     pub fn activate_pin(&mut self, id: &str) -> Result<()> {
         let active = self.service()?.list_pins().iter().any(|pin| pin.id == id);
@@ -481,6 +495,23 @@ impl VisionModule {
         Ok(())
     }
     fn configure(&mut self, ctx: &CoreContext) -> Result<()> {
+        // Clipboard indexing still needs the lazy offline fallback when the
+        // screenshot UI is disabled. Registering the engine loads no model.
+        let offline_config =
+            json!({"idle":ctx.config.app.ocr_idle_unload_seconds, "ocr":ctx.config.vision.ocr});
+        if self.offline.is_none() || self.offline_config != offline_config {
+            let engine = Arc::new(
+                OnnxOcr::new(
+                    &ctx.data_dir,
+                    Duration::from_secs(u64::from(ctx.config.app.ocr_idle_unload_seconds)),
+                )
+                .with_options(PostprocessOptions::from(&ctx.config.vision.ocr)),
+            );
+            ctx.ocr.register_offline(engine.clone());
+            self.offline = Some(engine);
+            self.offline_config = offline_config;
+        }
+
         if !ctx.config.vision.enabled {
             if !self.shell_menu_cleaned {
                 orbment_vision::shell_menu::cleanup()?;
@@ -501,20 +532,6 @@ impl VisionModule {
             orbment_vision::recorder::cleanup_stale_sessions(
                 &ctx.data_dir.join("temp/recordings"),
             )?;
-        }
-        let offline_config =
-            json!({"idle":ctx.config.app.ocr_idle_unload_seconds, "ocr":ctx.config.vision.ocr});
-        if self.offline.is_none() || self.offline_config != offline_config {
-            let engine = Arc::new(
-                OnnxOcr::new(
-                    &ctx.data_dir,
-                    Duration::from_secs(u64::from(ctx.config.app.ocr_idle_unload_seconds)),
-                )
-                .with_options(PostprocessOptions::from(&ctx.config.vision.ocr)),
-            );
-            ctx.ocr.register_offline(engine.clone());
-            self.offline = Some(engine);
-            self.offline_config = offline_config;
         }
         let tier = orbment_core::ocr::OcrRouter::detailed_tier(&ctx.config.app.ocr_engine_tier);
         let privacy = self
@@ -816,13 +833,17 @@ impl VisionModule {
                 self.pending_png_paths.insert(path.clone());
                 self.spawn(move || Completion::Capture(path, job.run()));
             }
-            "vision.ocr" | "vision.ocr_show" => {
+            "vision.ocr" => {
                 let job = self.prepare_ocr(params, ctx)?;
                 let path = job.image.as_ref().map(|_| job.path.clone());
                 if let Some(path) = &path {
                     self.pending_png_paths.insert(path.clone());
                 }
                 self.spawn(move || Completion::Ocr(path, job.recognize()));
+            }
+            "vision.ocr_show" => {
+                let job = self.prepare_ocr(params, ctx)?;
+                self.start_ocr_show(job)?;
             }
             "vision.ocr_capture" | "vision.capture_for_quickask" => {
                 self.service()?.begin_capture()?;
@@ -984,6 +1005,23 @@ impl VisionModule {
             _ => bail!("Unknown vision action: {action}"),
         }
         Ok(json!({"ok":true}))
+    }
+    fn start_ocr_show(&mut self, job: OcrJob) -> Result<()> {
+        let retry_source = job.clone();
+        let req_id = self.ocr_panel.begin(retry_source)?;
+        self.spawn_ocr_show(req_id, job);
+        Ok(())
+    }
+    fn spawn_ocr_show(&mut self, req_id: u64, job: OcrJob) {
+        let path = job.image.as_ref().map(|_| job.path.clone());
+        if let Some(path) = &path {
+            self.pending_png_paths.insert(path.clone());
+        }
+        self.spawn(move || Completion::OcrShow {
+            req_id,
+            path,
+            result: job.recognize(),
+        });
     }
     fn spawn(&mut self, operation: impl FnOnce() -> Completion + Send + 'static) {
         let sender = self.tx.clone();
@@ -1288,7 +1326,10 @@ impl VisionModule {
         {
             return Ok(());
         }
-        let scene = if decision == orbment_core::ocr::OcrDecision::WindowsNative {
+        // Smart selection can return V6 results. Cache only unambiguous Windows words.
+        let scene = if decision == orbment_core::ocr::OcrDecision::WindowsNative
+            && (tier != "SmartOcr" || !ctx.ocr.offline_ready())
+        {
             self.service()?.pin_visible_scene_revision(&id)?
         } else {
             None
@@ -1387,6 +1428,39 @@ impl VisionModule {
             if editor.is_closed() {
                 self.editor.take();
             }
+        }
+        match self.ocr_panel.tick() {
+            Ok(Some(ocr_panel::OcrPanelAction::CopyText(text))) => {
+                match orbment_core::utilities::copy_text(self.hwnd as isize, &text) {
+                    Ok(()) => self.ocr_panel.notify("已复制全文到剪贴板", false),
+                    Err(error) => {
+                        self.ocr_panel.notify(format!("复制失败：{error:#}"), true);
+                        errors.push(error);
+                    }
+                }
+            }
+            Ok(Some(ocr_panel::OcrPanelAction::PinText(text))) => {
+                let point = self.ocr_panel.pin_position();
+                match self
+                    .service()
+                    .and_then(|service| service.pin_text(text, false, point))
+                {
+                    Ok(id) => {
+                        self.last_pin = Some(id);
+                        pins_changed = true;
+                        self.ocr_panel.notify("已生成文字贴图", false);
+                    }
+                    Err(error) => {
+                        self.ocr_panel.notify(format!("贴图失败：{error:#}"), true);
+                        errors.push(error);
+                    }
+                }
+            }
+            Ok(Some(ocr_panel::OcrPanelAction::Retry { req_id, job })) => {
+                self.spawn_ocr_show(req_id, job);
+            }
+            Ok(None) => {}
+            Err(error) => errors.push(error),
         }
         if let Some(service) = &mut self.service {
             for event in service.poll() {
@@ -1573,6 +1647,16 @@ impl VisionModule {
                             )?);
                             pins_changed = true;
                         }
+                        Completion::OcrShow {
+                            req_id,
+                            path,
+                            result,
+                        } => {
+                            if let Some(path) = path {
+                                self.pending_png_paths.remove(&path);
+                            }
+                            self.ocr_panel.complete(req_id, result);
+                        }
                         Completion::Export(path) => {
                             self.export_cancel = None;
                             if let Err(error) = self
@@ -1670,6 +1754,7 @@ impl VisionModule {
                 .editor
                 .as_ref()
                 .is_some_and(crate::recording_editor::RecordingEditor::is_visible)
+            || self.ocr_panel.is_open()
     }
     pub fn sync_idle(&mut self, now_ms: u64) {
         let keep_resident = self.image_ui_visible()
@@ -1685,6 +1770,7 @@ impl VisionModule {
         );
     }
     pub fn clear_traces(&mut self, ctx: &CoreContext) -> Result<()> {
+        self.ocr_panel.reset();
         orbment_vision::shell_menu::cleanup()?;
         self.shell_menu_cleaned = true;
         if let Some(service) = &mut self.service {
@@ -1707,6 +1793,7 @@ impl VisionModule {
         if let Some(editor) = &self.editor {
             editor.rebuild_graphics(graphics.clone())?;
         }
+        self.ocr_panel.rebuild_graphics(graphics.clone())?;
         self.graphics = graphics;
         Ok(())
     }
@@ -1740,6 +1827,7 @@ impl OrbmentModule for VisionModule {
         if let Some(editor) = &mut self.editor {
             editor.hide();
         }
+        self.ocr_panel.close();
         self.pending_capture = None;
         Ok(())
     }
@@ -1754,6 +1842,7 @@ impl OrbmentModule for VisionModule {
     }
     fn stop_service(&mut self, ctx: &CoreContext) -> Result<()> {
         self.feedback = None;
+        self.ocr_panel.reset();
         let mut failure = None;
         if let Some(mut editor) = self.editor.take()
             && let Err(error) = editor.shutdown()
@@ -1783,8 +1872,10 @@ impl OrbmentModule for VisionModule {
         {
             failure.get_or_insert(error);
         }
-        ctx.ocr.unregister_offline();
-        self.offline.take();
+        if ctx.config.vision.enabled {
+            ctx.ocr.unregister_offline();
+            self.offline.take();
+        }
         self.last.take();
         self.hidden_at_ms = None;
         self.quick_contexts.clear();
@@ -2486,10 +2577,11 @@ mod tests {
                     .register_offline(Arc::new(ImageOcr(AtomicBool::new(false))));
                 module.command(&command, params, &ctx).unwrap();
                 let (_, completion) = module.rx.recv_timeout(Duration::from_secs(5)).unwrap();
-                let Completion::Ocr(_, result) = completion else {
+                let Completion::OcrShow { result, .. } = completion else {
                     panic!("Expected OCR from the bound capture");
                 };
                 assert_eq!(result.unwrap().text, "recognized");
+                module.ocr_panel.close();
             } else {
                 module.request_quick_context(params).unwrap();
                 let (_, completion) = module.rx.recv_timeout(Duration::from_secs(5)).unwrap();

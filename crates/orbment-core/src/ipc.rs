@@ -59,6 +59,8 @@ pub struct ActionRequest {
     pub params: Value,
     #[serde(skip)]
     cancellation: Option<Arc<AtomicBool>>,
+    #[serde(skip)]
+    codex_desktop: bool,
 }
 
 impl ActionRequest {
@@ -67,7 +69,17 @@ impl ActionRequest {
             action: action.into(),
             params,
             cancellation: None,
+            codex_desktop: false,
         }
+    }
+
+    pub fn from_codex_desktop(&self) -> bool {
+        self.codex_desktop
+    }
+
+    /// Becomes true after the pipe client has consumed its reply or disconnected.
+    pub fn exchange_finished(&self) -> Option<Arc<AtomicBool>> {
+        self.cancellation.clone()
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -198,6 +210,70 @@ fn owned(value: HANDLE) -> OwnedHandle {
     unsafe { OwnedHandle::from_raw_handle(value.0) }
 }
 
+/// Only the installed bridge launched directly by the packaged Codex desktop
+/// client is eligible. Never trust a flag in the request or the MCP client name.
+fn codex_peer(pid: u32) -> Result<bool> {
+    use windows::Win32::{
+        Foundation::FILETIME,
+        Storage::Packaging::Appx::GetPackageFamilyName,
+        System::{
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+                TH32CS_SNAPPROCESS,
+            },
+            Threading::{
+                GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32,
+                PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+            },
+        },
+    };
+    fn process(id: u32) -> Result<(OwnedHandle, String, u64)> {
+        let p = owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id)? });
+        let mut path = [0u16; 1024];
+        let mut n = path.len() as u32;
+        let [mut start, mut end, mut kernel, mut user] = [FILETIME::default(); 4];
+        unsafe {
+            QueryFullProcessImageNameW(
+                handle(&p),
+                PROCESS_NAME_WIN32,
+                PWSTR(path.as_mut_ptr()),
+                &mut n,
+            )?;
+            GetProcessTimes(handle(&p), &mut start, &mut end, &mut kernel, &mut user)?;
+        }
+        let created = (u64::from(start.dwHighDateTime) << 32) | u64::from(start.dwLowDateTime);
+        Ok((p, String::from_utf16(&path[..n as usize])?, created))
+    }
+    let (_bridge, image, created) = process(pid)?;
+    if !image.eq_ignore_ascii_case(&std::env::current_exe()?.to_string_lossy()) {
+        return Ok(false);
+    }
+    let snapshot = owned(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)? });
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        Process32FirstW(handle(&snapshot), &mut entry)?;
+        while entry.th32ProcessID != pid {
+            Process32NextW(handle(&snapshot), &mut entry)?;
+        }
+    }
+    let (parent, path, started) = process(entry.th32ParentProcessID)?;
+    if started > created
+        || !path
+            .to_ascii_lowercase()
+            .ends_with(r"\app\resources\codex.exe")
+    {
+        return Ok(false);
+    }
+    let mut family = [0u16; 128];
+    let mut len = family.len() as u32;
+    unsafe { GetPackageFamilyName(handle(&parent), &mut len, Some(PWSTR(family.as_mut_ptr()))) }
+        .ok()?;
+    Ok(String::from_utf16(&family[..len as usize - 1])? == "OpenAI.Codex_2p2nqsd0c76g0")
+}
+
 fn event() -> Result<OwnedHandle> {
     Ok(owned(unsafe { CreateEventW(None, true, false, None)? }))
 }
@@ -324,6 +400,17 @@ impl PipeServer {
                         let request = read_json::<ActionRequest>(&pipe, &worker_stop, deadline);
                         let result = match request {
                             Ok(mut request) => {
+                                if request.action.starts_with("codex.") {
+                                    let mut pid = 0;
+                                    request.codex_desktop = unsafe {
+                                        windows::Win32::System::Pipes::GetNamedPipeClientProcessId(
+                                            handle(&pipe),
+                                            &mut pid,
+                                        )
+                                    }
+                                    .is_ok()
+                                        && codex_peer(pid).unwrap_or(false);
+                                }
                                 request.cancellation = Some(cancellation);
                                 let (reply, receiver) = mpsc::sync_channel(1);
                                 dispatch

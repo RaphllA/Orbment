@@ -41,5 +41,17 @@ license report supplied with the exact Rust toolchain used to build the archive.
 Referenced or optional software
 ------------------------------
 See README.md for design and compatibility acknowledgments. Everything, PawnIO
-and its modules, ONNX Runtime and OCR model files are optional and are not
+and its modules are optional and are not
 distributed in the portable archive. Their own terms apply if installed.
+
+Bundled OCR
+-----------
+PP-OCRv6 small detection and recognition models from PaddleOCR, provided
+as ONNX by RapidAI/RapidOCR v3.10.0, Apache-2.0 (licenses/Apache-2.0.txt).
+The UTF-8 dictionary is also extracted from the recognition model metadata.
+https://github.com/PaddlePaddle/PaddleOCR
+https://www.modelscope.cn/models/RapidAI/RapidOCR/files?Revision=v3.10.0
+
+Microsoft ONNX Runtime 1.32.0, Windows x64 CPU, MIT.
+See licenses/ONNX-Runtime-LICENSE.txt and licenses/ONNX-Runtime-ThirdPartyNotices.txt.
+https://github.com/microsoft/onnxruntime/releases/tag/v1.32.0
