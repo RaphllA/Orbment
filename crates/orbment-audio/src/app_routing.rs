@@ -1,8 +1,9 @@
 use std::ffi::c_void;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use windows::{
     Win32::{
+        Foundation::ERROR_NOT_FOUND,
         Media::Audio::{EDataFlow, ERole, eCapture, eCommunications, eConsole, eMultimedia},
         System::{SystemInformation::OSVERSIONINFOW, WinRT::RoGetActivationFactory},
     },
@@ -37,8 +38,16 @@ pub struct AudioPolicyConfigVtable {
     preceding_methods: [usize; 19],
     set_endpoint:
         unsafe extern "system" fn(*mut c_void, u32, EDataFlow, ERole, *mut c_void) -> HRESULT,
-    get_endpoint: usize,
+    get_endpoint:
+        unsafe extern "system" fn(*mut c_void, u32, EDataFlow, ERole, *mut *mut c_void) -> HRESULT,
     clear_endpoints: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PersistedRoute {
+    Follow,
+    Fixed(String),
+    Mixed,
 }
 
 #[link(name = "ntdll")]
@@ -84,14 +93,58 @@ impl AppRouting {
         communications: bool,
     ) -> Result<()> {
         let device = HSTRING::from(endpoint_interface_id(device_id, flow));
-        let (raw, vtable) = match self {
+        self.set_raw(pid, flow, &device, communications)
+    }
+
+    pub(crate) fn clear(&self, pid: u32, flow: EDataFlow, communications: bool) -> Result<()> {
+        let empty = HSTRING::new();
+        self.set_raw(pid, flow, &empty, communications)
+    }
+
+    pub(crate) fn persisted(&self, pid: u32, flow: EDataFlow) -> Result<PersistedRoute> {
+        let console = self.persisted_role(pid, flow, eConsole)?;
+        let multimedia = self.persisted_role(pid, flow, eMultimedia)?;
+        Ok(combine_persisted(console, multimedia))
+    }
+
+    pub(crate) fn verify(
+        &self,
+        pid: u32,
+        flow: EDataFlow,
+        expected: Option<&str>,
+        communications: bool,
+    ) -> Result<()> {
+        for role in roles(communications) {
+            let actual = self.persisted_role(pid, flow, *role)?;
+            if !matches_expected(actual.as_deref(), expected) {
+                bail!(
+                    "Persisted endpoint verification mismatch (pid={pid}, role={}): expected {expected:?}, got {actual:?}",
+                    role.0
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn raw_and_vtable(&self) -> (*mut c_void, &AudioPolicyConfigVtable) {
+        match self {
             Self::Modern(interface) => (interface.as_raw(), interface.vtable()),
             Self::Downlevel(interface) => (interface.as_raw(), interface.vtable()),
-        };
-        let roles = [eConsole, eMultimedia, eCommunications];
-        for role in &roles[..if communications { 3 } else { 2 }] {
+        }
+    }
+
+    fn set_raw(
+        &self,
+        pid: u32,
+        flow: EDataFlow,
+        device: &HSTRING,
+        communications: bool,
+    ) -> Result<()> {
+        const { assert!(size_of::<HSTRING>() == size_of::<*mut c_void>()) };
+        let (raw, vtable) = self.raw_and_vtable();
+        for role in roles(communications) {
             unsafe {
-                (vtable.set_endpoint)(raw, pid, flow, *role, std::mem::transmute_copy(&device)).ok()
+                (vtable.set_endpoint)(raw, pid, flow, *role, std::mem::transmute_copy(device)).ok()
             }
             .with_context(|| {
                 format!(
@@ -101,6 +154,76 @@ impl AppRouting {
             })?;
         }
         Ok(())
+    }
+
+    fn persisted_role(&self, pid: u32, flow: EDataFlow, role: ERole) -> Result<Option<String>> {
+        const { assert!(size_of::<HSTRING>() == size_of::<*mut c_void>()) };
+        let (raw, vtable) = self.raw_and_vtable();
+        let mut device = HSTRING::new();
+        let hr = unsafe {
+            (vtable.get_endpoint)(
+                raw,
+                pid,
+                flow,
+                role,
+                std::ptr::from_mut(&mut device).cast::<*mut c_void>(),
+            )
+        };
+        if hr == HRESULT::from_win32(ERROR_NOT_FOUND.0) {
+            return Ok(None);
+        }
+        hr.ok().with_context(|| {
+            format!(
+                "GetPersistedDefaultAudioEndpoint(pid={pid}, role={})",
+                role.0
+            )
+        })?;
+        if device.is_empty() {
+            return Ok(None);
+        }
+        let text = device.to_string_lossy();
+        parse_endpoint_id(&text)
+            .map(Some)
+            .ok_or_else(|| anyhow!("Unrecognized persisted audio endpoint: {text}"))
+    }
+}
+
+fn roles(communications: bool) -> &'static [ERole] {
+    const ALL: [ERole; 3] = [eConsole, eMultimedia, eCommunications];
+    &ALL[..if communications { 3 } else { 2 }]
+}
+
+fn parse_endpoint_id(raw: &str) -> Option<String> {
+    const PREFIX: &str = r"\\?\SWD#MMDEVAPI#";
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed
+        .get(..PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PREFIX))
+    {
+        let id = trimmed[PREFIX.len()..].split('#').next()?.trim();
+        return (!id.is_empty()).then(|| id.to_owned());
+    }
+    (trimmed.starts_with('{') && !trimmed.contains('#')).then(|| trimmed.to_owned())
+}
+
+fn combine_persisted(console: Option<String>, multimedia: Option<String>) -> PersistedRoute {
+    match (console, multimedia) {
+        (None, None) => PersistedRoute::Follow,
+        (Some(left), Some(right)) if left.eq_ignore_ascii_case(&right) => {
+            PersistedRoute::Fixed(left)
+        }
+        _ => PersistedRoute::Mixed,
+    }
+}
+
+fn matches_expected(actual: Option<&str>, expected: Option<&str>) -> bool {
+    match (actual, expected) {
+        (None, None) => true,
+        (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
+        _ => false,
     }
 }
 
@@ -128,5 +251,43 @@ mod tests {
             endpoint_interface_id("endpoint", eCapture),
             r"\\?\SWD#MMDEVAPI#endpoint#{2eef81be-33fa-4800-9670-1cd474972c3f}"
         );
+    }
+
+    #[test]
+    fn parse_endpoint_id_handles_interface_paths_bare_ids_and_invalid_values() {
+        let id = "{0.0.0.00000000}.{12345678-1234-1234-1234-123456789abc}";
+        assert_eq!(
+            parse_endpoint_id(&endpoint_interface_id(id, eRender)).as_deref(),
+            Some(id)
+        );
+        assert_eq!(
+            parse_endpoint_id(&format!(r"\\?\swd#mmdevapi#{id}#{{2eef81be}}")).as_deref(),
+            Some(id)
+        );
+        assert_eq!(parse_endpoint_id(id).as_deref(), Some(id));
+        assert_eq!(parse_endpoint_id(""), None);
+        assert_eq!(parse_endpoint_id("中文设备"), None);
+        assert_eq!(parse_endpoint_id(r"\\?\SWD#MMDEVAPI##{guid}"), None);
+    }
+
+    #[test]
+    fn combine_persisted_and_verify_match_case_insensitively() {
+        assert_eq!(combine_persisted(None, None), PersistedRoute::Follow);
+        assert_eq!(
+            combine_persisted(Some("{ABC}".into()), Some("{abc}".into())),
+            PersistedRoute::Fixed("{ABC}".into())
+        );
+        assert_eq!(
+            combine_persisted(Some("{a}".into()), None),
+            PersistedRoute::Mixed
+        );
+        assert_eq!(
+            combine_persisted(Some("{a}".into()), Some("{b}".into())),
+            PersistedRoute::Mixed
+        );
+        assert!(matches_expected(None, None));
+        assert!(matches_expected(Some("{ABC}"), Some("{abc}")));
+        assert!(!matches_expected(Some("{a}"), None));
+        assert!(!matches_expected(None, Some("{a}")));
     }
 }

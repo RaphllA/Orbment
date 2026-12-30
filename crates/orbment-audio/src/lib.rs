@@ -1,4 +1,7 @@
 mod app_routing;
+mod mix_bus;
+pub mod mixer;
+pub use mix_bus::{MixerClient, MixerUpdate};
 mod cycler;
 mod enumerator;
 pub mod knob;
@@ -42,6 +45,7 @@ pub struct AudioNotification {
 
 #[derive(Debug, Clone)]
 pub enum AudioEvent {
+    ForegroundVolume(String),
     /// Compatibility event; new hosts should render Notification instead.
     Switched(String),
     DevicesChanged,
@@ -106,6 +110,7 @@ pub(crate) enum Operation {
 }
 
 pub(crate) enum Command {
+    Mixer(mix_bus::Request),
     Execute(Operation, SyncSender<Result<()>>),
     Snapshot(SyncSender<Result<AudioSnapshot>>),
     DevicesChanged { icon_changed: bool },
@@ -186,9 +191,22 @@ impl AudioService {
                     state.report(error);
                 }
                 let mut pending = None;
-                while let Some(command) = next_command(&receiver, &mut pending) {
+                let mut mixer: Option<Box<mix_bus::Stream>> = None;
+                loop {
+                    if pending.is_none()
+                        && let Some(stream) = &mut mixer
+                    {
+                        pending = stream.wait(&mut state, &receiver);
+                    }
+                    let Some(command) = next_command(&receiver, &mut pending) else {
+                        break;
+                    };
                     let result = match command {
                         Command::Stop => break,
+                        Command::Mixer(request) => {
+                            mix_bus::dispatch(request, &mut mixer, &mut state);
+                            continue;
+                        }
                         Command::Execute(operation, reply) => {
                             // The reply carries the real operation result to CLI/MCP and hotkey callers.
                             let result = state.execute(operation);
@@ -199,7 +217,12 @@ impl AudioService {
                             let _ = reply.send(state.snapshot());
                             continue;
                         }
-                        Command::DevicesChanged { icon_changed } => state.refresh(icon_changed),
+                        Command::DevicesChanged { icon_changed } => {
+                            if let Some(stream) = &mut mixer {
+                                stream.invalidate();
+                            }
+                            state.refresh(icon_changed)
+                        }
                         Command::MicrophoneChanged => state.sync_microphone(),
                         Command::ForegroundChanged(pid) => state.process_event(pid, false),
                         Command::ProcessStarted(pid) => state.process_event(pid, true),

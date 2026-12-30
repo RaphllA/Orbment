@@ -56,11 +56,29 @@ impl Hotkeys {
         }
     }
 
+    pub fn chords_match(left: &str, right: &str) -> bool {
+        match (parse_chord(left), parse_chord(right)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+    }
+
     /// Failed bindings retain their old chord without blocking unrelated updates.
     pub fn sync(&mut self, desired: &[(i32, &str)]) -> Vec<(i32, anyhow::Error)> {
+        self.sync_with_defaults(desired, &[])
+    }
+
+    /// Synchronizes bindings while letting IDs in `droppable_defaults` yield on
+    /// internal duplicates and release any previous native binding on failure.
+    pub fn sync_with_defaults(
+        &mut self,
+        desired: &[(i32, &str)],
+        droppable_defaults: &[i32],
+    ) -> Vec<(i32, anyhow::Error)> {
         let hwnd = self.hwnd;
-        self.sync_with(
+        self.sync_with_priorities(
             desired,
+            droppable_defaults,
             |id, modifiers, key| {
                 if !is_recording() {
                     unsafe { RegisterHotKey(Some(hwnd), id, modifiers, key) }
@@ -82,14 +100,33 @@ impl Hotkeys {
         )
     }
 
+    #[cfg(test)]
     fn sync_with(
         &mut self,
         desired: &[(i32, &str)],
+        register: impl FnMut(i32, HOT_KEY_MODIFIERS, u32) -> Result<()>,
+        unregister: impl FnMut(i32),
+    ) -> Vec<(i32, anyhow::Error)> {
+        self.sync_with_priorities(desired, &[], register, unregister)
+    }
+
+    fn sync_with_priorities(
+        &mut self,
+        desired: &[(i32, &str)],
+        droppable_defaults: &[i32],
         mut register: impl FnMut(i32, HOT_KEY_MODIFIERS, u32) -> Result<()>,
         mut unregister: impl FnMut(i32),
     ) -> Vec<(i32, anyhow::Error)> {
+        struct ParsedBinding<'a> {
+            id: i32,
+            chord: &'a str,
+            modifiers: HOT_KEY_MODIFIERS,
+            key: u32,
+        }
+
+        let is_droppable = |id: i32| droppable_defaults.contains(&id);
         let mut parsed = BTreeMap::new();
-        let mut chords = BTreeMap::new();
+        let mut groups: BTreeMap<(u32, u32), Vec<ParsedBinding<'_>>> = BTreeMap::new();
         let mut failures = BTreeMap::new();
         for &(id, chord) in desired {
             if chord.trim().is_empty() {
@@ -97,18 +134,39 @@ impl Hotkeys {
             }
             match parse_chord(chord) {
                 Ok((modifiers, key)) => {
-                    if let Some(previous) = chords.insert((modifiers.0, key), id) {
-                        for duplicate in [previous, id] {
-                            failures.insert(
-                                duplicate,
-                                anyhow::anyhow!("Duplicate hotkey chord: {chord}"),
-                            );
-                        }
-                    }
-                    parsed.insert(id, (modifiers, key));
+                    groups
+                        .entry((modifiers.0, key))
+                        .or_default()
+                        .push(ParsedBinding {
+                            id,
+                            chord,
+                            modifiers,
+                            key,
+                        });
                 }
                 Err(error) => {
                     failures.insert(id, error.context(format!("Invalid hotkey {id}: {chord}")));
+                }
+            }
+        }
+        for entries in groups.into_values() {
+            if entries.len() == 1 {
+                let entry = &entries[0];
+                parsed.insert(entry.id, (entry.modifiers, entry.key));
+                continue;
+            }
+            let primary_count = entries
+                .iter()
+                .filter(|entry| !is_droppable(entry.id))
+                .count();
+            for entry in entries {
+                if primary_count == 1 && !is_droppable(entry.id) {
+                    parsed.insert(entry.id, (entry.modifiers, entry.key));
+                } else {
+                    failures.insert(
+                        entry.id,
+                        anyhow::anyhow!("Duplicate hotkey chord: {}", entry.chord),
+                    );
                 }
             }
         }
@@ -151,14 +209,18 @@ impl Hotkeys {
             next.insert(id, (native_id, modifiers, key));
         }
 
-        // A failed update still owns its old chord. Preserve dependent old bindings too,
-        // instead of stealing that chord while committing an otherwise valid swap.
+        // A failed update still owns its old chord, except droppable new defaults.
+        // Preserve dependent old bindings too, instead of stealing that chord while
+        // committing an otherwise valid swap.
         loop {
             let blocked: Vec<_> = next
                 .iter()
                 .filter_map(|(id, (native_id, _, _))| {
                     self.entries.iter().find_map(|(owner, (old_native, _, _))| {
-                        (*old_native == *native_id && failures.contains_key(owner)).then_some(*id)
+                        (*old_native == *native_id
+                            && failures.contains_key(owner)
+                            && !is_droppable(*owner))
+                        .then_some(*id)
                     })
                 })
                 .collect();
@@ -174,7 +236,9 @@ impl Hotkeys {
             }
         }
         for id in failures.keys() {
-            if let Some(entry) = self.entries.get(id) {
+            if !is_droppable(*id)
+                && let Some(entry) = self.entries.get(id)
+            {
                 next.insert(*id, *entry);
             }
         }
@@ -428,6 +492,127 @@ mod tests {
             assert!(modifiers.contains(MOD_CONTROL | MOD_ALT));
             assert_eq!(key, expected.0 as u32);
         }
+    }
+
+    #[test]
+    fn droppable_default_yields_to_existing_or_custom_binding_without_disabling_it() {
+        let mut hotkeys = Hotkeys::new(HWND::default());
+        let failures = hotkeys.sync_with_priorities(
+            &[(4, "Ctrl+Alt+M"), (20, "Alt+Ctrl+M"), (5, "Ctrl+Alt+Up")],
+            &[4, 5],
+            |_, _, _| Ok(()),
+            |_| {},
+        );
+        assert_eq!(failures.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [4]);
+        assert!(!hotkeys.entries.contains_key(&4));
+        assert!(hotkeys.entries.contains_key(&20));
+        assert!(hotkeys.entries.contains_key(&5));
+        assert!(
+            hotkeys
+                .sync_with(&[], |_, _, _| unreachable!(), |_| {})
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn droppable_default_failure_drops_prior_binding_while_custom_value_retains_it() {
+        let mut hotkeys = Hotkeys::new(HWND::default());
+        assert!(
+            hotkeys
+                .sync_with(
+                    &[(4, "Ctrl+Alt+K"), (20, "Alt+C")],
+                    |_, _, _| Ok(()),
+                    |_| {}
+                )
+                .is_empty()
+        );
+        let old_native = hotkeys.entries[&4].0;
+        let mut unregistered = Vec::new();
+        let failures = hotkeys.sync_with_priorities(
+            &[(4, "Ctrl+Alt+M"), (20, "Alt+C")],
+            &[4],
+            |_, _, key| {
+                ensure!(key != b'M' as u32, "Already registered");
+                Ok(())
+            },
+            |native| unregistered.push(native),
+        );
+        assert_eq!(failures.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [4]);
+        assert!(!hotkeys.entries.contains_key(&4));
+        assert_eq!(unregistered, [old_native]);
+        assert!(hotkeys.entries.contains_key(&20));
+
+        // User-edited non-default values keep the legacy conflict behavior.
+        assert!(
+            hotkeys
+                .sync_with(
+                    &[(4, "Ctrl+Alt+K"), (20, "Alt+C")],
+                    |_, _, _| Ok(()),
+                    |_| {}
+                )
+                .is_empty()
+        );
+        let retained = hotkeys.entries[&4];
+        let failures = hotkeys.sync_with_priorities(
+            &[(4, "Ctrl+Alt+X"), (20, "Alt+C")],
+            &[],
+            |_, _, key| {
+                ensure!(key != b'X' as u32, "Already registered");
+                Ok(())
+            },
+            |_| panic!("Retained custom binding must not be released"),
+        );
+        assert_eq!(failures.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [4]);
+        assert_eq!(hotkeys.entries[&4], retained);
+        assert!(
+            hotkeys
+                .sync_with(&[], |_, _, _| unreachable!(), |_| {})
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn existing_droppable_default_hands_off_native_binding_when_claimed_by_custom_hotkey() {
+        let mut hotkeys = Hotkeys::new(HWND::default());
+        assert!(
+            hotkeys
+                .sync_with_priorities(
+                    &[(4, "Ctrl+Alt+M"), (20, "Alt+C")],
+                    &[4],
+                    |_, _, _| Ok(()),
+                    |_| {},
+                )
+                .is_empty()
+        );
+        let mixer_native = hotkeys.entries[&4].0;
+        let clipboard_native = hotkeys.entries[&20].0;
+        let mut unregistered = Vec::new();
+        let failures = hotkeys.sync_with_priorities(
+            &[(4, "Ctrl+Alt+M"), (20, "Ctrl+Alt+M")],
+            &[4],
+            |_, _, _| panic!("Existing chord should be reused during handoff"),
+            |native| unregistered.push(native),
+        );
+        assert_eq!(failures.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [4]);
+        assert!(!hotkeys.entries.contains_key(&4));
+        assert_eq!(hotkeys.entries[&20].0, mixer_native);
+        assert_eq!(logical_id(mixer_native), 20);
+        assert_eq!(unregistered, [clipboard_native]);
+        assert!(
+            hotkeys
+                .sync_with(&[], |_, _, _| unreachable!(), |_| {})
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn chords_match_normalizes_case_and_modifier_order() {
+        assert!(Hotkeys::chords_match("Ctrl+Alt+M", "alt+ctrl+m"));
+        assert!(Hotkeys::chords_match("Ctrl+Alt+Up", "Alt+Ctrl+UP"));
+        assert!(Hotkeys::chords_match("Ctrl+Alt+Down", "CTRL+ALT+DOWN"));
+        assert!(Hotkeys::chords_match("Ctrl+Alt+End", "Alt+Ctrl+End"));
+        assert!(!Hotkeys::chords_match("Ctrl+Alt+M", "Ctrl+Shift+M"));
+        assert!(!Hotkeys::chords_match("Ctrl+Alt+M", ""));
     }
 }
 

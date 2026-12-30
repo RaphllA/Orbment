@@ -47,7 +47,7 @@ use windows::{
 
 const REPAINT: u32 = WM_APP + 21;
 const REPAINT_TIMER: usize = 21;
-type FontBytes = std::result::Result<Arc<[u8]>, String>;
+type FontBytes = std::result::Result<std::borrow::Cow<'static, [u8]>, String>;
 static FONT_BYTES: LazyLock<FontBytes> = LazyLock::new(|| SharedFonts::read("msyh.ttc"));
 static BOLD_FONT_BYTES: LazyLock<FontBytes> = LazyLock::new(|| SharedFonts::read("msyhbd.ttc"));
 
@@ -55,13 +55,53 @@ pub struct SharedFonts;
 impl SharedFonts {
     fn read(file: &str) -> FontBytes {
         let root = std::env::var_os("SystemRoot").ok_or("SystemRoot is unavailable")?;
-        std::fs::read(PathBuf::from(root).join("Fonts").join(file))
-            .map(Arc::from)
+        let path = PathBuf::from(root).join("Fonts").join(file);
+        // Keep the existing process-wide shared font lifetime without committing
+        // two entire TTCs to the heap the first time a transient window opens.
+        if let Some(bytes) = Self::map_font(&path) {
+            return Ok(std::borrow::Cow::Borrowed(bytes));
+        }
+        std::fs::read(path)
+            .map(std::borrow::Cow::Owned)
             .map_err(|error| format!("Load system font {file}: {error}"))
     }
 
+    fn map_font(path: &std::path::Path) -> Option<&'static [u8]> {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        // Share reads and replacement, but not in-place writes to mapped fonts.
+        let file = std::fs::File::options()
+            .read(true)
+            .share_mode(0x1 | 0x4)
+            .open(path)
+            .ok()?;
+        let size = usize::try_from(file.metadata().ok()?.len()).ok()?;
+        if size == 0 || size > isize::MAX as usize {
+            return None;
+        }
+        // SAFETY: the mapping is read-only and spans exactly this file. A view
+        // retains its own reference after CloseHandle. These two LazyLock fonts
+        // live until process exit, so the view must not be unmapped earlier.
+        unsafe {
+            let mapping = CreateFileMappingW(
+                HANDLE(file.as_raw_handle()),
+                None,
+                PAGE_READONLY,
+                0,
+                0,
+                None,
+            )
+            .ok()?;
+            let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, size);
+            let _ = CloseHandle(mapping);
+            if view.Value.is_null() {
+                return None;
+            }
+            Some(std::slice::from_raw_parts(view.Value.cast::<u8>(), size))
+        }
+    }
+
     pub(crate) fn install(context: &egui::Context) -> Result<()> {
-        // The process-owned Arc provides a genuine static borrow, with no per-window font copy.
+        // Both mapped and owned bytes are borrowed from a process-wide LazyLock.
         let bytes = FONT_BYTES
             .as_ref()
             .map_err(|error| anyhow::anyhow!("{error}"))?;

@@ -79,6 +79,15 @@ fn form_tabs(module: &str) -> &'static [FormTab] {
                         ],
                     ),
                     (
+                        "应用混音快捷键",
+                        &[
+                            "mixer_hotkey",
+                            "foreground_volume_up_hotkey",
+                            "foreground_volume_down_hotkey",
+                            "foreground_mute_hotkey",
+                        ],
+                    ),
+                    (
                         "设备切换规则",
                         &[
                             "cycle_mode",
@@ -2961,7 +2970,7 @@ impl SettingsView {
                         for (group_index, &(title, fields)) in groups.iter().enumerate() {
                             rendered_any |=
                                 self.draw_form_group(ui, &module, title, fields, events);
-                            if module == "audio" && tab_index == 0 && group_index == 0 && !searching
+                            if module == "audio" && tab_index == 0 && group_index == 1 && !searching
                             {
                                 self.draw_audio_devices(ui, events);
                             }
@@ -8357,5 +8366,84 @@ mod tests {
             view.config["vision"]["screenshot"]["toolbar"],
             json!(VisionCaptureToolbarConfig::default())
         );
+    }
+
+    #[test]
+    fn audio_mixer_hotkeys_are_searchable_clearable_and_rebindable() {
+        let current = json!(OrbmentConfig::default());
+        for (field, default_chord) in [
+            ("mixer_hotkey", "Ctrl+Alt+M"),
+            ("foreground_volume_up_hotkey", "Ctrl+Alt+Up"),
+            ("foreground_volume_down_hotkey", "Ctrl+Alt+Down"),
+            ("foreground_mute_hotkey", "Ctrl+Alt+End"),
+        ] {
+            let path = format!("audio.{field}");
+            let hits = search_settings(&current, &path);
+            let entry = hits.iter().find(|item| item["path"] == path).unwrap();
+            assert_eq!(entry["default"], default_chord);
+            assert_eq!(entry["value"], default_chord);
+        }
+
+        let mut view = SettingsView::new(current);
+        let hits = view.collect_search_matches("Ctrl + Alt + M");
+        assert!(hits.iter().any(|item| {
+            item.module == "audio"
+                && item.field == "mixer_hotkey"
+                && item.tab_index == 0
+                && item.hotkey.as_deref() == Some("Ctrl+Alt+M")
+        }));
+
+        let context = Context::default();
+        let path = "audio.mixer_hotkey";
+        let id = egui::Id::new(("hotkey-recorder", path));
+        let draw_edit = |view: &mut SettingsView, input: Vec<egui::Event>| -> bool {
+            let mut changed = false;
+            let _ = context.run(
+                egui::RawInput {
+                    events: input,
+                    ..Default::default()
+                },
+                |context| {
+                    egui::CentralPanel::default().show(context, |ui| {
+                        crate::hotkeys::set_recording(true);
+                        ui.data_mut(|data| {
+                            data.insert_temp(egui::Id::new("hotkey-recorder-active"), id);
+                        });
+                        changed |= edit_value(
+                            ui,
+                            "mixer_hotkey",
+                            path,
+                            &mut view.config["audio"]["mixer_hotkey"],
+                        );
+                    });
+                },
+            );
+            changed
+        };
+
+        // Backspace clears the hotkey to empty string.
+        assert!(draw_edit(
+            &mut view,
+            vec![egui::Event::Key {
+                key: egui::Key::Backspace,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        ));
+        assert_eq!(view.config["audio"]["mixer_hotkey"], "");
+        assert_eq!(
+            view.field_modified_state("audio", "mixer_hotkey"),
+            ModifiedState::Modified
+        );
+
+        // Rebinding assigns a new chord cleanly.
+        assert!(draw_edit(
+            &mut view,
+            vec![egui::Event::Text("Ctrl+Shift+M".into())]
+        ));
+        crate::hotkeys::cancel_recorder(&context);
+        assert_eq!(view.config["audio"]["mixer_hotkey"], "Ctrl+Shift+M");
     }
 }

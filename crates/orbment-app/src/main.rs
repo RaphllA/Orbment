@@ -6,6 +6,7 @@ mod collage;
 mod elevation;
 mod file_tools;
 mod memory;
+mod mixer;
 mod modules;
 mod notes;
 mod preview;
@@ -245,6 +246,7 @@ fn build_tray_menu(flags: TrayMenuFlags, pins: &[orbment_vision::PinInfo]) -> Tr
             "audio.switch_playback",
             false,
         );
+        add_tr(&mut items, "menu.audio_mixer", "audio.mixer", false);
     }
     if flags.memory {
         add_tr(&mut items, "menu.memory_clean", "memory.clean", false);
@@ -491,6 +493,7 @@ struct App {
     search_popup: SearchPopupWindow,
     notes: notes::Notebook,
     collage: collage::Collage,
+    mixer: Option<mixer::MixerWindow>,
     utilities: Rc<RefCell<UtilitiesModule>>,
     graphics: Rc<D2dContext>,
     settings: Option<MainHostWindow>,
@@ -773,6 +776,25 @@ impl App {
                 "audio.toggle_mic_mute",
                 Value::Null,
             ),
+            (4, config.mixer_hotkey.clone(), "audio.mixer", Value::Null),
+            (
+                5,
+                config.foreground_volume_up_hotkey.clone(),
+                "audio.foreground_volume_up",
+                Value::Null,
+            ),
+            (
+                6,
+                config.foreground_volume_down_hotkey.clone(),
+                "audio.foreground_volume_down",
+                Value::Null,
+            ),
+            (
+                7,
+                config.foreground_mute_hotkey.clone(),
+                "audio.foreground_mute",
+                Value::Null,
+            ),
         ];
         for (index, profile) in config
             .profiles
@@ -789,7 +811,7 @@ impl App {
                 ));
             }
         }
-        if self.audio.borrow().service_state() != ServiceState::Running {
+        if !config.enabled || self.audio.borrow().service_state() != ServiceState::Running {
             bindings.clear();
         }
         if self.ctx.config.memory.enabled {
@@ -901,20 +923,68 @@ impl App {
             bindings.push((450, chord.clone(), "quick_ask.open", Value::Null));
         }
         bindings.retain(|(_, chord, _, _)| !chord.is_empty());
+        let droppable_defaults: Vec<i32> = bindings
+            .iter()
+            .filter_map(|(id, chord, _, _)| {
+                audio_mixer_default_spec(*id, chord).map(|spec| spec.id)
+            })
+            .collect();
         let desired: Vec<_> = bindings
             .iter()
             .map(|(id, chord, _, _)| (*id, chord.as_str()))
             .collect();
-        let failures = self.hotkeys.sync(&desired);
+        let failures = self
+            .hotkeys
+            .sync_with_defaults(&desired, &droppable_defaults);
+        let mut cleared_defaults = Vec::new();
         self.hotkey_actions
             .retain(|id, _| desired.iter().any(|(wanted, _)| wanted == id));
         for (id, chord, action, params) in bindings {
             if let Some((_, error)) = failures.iter().find(|(failed, _)| *failed == id) {
-                tracing::warn!(id, action, chord, error = %format!("{error:#}"), "Global hotkey registration failed");
-                self.hotkey_conflicts
-                    .push(hotkey_failure_message(action, &chord, error));
+                if let Some(spec) = audio_mixer_default_spec(id, &chord) {
+                    tracing::warn!(
+                        id,
+                        action,
+                        chord,
+                        path = spec.config_path,
+                        error = %format!("{error:#}"),
+                        "Default audio mixer hotkey conflicted and was cleared"
+                    );
+                    self.hotkey_actions.remove(&id);
+                    cleared_defaults.push(spec.config_path);
+                    self.hotkey_conflicts
+                        .push(default_hotkey_cleared_message(action, &chord, error));
+                } else {
+                    tracing::warn!(
+                        id,
+                        action,
+                        chord,
+                        error = %format!("{error:#}"),
+                        "Global hotkey registration failed"
+                    );
+                    self.hotkey_conflicts
+                        .push(hotkey_failure_message(action, &chord, error));
+                }
             } else {
                 self.hotkey_actions.insert(id, (action.into(), params));
+            }
+        }
+        if !cleared_defaults.is_empty() {
+            if let Err(error) = clear_conflicted_audio_hotkeys(
+                &mut self.store,
+                &mut self.ctx.config.audio,
+                &cleared_defaults,
+            ) {
+                tracing::warn!(
+                    error = %format!("{error:#}"),
+                    "Persisting cleared default audio hotkeys failed"
+                );
+            }
+            if let Err(error) = self.sync_settings("audio") {
+                tracing::warn!(
+                    error = %format!("{error:#}"),
+                    "Syncing cleared default audio hotkeys to settings failed"
+                );
             }
         }
         if !self.hotkey_conflicts.is_empty() && self.hotkey_conflicts != previous_conflicts {
@@ -1269,6 +1339,9 @@ impl App {
             hotkeys_dirty = true;
         }
         if affects("audio") {
+            if !self.ctx.config.audio.enabled {
+                self.mixer.take();
+            }
             if let Err(error) = self.audio.borrow_mut().apply_config(&self.ctx) {
                 errors.push(error);
             }
@@ -1801,6 +1874,29 @@ impl App {
                     .borrow_mut()
                     .command(action, params, &self.ctx);
             }
+            "audio.mixer" => {
+                if !self.mixer.take().is_some_and(|window| window.visible()) {
+                    let audio = self.audio.borrow();
+                    self.mixer = Some(mixer::MixerWindow::open(
+                        audio.service()?,
+                        self.graphics.clone(),
+                        self.hwnd,
+                    )?);
+                }
+                return Ok(json!({"visible":self.mixer.is_some()}));
+            }
+            "audio.foreground_volume_up"
+            | "audio.foreground_volume_down"
+            | "audio.foreground_mute" => {
+                use orbment_audio::mixer::ForegroundOp;
+                let op = match action {
+                    "audio.foreground_volume_up" => ForegroundOp::Up,
+                    "audio.foreground_volume_down" => ForegroundOp::Down,
+                    _ => ForegroundOp::Mute,
+                };
+                self.audio.borrow().service()?.foreground_volume(op)?;
+                return Ok(json!({"queued":true}));
+            }
             "audio.list_devices" => {
                 return Ok(serde_json::to_value(
                     self.audio.borrow().service()?.snapshot()?,
@@ -2032,6 +2128,13 @@ impl App {
                         }
                     }
                 }
+                AudioEvent::ForegroundVolume(text) => {
+                    let mut style = self.ctx.config.audio.clone();
+                    style.max_number_notifications = style.max_number_notifications.min(1);
+                    style.banner_on_screen_time_ms = 1000;
+                    style.banner_display_info = "TextOnly".into();
+                    self.audio.borrow_mut().osd.show(&style, &text)?;
+                }
                 AudioEvent::Switched(_) => {}
                 AudioEvent::DevicesChanged => self.refresh_audio_tray()?,
                 AudioEvent::Error(error) => self.tray.notify(&tr("app.error"), &error)?,
@@ -2201,6 +2304,9 @@ impl App {
         }
         self.notes.rebuild(graphics.clone())?;
         self.collage.rebuild(graphics.clone())?;
+        if let Some(mixer) = &self.mixer {
+            mixer.rebuild(graphics.clone())?;
+        }
         self.search_popup.rebuild_graphics(graphics.clone())?;
         self.vision
             .borrow_mut()
@@ -2243,6 +2349,21 @@ impl App {
                 failure.get_or_insert(error);
             }
         }
+        let mut mixer_device_lost = false;
+        if let Some(mixer) = &self.mixer {
+            for event in mixer.events() {
+                match event {
+                    SettingsEvent::DeviceLost => mixer_device_lost = true,
+                    SettingsEvent::Error(message) => {
+                        failure.get_or_insert(anyhow::anyhow!(message));
+                    }
+                    _ => {}
+                }
+            }
+            if !mixer.visible() {
+                self.mixer.take();
+            }
+        }
         let note_device_lost = match self.notes.service() {
             Ok(lost) => lost,
             Err(err) => {
@@ -2280,7 +2401,8 @@ impl App {
         }
         let clipboard_device_lost = self.clipboard.borrow_mut().take_device_lost();
         let quickask_device_lost = self.quickask.borrow_mut().take_device_lost();
-        if (clipboard_device_lost
+        if (mixer_device_lost
+            || clipboard_device_lost
             || quickask_device_lost
             || note_device_lost
             || collage_device_lost)
@@ -2325,49 +2447,146 @@ impl App {
     }
 }
 
-fn hotkey_failure_message(action: &str, chord: &str, error: &anyhow::Error) -> String {
-    let label = match action {
-        "clipboard.toggle" => "剪贴板历史",
-        "clipboard.open_settings" => "剪贴板设置",
-        "clipboard.quick_paste" => "数字快捷粘贴",
-        "vision.capture" | "vision.capture_screen" => "区域截图",
-        "notes.new" => "新建桌面便签",
-        "vision.pin_last" => "贴图",
-        "vision.ocr_capture" | "vision.ocr" => "文字识别",
-        "vision.restore_last" => "恢复上一张关闭的贴图",
-        "vision.longshot" => "滚动长截图",
-        "vision.record_start" => "开始录屏",
-        "vision.record_stop" => "停止录屏",
-        "vision.record_edit" => "录屏编辑",
-        "vision.capture_for_quickask" => "截图提问",
-        "audio.switch_playback" | "audio.quick_menu_playback" => "切换播放设备",
-        "audio.switch_recording" | "audio.quick_menu_recording" => "切换录音设备",
-        "audio.toggle_mic_mute" => "切换麦克风静音",
-        "audio.apply_profile" => "音频配置方案",
-        "memory.clean" => "清理内存",
-        "utilities.set_topmost" => "窗口置顶",
-        "utilities.pick_color" => "屏幕取色",
-        "utilities.keep_awake" => "保持唤醒",
-        "utilities.brightness_up" => "提高屏幕亮度",
-        "utilities.brightness_down" => "降低屏幕亮度",
-        "file_search.toggle" => "文件搜索",
-        "quick_ask.open" => "快速提问",
-        _ => "自定义操作",
-    };
-    let occupied = error
+struct AudioMixerDefaultHotkey {
+    id: i32,
+    config_path: &'static str,
+    default_chord: &'static str,
+}
+
+const AUDIO_MIXER_DEFAULT_HOTKEYS: [AudioMixerDefaultHotkey; 4] = [
+    AudioMixerDefaultHotkey {
+        id: 4,
+        config_path: "audio.mixer_hotkey",
+        default_chord: orbment_core::config::AudioConfig::DEFAULT_MIXER_HOTKEY,
+    },
+    AudioMixerDefaultHotkey {
+        id: 5,
+        config_path: "audio.foreground_volume_up_hotkey",
+        default_chord: orbment_core::config::AudioConfig::DEFAULT_FOREGROUND_VOLUME_UP_HOTKEY,
+    },
+    AudioMixerDefaultHotkey {
+        id: 6,
+        config_path: "audio.foreground_volume_down_hotkey",
+        default_chord: orbment_core::config::AudioConfig::DEFAULT_FOREGROUND_VOLUME_DOWN_HOTKEY,
+    },
+    AudioMixerDefaultHotkey {
+        id: 7,
+        config_path: "audio.foreground_mute_hotkey",
+        default_chord: orbment_core::config::AudioConfig::DEFAULT_FOREGROUND_MUTE_HOTKEY,
+    },
+];
+
+fn audio_mixer_default_spec(id: i32, chord: &str) -> Option<&'static AudioMixerDefaultHotkey> {
+    AUDIO_MIXER_DEFAULT_HOTKEYS
+        .iter()
+        .find(|spec| spec.id == id && Hotkeys::chords_match(chord, spec.default_chord))
+}
+
+fn clear_audio_hotkey_field(audio: &mut orbment_core::config::AudioConfig, path: &str) {
+    match path {
+        "audio.mixer_hotkey" => audio.mixer_hotkey.clear(),
+        "audio.foreground_volume_up_hotkey" => audio.foreground_volume_up_hotkey.clear(),
+        "audio.foreground_volume_down_hotkey" => audio.foreground_volume_down_hotkey.clear(),
+        "audio.foreground_mute_hotkey" => audio.foreground_mute_hotkey.clear(),
+        _ => {}
+    }
+}
+
+fn clear_conflicted_audio_hotkeys(
+    store: &mut ConfigStore,
+    audio: &mut orbment_core::config::AudioConfig,
+    paths: &[&str],
+) -> Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    for &path in paths {
+        clear_audio_hotkey_field(audio, path);
+    }
+    let changes: Vec<_> = paths
+        .iter()
+        .map(|&path| orbment_core::config::SettingChange {
+            path: path.into(),
+            value: json!(""),
+        })
+        .collect();
+    store.apply_settings_batch(&changes, false)?;
+    *audio = store.config.audio.clone();
+    Ok(())
+}
+
+fn hotkey_action_label(action: &str) -> std::borrow::Cow<'static, str> {
+    match action {
+        "clipboard.toggle" => "剪贴板历史".into(),
+        "clipboard.open_settings" => "剪贴板设置".into(),
+        "clipboard.quick_paste" => "数字快捷粘贴".into(),
+        "vision.capture" | "vision.capture_screen" => "区域截图".into(),
+        "notes.new" => "新建桌面便签".into(),
+        "vision.pin_last" => "贴图".into(),
+        "vision.ocr_capture" | "vision.ocr" => "文字识别".into(),
+        "vision.restore_last" => "恢复上一张关闭的贴图".into(),
+        "vision.longshot" => "滚动长截图".into(),
+        "vision.record_start" => "开始录屏".into(),
+        "vision.record_stop" => "停止录屏".into(),
+        "vision.record_edit" => "录屏编辑".into(),
+        "vision.capture_for_quickask" => "截图提问".into(),
+        "audio.switch_playback" | "audio.quick_menu_playback" => "切换播放设备".into(),
+        "audio.switch_recording" | "audio.quick_menu_recording" => "切换录音设备".into(),
+        "audio.toggle_mic_mute" => "切换麦克风静音".into(),
+        "audio.mixer" => tr("audio.action_mixer").into(),
+        "audio.foreground_volume_up" => tr("audio.action_foreground_volume_up").into(),
+        "audio.foreground_volume_down" => tr("audio.action_foreground_volume_down").into(),
+        "audio.foreground_mute" => tr("audio.action_foreground_mute").into(),
+        "audio.apply_profile" => "音频配置方案".into(),
+        "memory.clean" => "清理内存".into(),
+        "utilities.set_topmost" => "窗口置顶".into(),
+        "utilities.pick_color" => "屏幕取色".into(),
+        "utilities.keep_awake" => "保持唤醒".into(),
+        "utilities.brightness_up" => "提高屏幕亮度".into(),
+        "utilities.brightness_down" => "降低屏幕亮度".into(),
+        "file_search.toggle" => "文件搜索".into(),
+        "quick_ask.open" => "快速提问".into(),
+        _ => "自定义操作".into(),
+    }
+}
+
+fn is_hotkey_occupied(error: &anyhow::Error) -> bool {
+    error
         .downcast_ref::<windows::core::Error>()
         .is_some_and(|error| {
             error.code()
                 == windows::core::HRESULT::from_win32(
                     windows::Win32::Foundation::ERROR_HOTKEY_ALREADY_REGISTERED.0,
                 )
-        });
-    let reason = if occupied {
+        })
+}
+
+fn is_hotkey_internal_conflict(error: &anyhow::Error) -> bool {
+    let detail = error.to_string();
+    detail.starts_with("Duplicate hotkey chord:")
+        || detail.contains("conflicts with a retained binding")
+}
+
+fn hotkey_failure_message(action: &str, chord: &str, error: &anyhow::Error) -> String {
+    let label = hotkey_action_label(action);
+    let reason = if is_hotkey_occupied(error) {
         "已被其他程序占用"
     } else {
         "注册失败，请检查按键格式、重复绑定或其他程序占用情况"
     };
     format!("「{label}」快捷键 {chord} {reason}")
+}
+
+fn default_hotkey_cleared_message(action: &str, chord: &str, error: &anyhow::Error) -> String {
+    let label = hotkey_action_label(action);
+    let key = if is_hotkey_occupied(error) {
+        "notification.hotkey_default_occupied"
+    } else if is_hotkey_internal_conflict(error) {
+        "notification.hotkey_default_duplicate"
+    } else {
+        "notification.hotkey_default_failed"
+    };
+    tr(key).replace("{label}", &label).replace("{chord}", chord)
 }
 
 fn tray_left_action(
@@ -2533,6 +2752,7 @@ fn run() -> Result<()> {
     let app = Rc::new(RefCell::new(App {
         notes,
         collage,
+        mixer: None,
         store,
         ctx,
         database,
@@ -2587,6 +2807,10 @@ fn run() -> Result<()> {
         "app.config_get",
         "app.config_set",
         "audio.list_devices",
+        "audio.mixer",
+        "audio.foreground_volume_up",
+        "audio.foreground_volume_down",
+        "audio.foreground_mute",
         "audio.switch_playback",
         "audio.switch_recording",
         "audio.route_process",
@@ -2887,6 +3111,7 @@ fn run() -> Result<()> {
     })?;
     let mut app = app.borrow_mut();
     app.pipe.take();
+    app.mixer.take();
     app.settings.take();
     app.notes.flush()?;
     app.search_popup.hide();
@@ -3364,5 +3589,108 @@ mod tests {
                 Some(TrayMenuAction::Command("collage.open".into()))
             );
         }
+    }
+
+    #[test]
+    fn tray_menu_shows_audio_mixer_near_switch_playback_only_when_audio_enabled() {
+        let enabled = build_tray_menu(
+            TrayMenuFlags {
+                audio: true,
+                memory: true,
+                ..Default::default()
+            },
+            &[],
+        );
+        assert_no_adjacent_separators(&enabled.items);
+        let switch_idx = enabled
+            .items
+            .iter()
+            .position(|item| item.action == "audio.switch_playback")
+            .expect("switch playback item");
+        let mixer_idx = enabled
+            .items
+            .iter()
+            .position(|item| item.action == "audio.mixer")
+            .expect("audio mixer item");
+        assert_eq!(mixer_idx, switch_idx + 1);
+        assert_eq!(enabled.items[mixer_idx].label, tr("menu.audio_mixer"));
+        assert_eq!(
+            enabled.resolve("audio.mixer".into()),
+            Some(TrayMenuAction::Command("audio.mixer".into()))
+        );
+
+        let disabled = build_tray_menu(
+            TrayMenuFlags {
+                audio: false,
+                memory: true,
+                ..Default::default()
+            },
+            &[],
+        );
+        assert_no_adjacent_separators(&disabled.items);
+        assert!(
+            !disabled
+                .items
+                .iter()
+                .any(|item| item.action == "audio.mixer")
+        );
+    }
+
+    #[test]
+    fn audio_mixer_default_conflict_messages_and_persistence_avoid_retrying() -> Result<()> {
+        let occupied = anyhow::Error::new(windows::core::Error::from_hresult(
+            windows::core::HRESULT::from_win32(
+                windows::Win32::Foundation::ERROR_HOTKEY_ALREADY_REGISTERED.0,
+            ),
+        ))
+        .context("RegisterHotKey failed")
+        .context("Registering hotkey 4");
+        assert_eq!(
+            default_hotkey_cleared_message("audio.mixer", "Ctrl+Alt+M", &occupied),
+            "「应用混音」默认快捷键 Ctrl+Alt+M 已被其他程序占用，已自动留空，可在设置中重新指定"
+        );
+        let duplicate = anyhow::anyhow!("Duplicate hotkey chord: Ctrl+Alt+Up");
+        assert_eq!(
+            default_hotkey_cleared_message("audio.foreground_volume_up", "Ctrl+Alt+Up", &duplicate),
+            "「前台应用音量增大」默认快捷键 Ctrl+Alt+Up 与已有快捷键冲突，已自动留空，可在设置中重新指定"
+        );
+        assert_eq!(
+            hotkey_failure_message("audio.foreground_mute", "Ctrl+Alt+K", &occupied),
+            "「前台应用静音切换」快捷键 Ctrl+Alt+K 已被其他程序占用"
+        );
+
+        assert!(audio_mixer_default_spec(4, "Alt+Ctrl+M").is_some());
+        assert!(audio_mixer_default_spec(4, "Ctrl+Alt+K").is_none());
+        assert!(audio_mixer_default_spec(1, "Ctrl+Alt+F11").is_none());
+
+        let dir = std::env::temp_dir().join(format!(
+            "orbment-audio-mixer-hotkey-clear-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(
+            dir.join("config.toml"),
+            "# keep comment\n[audio]\nplayback_hotkey = 'Ctrl+Alt+F11'\n",
+        )?;
+        let mut store = ConfigStore::load(&dir)?;
+        let mut audio = store.config.audio.clone();
+        clear_conflicted_audio_hotkeys(
+            &mut store,
+            &mut audio,
+            &["audio.mixer_hotkey", "audio.foreground_mute_hotkey"],
+        )?;
+        assert!(audio.mixer_hotkey.is_empty());
+        assert!(audio.foreground_mute_hotkey.is_empty());
+        assert_eq!(
+            audio.foreground_volume_up_hotkey,
+            AudioConfig::DEFAULT_FOREGROUND_VOLUME_UP_HOTKEY
+        );
+        let reloaded = ConfigStore::load(&dir)?;
+        assert!(reloaded.config.audio.mixer_hotkey.is_empty());
+        assert!(reloaded.config.audio.foreground_mute_hotkey.is_empty());
+        assert_eq!(reloaded.config.audio.playback_hotkey, "Ctrl+Alt+F11");
+        assert!(std::fs::read_to_string(reloaded.path())?.contains("# keep comment"));
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 }

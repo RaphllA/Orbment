@@ -100,6 +100,10 @@ pub struct AudioConfig {
     pub playback_hotkey: String,
     pub recording_hotkey: String,
     pub mute_recording_hotkey: String,
+    pub mixer_hotkey: String,
+    pub foreground_volume_up_hotkey: String,
+    pub foreground_volume_down_hotkey: String,
+    pub foreground_mute_hotkey: String,
     pub change_communications: bool,
     pub switch_foreground_program: bool,
     pub keep_volume_enabled: bool,
@@ -125,6 +129,12 @@ pub struct AudioConfig {
     pub knob_remap: KnobRemapConfig,
     pub banner_on_screen_time_ms: u32,
 }
+impl AudioConfig {
+    pub const DEFAULT_MIXER_HOTKEY: &'static str = "Ctrl+Alt+M";
+    pub const DEFAULT_FOREGROUND_VOLUME_UP_HOTKEY: &'static str = "Ctrl+Alt+Up";
+    pub const DEFAULT_FOREGROUND_VOLUME_DOWN_HOTKEY: &'static str = "Ctrl+Alt+Down";
+    pub const DEFAULT_FOREGROUND_MUTE_HOTKEY: &'static str = "Ctrl+Alt+End";
+}
 impl Default for AudioConfig {
     fn default() -> Self {
         Self {
@@ -135,6 +145,10 @@ impl Default for AudioConfig {
             playback_hotkey: "Ctrl+Alt+F11".into(),
             recording_hotkey: "Ctrl+Alt+F7".into(),
             mute_recording_hotkey: String::new(),
+            mixer_hotkey: Self::DEFAULT_MIXER_HOTKEY.into(),
+            foreground_volume_up_hotkey: Self::DEFAULT_FOREGROUND_VOLUME_UP_HOTKEY.into(),
+            foreground_volume_down_hotkey: Self::DEFAULT_FOREGROUND_VOLUME_DOWN_HOTKEY.into(),
+            foreground_mute_hotkey: Self::DEFAULT_FOREGROUND_MUTE_HOTKEY.into(),
             change_communications: false,
             switch_foreground_program: false,
             keep_volume_enabled: false,
@@ -4399,6 +4413,49 @@ max_tokens = 2048
         assert_eq!(qa.endpoint_domain().as_deref(), Some("api.openai.com"));
         qa.base_url = "http://127.0.0.1:8080/v1".into();
         assert_eq!(qa.endpoint_domain().as_deref(), Some("127.0.0.1:8080"));
+        Ok(())
+    }
+
+    #[test]
+    fn audio_mixer_hotkeys_have_defaults_and_deserialize_legacy_and_cleared_configs() -> Result<()>
+    {
+        for audio in [
+            AudioConfig::default(),
+            serde_json::from_value(serde_json::json!({
+                "enabled": true,
+                "playback_hotkey": "Ctrl+Alt+F9"
+            }))?,
+            toml_edit::de::from_str("enabled = true\nplayback_hotkey = 'Ctrl+Alt+F9'\n")?,
+        ] {
+            assert_eq!(audio.mixer_hotkey, AudioConfig::DEFAULT_MIXER_HOTKEY);
+            assert_eq!(
+                audio.foreground_volume_up_hotkey,
+                AudioConfig::DEFAULT_FOREGROUND_VOLUME_UP_HOTKEY
+            );
+            assert_eq!(
+                audio.foreground_volume_down_hotkey,
+                AudioConfig::DEFAULT_FOREGROUND_VOLUME_DOWN_HOTKEY
+            );
+            assert_eq!(
+                audio.foreground_mute_hotkey,
+                AudioConfig::DEFAULT_FOREGROUND_MUTE_HOTKEY
+            );
+            audio.validate()?;
+        }
+
+        let cleared: AudioConfig = toml_edit::de::from_str(
+            "mixer_hotkey = ''\nforeground_volume_up_hotkey = 'Ctrl+Shift+Up'\n",
+        )?;
+        assert!(cleared.mixer_hotkey.is_empty());
+        assert_eq!(cleared.foreground_volume_up_hotkey, "Ctrl+Shift+Up");
+        assert_eq!(
+            cleared.foreground_volume_down_hotkey,
+            AudioConfig::DEFAULT_FOREGROUND_VOLUME_DOWN_HOTKEY
+        );
+        assert_eq!(
+            cleared.foreground_mute_hotkey,
+            AudioConfig::DEFAULT_FOREGROUND_MUTE_HOTKEY
+        );
         Ok(())
     }
 }
