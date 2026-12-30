@@ -352,7 +352,7 @@ struct Host {
     cursor: Cell<egui::CursorIcon>,
     zoom: Cell<f32>,
     file_tools_revision: Cell<Option<u64>>,
-    settings_state: RefCell<Option<(String, bool)>>,
+    settings_state: RefCell<Option<(String, bool, bool)>>,
     popup: Option<Rc<PopupLifecycle>>,
 }
 
@@ -607,6 +607,28 @@ impl MainHostWindow {
             self.0.request_repaint();
         }
     }
+    /// The inline view owns its subscription. Drop it even if the hidden or
+    /// minimized window will not produce another paint event.
+    pub fn sync_audio_mixer<F: FnMut(&mut egui::Ui) + 'static>(
+        &self,
+        available: bool,
+        connect: impl FnOnce(HWND) -> Result<F>,
+    ) -> Result<()> {
+        let mut view = self.0.view.borrow_mut();
+        let Some(settings) = view.as_mut().and_then(|view| view.body.settings_mut()) else {
+            return Ok(());
+        };
+        let show = available && settings.wants_mixer() && self.is_visible();
+        if show != settings.inline_mixer.is_some() {
+            settings.inline_mixer = if show {
+                Some(Box::new(connect(self.hwnd())?))
+            } else {
+                None
+            };
+            self.0.request_repaint();
+        }
+        Ok(())
+    }
     pub fn settings_page_data(&self) -> &'static str {
         self.0
             .view
@@ -815,13 +837,20 @@ impl Host {
             return;
         };
         let visible = self.memory_ui_visible(settings);
+        let mixer_visible = settings.wants_mixer()
+            && unsafe {
+                IsWindowVisible(self.hwnd.get()).as_bool() && !IsIconic(self.hwnd.get()).as_bool()
+            };
         let mut previous = self.settings_state.borrow_mut();
-        if previous.as_ref().is_some_and(|(page, was_visible)| {
-            page == &settings.selected && *was_visible == visible
-        }) {
+        if previous
+            .as_ref()
+            .is_some_and(|(page, was_visible, had_mixer)| {
+                page == &settings.selected && *was_visible == visible && *had_mixer == mixer_visible
+            })
+        {
             return;
         }
-        *previous = Some((settings.selected.clone(), visible));
+        *previous = Some((settings.selected.clone(), visible, mixer_visible));
         crate::wake(self.wake_hwnd);
     }
 
@@ -1310,6 +1339,10 @@ unsafe extern "system" fn host_proc(
                     return LRESULT(0);
                 }
                 WM_SHOWWINDOW => {
+                    // The visible flag may not have changed yet. Recheck after this message.
+                    if host.popup.is_none() {
+                        crate::wake(host.wake_hwnd);
+                    }
                     let result = DefWindowProcW(hwnd, message, wparam, lparam);
                     if let Ok(view) = host.view.try_borrow() {
                         host.notify_settings_state(

@@ -23,29 +23,40 @@ use windows::Win32::{
     },
 };
 
-#[derive(Default)]
-struct Shared {
-    client: RefCell<Option<MixerClient>>,
-    close: Cell<bool>,
-}
-
-struct Panel {
+// Each surface owns its editing state and one lightweight subscription.
+// Both views share the same snapshots and the same MTA sampler.
+struct LiveMixer {
     state: panel::PanelState,
-    shared: Rc<Shared>,
+    client: MixerClient,
     current: Arc<MixerSnapshot>,
     notice: Option<(String, Instant)>,
-    wake: HWND,
 }
-impl PopupPanel for Panel {
-    fn title(&self) -> String {
-        "Orbment · 应用混音".into()
+
+impl LiveMixer {
+    fn connect(service: &AudioService, hwnd: HWND) -> Result<Self> {
+        let raw = hwnd.0 as usize;
+        let client = service.open_mixer(move || unsafe {
+            let _ = InvalidateRect(Some(HWND(raw as *mut _)), None, false);
+        })?;
+        Ok(Self {
+            state: Default::default(),
+            client,
+            current: Arc::default(),
+            notice: None,
+        })
     }
-    fn ui(&mut self, ctx: &egui::Context) {
-        let client = self.shared.client.borrow();
-        let Some(client) = client.as_ref() else {
-            return;
-        };
-        let update = client.take_update();
+
+    fn frame<R>(
+        &mut self,
+        ctx: &egui::Context,
+        draw: impl FnOnce(
+            &mut panel::PanelState,
+            &MixerSnapshot,
+            Option<&str>,
+            &mut Vec<orbment_audio::mixer::MixerAction>,
+        ) -> R,
+    ) -> R {
+        let update = self.client.take_update();
         if let Some(snapshot) = update.snapshot {
             self.current = snapshot;
         }
@@ -61,21 +72,58 @@ impl PopupPanel for Panel {
             }
         }
         let mut actions = Vec::new();
-        if self.state.draw(
-            ctx,
+        let result = draw(
+            &mut self.state,
             &self.current,
             self.notice.as_ref().map(|(s, _)| s.as_str()),
             &mut actions,
-        ) {
-            self.shared.close.set(true);
-            orbment_ui::wake(self.wake);
-        }
+        );
         for action in actions {
-            if let Err(e) = client.apply(action) {
+            if let Err(e) = self.client.apply(action) {
                 self.notice = Some((e.to_string(), Instant::now() + Duration::from_secs(4)));
                 ctx.request_repaint();
                 break;
             }
+        }
+        result
+    }
+}
+
+pub(crate) fn inline(
+    service: &AudioService,
+    hwnd: HWND,
+) -> Result<impl FnMut(&mut egui::Ui) + use<>> {
+    let mut live = LiveMixer::connect(service, hwnd)?;
+    Ok(move |ui: &mut egui::Ui| {
+        live.frame(&ui.ctx().clone(), |state, snapshot, notice, actions| {
+            state.draw_inline(ui, snapshot, notice, actions);
+        });
+    })
+}
+
+#[derive(Default)]
+struct Shared {
+    live: RefCell<Option<LiveMixer>>,
+    close: Cell<bool>,
+}
+
+struct Panel {
+    shared: Rc<Shared>,
+    wake: HWND,
+}
+impl PopupPanel for Panel {
+    fn title(&self) -> String {
+        "Orbment · 应用混音".into()
+    }
+
+    fn ui(&mut self, ctx: &egui::Context) {
+        if let Some(live) = self.shared.live.borrow_mut().as_mut()
+            && live.frame(ctx, |state, snapshot, notice, actions| {
+                state.draw(ctx, snapshot, notice, actions)
+            })
+        {
+            self.shared.close.set(true);
+            orbment_ui::wake(self.wake);
         }
     }
 }
@@ -92,22 +140,14 @@ impl MixerWindow {
     ) -> Result<Self> {
         let shared = Rc::new(Shared::default());
         let panel = Panel {
-            state: Default::default(),
             shared: shared.clone(),
-            current: Arc::default(),
-            notice: None,
             wake,
         };
         let win = TransientPanelWindow::new(graphics, wake, Box::new(panel), Instant::now());
         win.set_dismiss_on_blur(true);
         win.prepare_panel()?;
         let hwnd = win.hwnd();
-        let raw = hwnd.0 as usize;
-        // Target this panel only. Meter ticks must not trigger whole-app maintenance.
-        let client = service.open_mixer(move || unsafe {
-            let _ = InvalidateRect(Some(HWND(raw as *mut _)), None, false);
-        })?;
-        *shared.client.borrow_mut() = Some(client);
+        *shared.live.borrow_mut() = Some(LiveMixer::connect(service, hwnd)?);
         let mixer = Self { win, shared };
         place(hwnd)?;
         mixer.win.request_repaint();
@@ -125,7 +165,7 @@ impl MixerWindow {
 }
 impl Drop for MixerWindow {
     fn drop(&mut self) {
-        self.shared.client.borrow_mut().take();
+        self.shared.live.borrow_mut().take();
         self.win.unload();
     }
 }

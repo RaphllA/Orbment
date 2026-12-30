@@ -2216,6 +2216,13 @@ impl App {
                     SettingsEvent::Action { action, .. } if action == "settings.refresh_page" => {
                         self.refresh_settings_page()?;
                     }
+                    SettingsEvent::Action { action, .. } if action == "audio.mixer" => {
+                        // The explicit settings button always opens the popup. Only the
+                        // global shortcut and tray toggle it closed.
+                        if !self.mixer.as_ref().is_some_and(mixer::MixerWindow::visible) {
+                            self.command(&action, Value::Null)?;
+                        }
+                    }
                     SettingsEvent::Action { action, params } => {
                         self.command(&action, params)?;
                     }
@@ -2398,6 +2405,12 @@ impl App {
             .tick(u64::from(self.ctx.config.app.idle_destroy_seconds));
         if let Some(host) = &self.settings {
             host.refresh_file_tools();
+            let audio = self.audio.borrow();
+            if let Err(error) = host.sync_audio_mixer(audio.service.is_some(), |hwnd| {
+                mixer::inline(audio.service()?, hwnd)
+            }) {
+                failure.get_or_insert(error);
+            }
         }
         let clipboard_device_lost = self.clipboard.borrow_mut().take_device_lost();
         let quickask_device_lost = self.quickask.borrow_mut().take_device_lost();

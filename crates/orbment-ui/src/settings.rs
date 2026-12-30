@@ -1,3 +1,4 @@
+mod audio;
 mod image_tags;
 
 use crate::{
@@ -79,15 +80,6 @@ fn form_tabs(module: &str) -> &'static [FormTab] {
                         ],
                     ),
                     (
-                        "应用混音快捷键",
-                        &[
-                            "mixer_hotkey",
-                            "foreground_volume_up_hotkey",
-                            "foreground_volume_down_hotkey",
-                            "foreground_mute_hotkey",
-                        ],
-                    ),
-                    (
                         "设备切换规则",
                         &[
                             "cycle_mode",
@@ -102,6 +94,18 @@ fn form_tabs(module: &str) -> &'static [FormTab] {
                         &["knob_remap.intercept_volume_mute", "knob_remap.action"],
                     ),
                 ],
+            ),
+            (
+                "应用混音",
+                &[(
+                    "应用混音快捷键",
+                    &[
+                        "mixer_hotkey",
+                        "foreground_volume_up_hotkey",
+                        "foreground_volume_down_hotkey",
+                        "foreground_mute_hotkey",
+                    ],
+                )],
             ),
             (
                 "通知横幅与托盘",
@@ -1230,6 +1234,8 @@ fn query_matches(query: &str, haystack: &str, hotkey: Option<&str>) -> bool {
         .all(|token| combined.contains(&token.to_lowercase()))
 }
 
+type InlineMixer = Box<dyn FnMut(&mut Ui)>;
+
 pub(crate) struct SettingsView {
     pub config: Value,
     committed: Value,
@@ -1242,6 +1248,7 @@ pub(crate) struct SettingsView {
     history_end: String,
     loaded_page: &'static str,
     pub audio_devices: Value,
+    pub(crate) inline_mixer: Option<InlineMixer>,
     pub pin_history: Value,
     pin_previews: Option<Result<PinPreviews, String>>,
     pub analyzer: Option<crate::analyzer_panel::AnalyzerPanel>,
@@ -1258,6 +1265,7 @@ pub(crate) struct SettingsView {
     quick_ask_credentials: QuickAskCredentials,
     quick_ask_models: BTreeMap<String, QuickAskModels>,
     quick_ask_prompts: Option<QuickAskPromptDraft>,
+    audio_ui: audio::AudioUiState,
     subpages: BTreeMap<String, usize>,
     pub(crate) elevated: bool,
 }
@@ -1279,6 +1287,7 @@ impl SettingsView {
             history_end: String::new(),
             loaded_page: "",
             audio_devices: Value::Null,
+            inline_mixer: None,
             pin_history: Value::Array(Vec::new()),
             pin_previews: None,
             analyzer: None,
@@ -1292,6 +1301,7 @@ impl SettingsView {
             quick_ask_credentials: QuickAskCredentials::default(),
             quick_ask_models: BTreeMap::new(),
             quick_ask_prompts: None,
+            audio_ui: audio::AudioUiState::default(),
             subpages: BTreeMap::new(),
             elevated: orbment_core::single_instance::is_elevated().unwrap_or(false),
         }
@@ -1698,6 +1708,17 @@ impl SettingsView {
         }
         *current = merged;
         true
+    }
+
+    fn on_mixer_page(&self) -> bool {
+        self.selected == "audio"
+            && self.subpages.get("audio") == Some(&1)
+            && self.search.trim().is_empty()
+            && !self.only_modified
+    }
+
+    pub(crate) fn wants_mixer(&self) -> bool {
+        self.on_mixer_page() && self.module_enabled("audio") == Some(true)
     }
 
     pub(crate) fn page_data(&self) -> &'static str {
@@ -2879,6 +2900,41 @@ impl SettingsView {
         }
     }
 
+    fn draw_inline_mixer(&mut self, ui: &mut Ui, events: &mut Vec<SettingsEvent>) {
+        if !self.wants_mixer() {
+            theme::callout(
+                ui,
+                Tone::Info,
+                "启用音频与混音后，就可以在这里调节每个应用的音量。",
+            );
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.label(theme::strong(ui, "播放与应用音量", 16.0));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add(theme::secondary_button("打开独立小窗").icon(IconKind::Monitor))
+                    .clicked()
+                {
+                    events.push(SettingsEvent::Action {
+                        action: "audio.mixer".into(),
+                        params: Value::Null,
+                    });
+                }
+            });
+        });
+        ui.add_space(6.0);
+        if let Some(draw) = &mut self.inline_mixer {
+            ui.push_id("audio-mixer", |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                draw(ui);
+            });
+        } else {
+            ui.label(theme::muted("等候音频服务…"));
+        }
+        ui.add_space(8.0);
+    }
+
     fn draw_module_form(&mut self, ui: &mut Ui, events: &mut Vec<SettingsEvent>) {
         let module = self.selected.clone();
         let tabs = form_tabs(&module);
@@ -2900,6 +2956,10 @@ impl SettingsView {
             .show(ui, |ui| {
                 theme::page_content_frame().show(ui, |ui| {
                     let mut rendered_any = false;
+                    if self.on_mixer_page() {
+                        self.draw_inline_mixer(ui, events);
+                        rendered_any = true;
+                    }
                     if module == "monitor" {
                         for notice in &self.monitor_notices {
                             theme::callout(ui, Tone::Warning, notice);
@@ -2970,7 +3030,7 @@ impl SettingsView {
                         for (group_index, &(title, fields)) in groups.iter().enumerate() {
                             rendered_any |=
                                 self.draw_form_group(ui, &module, title, fields, events);
-                            if module == "audio" && tab_index == 0 && group_index == 1 && !searching
+                            if module == "audio" && tab_index == 0 && group_index == 0 && !searching
                             {
                                 self.draw_audio_devices(ui, events);
                             }
@@ -3588,6 +3648,11 @@ impl SettingsView {
             "app" => {
                 if !searching && !self.only_modified {
                     theme::callout(ui, Tone::Info, tr("settings.instant_apply"));
+                }
+            }
+            "audio" => {
+                if !searching && !self.only_modified {
+                    self.draw_audio_default_cards(ui, events);
                 }
             }
             "clipboard" => {
@@ -4397,101 +4462,6 @@ impl SettingsView {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
     }
-
-    fn draw_audio_devices(&mut self, ui: &mut Ui, events: &mut Vec<SettingsEvent>) {
-        for (kind, field, icon) in [
-            ("playback", "selected_playback_devices", IconKind::Speaker),
-            (
-                "recording",
-                "selected_recording_devices",
-                IconKind::Microphone,
-            ),
-        ] {
-            let available: Vec<Value> = self
-                .audio_devices
-                .get(kind)
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let default_id = self
-                .audio_devices
-                .get(format!("default_{kind}"))
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let Some(selected) = self
-                .config
-                .get_mut("audio")
-                .and_then(|audio| audio.get_mut(field))
-                .and_then(Value::as_array_mut)
-            else {
-                continue;
-            };
-            let mut devices: Vec<(Value, bool)> = available
-                .iter()
-                .map(|device| (device.clone(), false))
-                .collect();
-            for item in selected.iter() {
-                if !available.iter().any(|device| device["id"] == item["id"]) {
-                    devices.push((item.clone(), true));
-                }
-            }
-            let mut changed = false;
-            theme::section_card(ui, Some(&label(field)), |ui| {
-                ui.label(theme::muted(tr("settings.devices_hint")));
-                if self.only_modified {
-                    ui.label(theme::faint(
-                        "本机音频设备列表取决于当前硬件，不参与「只看已修改」筛选。",
-                    ));
-                }
-                if devices.is_empty() {
-                    ui.label(theme::faint(tr("settings.no_devices")));
-                }
-                for (device, offline) in &devices {
-                    let id = device["id"].as_str().unwrap_or_default();
-                    let name = device["name"]
-                        .as_str()
-                        .filter(|name| !name.is_empty())
-                        .unwrap_or(id);
-                    let mut checked = selected.iter().any(|item| item["id"].as_str() == Some(id));
-                    ui.push_id(id, |ui| {
-                        theme::icon_setting_row(ui, Some(icon), theme::row_label(name), |ui| {
-                            if theme::toggle_switch(ui, &mut checked)
-                                .on_hover_text(id)
-                                .changed()
-                            {
-                                selected.retain(|item| item["id"].as_str() != Some(id));
-                                if checked {
-                                    selected.push(device.clone());
-                                }
-                                changed = true;
-                            }
-                            if *offline {
-                                theme::pill(
-                                    ui,
-                                    tr("settings.device_offline"),
-                                    theme::TEXT_FAINT,
-                                    theme::CONTROL,
-                                );
-                            } else if default_id.as_deref() == Some(id) {
-                                theme::pill(
-                                    ui,
-                                    tr("settings.device_default"),
-                                    theme::GREEN,
-                                    theme::GREEN_BG,
-                                );
-                            }
-                        });
-                    });
-                }
-            });
-            if changed {
-                events.push(SettingsEvent::ConfigChanged {
-                    path: format!("audio.{field}"),
-                    value: Value::Array(selected.clone()),
-                });
-            }
-        }
-    }
 }
 
 fn draw_about(ui: &mut Ui, events: &mut Vec<SettingsEvent>) {
@@ -4876,6 +4846,9 @@ pub(crate) fn edit_value(ui: &mut Ui, key: &str, path: &str, value: &mut Value) 
             };
         }
         return changed;
+    }
+    if path == "audio.knob_remap.action" && value.is_string() {
+        return audio::edit_knob_action(ui, path, value);
     }
     if path == "monitor.taskbar.double_click_action" {
         let mut selected = value.as_u64().unwrap_or(0);
@@ -5993,6 +5966,7 @@ pub fn search_settings(current: &Value, query: &str) -> Vec<Value> {
         let name = label(key);
         let choices = stage6_options(path)
             .or_else(|| clipboard_options(path))
+            .or_else(|| (path == "audio.knob_remap.action").then_some(audio::KNOB_AUDIO_ACTIONS))
             .or_else(|| options(key));
         let mut haystack = format!("{section} {path} {name} {}", v.as_str().unwrap_or_default());
         for part in path.split('.').skip(1) {
@@ -8369,6 +8343,36 @@ mod tests {
     }
 
     #[test]
+    fn inline_mixer_only_runs_on_the_active_unfiltered_audio_tab() {
+        let config = serde_json::to_value(OrbmentConfig::default()).unwrap();
+        let mut view = SettingsView::new(config);
+        let ctx = Context::default();
+        let draws = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = draws.clone();
+        view.inline_mixer = Some(Box::new(move |_| count.set(count.get() + 1)));
+        view.select_form_tab("audio", 1);
+        assert!(view.wants_mixer());
+        let _ = draw_settings(&ctx, &mut view, vec![]);
+        let shown = draws.get();
+        assert!(shown > 0);
+        view.only_modified = true;
+        assert!(!view.wants_mixer());
+        let _ = draw_settings(&ctx, &mut view, vec![]);
+        view.only_modified = false;
+        view.search = "热键".into();
+        assert!(!view.wants_mixer());
+        let _ = draw_settings(&ctx, &mut view, vec![]);
+        view.select_form_tab("audio", 0);
+        assert!(!view.wants_mixer());
+        let _ = draw_settings(&ctx, &mut view, vec![]);
+        view.select_form_tab("audio", 1);
+        view.config["audio"]["enabled"] = Value::Bool(false);
+        assert!(!view.wants_mixer());
+        let _ = draw_settings(&ctx, &mut view, vec![]);
+        assert_eq!(draws.get(), shown);
+    }
+
+    #[test]
     fn audio_mixer_hotkeys_are_searchable_clearable_and_rebindable() {
         let current = json!(OrbmentConfig::default());
         for (field, default_chord) in [
@@ -8389,7 +8393,8 @@ mod tests {
         assert!(hits.iter().any(|item| {
             item.module == "audio"
                 && item.field == "mixer_hotkey"
-                && item.tab_index == 0
+                && item.tab_index == 1
+                && item.tab_title == "应用混音"
                 && item.hotkey.as_deref() == Some("Ctrl+Alt+M")
         }));
 
