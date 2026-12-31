@@ -12,6 +12,7 @@ mod notes;
 mod preview;
 mod quickask;
 mod recording_editor;
+mod update;
 mod vision;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -351,6 +352,10 @@ fn checkpoint_if_due(
 }
 
 pub enum Event {
+    Update(
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        update::Message,
+    ),
     Audio(AudioEvent),
     Memory(MemoryEvent),
     Monitor(Box<MonitorUpdate>),
@@ -475,6 +480,7 @@ fn parameters<T: DeserializeOwned>(value: Value) -> Result<T> {
 
 type Action = (String, Value);
 struct App {
+    updater: update::Updater,
     store: ConfigStore,
     ctx: CoreContext,
     database: rusqlite::Connection,
@@ -1261,6 +1267,7 @@ impl App {
                 host.set_file_tools_state(self.file_tools.state.clone());
             }
             self.sync_monitor_notices();
+            self.sync_update();
         }
         if let Some(host) = &self.settings {
             host.show();
@@ -2035,6 +2042,7 @@ impl App {
     }
     fn event(&mut self, event: Event) -> Result<Option<Action>> {
         match event {
+            Event::Update(id, msg) => self.update_message(id, msg),
             Event::MonitorHistory(request, result) => {
                 if request == self.history_request
                     && let Some(host) = &self.settings
@@ -2192,6 +2200,11 @@ impl App {
         for (from_settings, event) in events {
             let result = (|| -> Result<()> {
                 match event {
+                    SettingsEvent::Action { action, .. }
+                        if from_settings && action.starts_with("update.") =>
+                    {
+                        self.manual_update(&action)?
+                    }
                     SettingsEvent::FileTools(action) => self.file_tools_action(action)?,
                     SettingsEvent::QuickAskModels {
                         config,
@@ -2629,12 +2642,18 @@ fn main() {
         }
         return;
     }
-    if let Err(error) = run() {
+    let mut pending = None;
+    if let Err(error) = run(&mut pending) {
         show_error(&tr("app.startup_error"), &error);
+        std::process::exit(1);
+    } else if let Some(install) = pending
+        && let Err(error) = install.finish()
+    {
+        show_error("Orbment 更新", &error);
         std::process::exit(1);
     }
 }
-fn run() -> Result<()> {
+fn run(pending: &mut Option<update::Install>) -> Result<()> {
     let started = Instant::now();
     let options = Options::parse()?;
     if let Some(out_dir) = &options.render_ui_previews {
@@ -2763,6 +2782,7 @@ fn run() -> Result<()> {
     }
     let collage = collage::Collage::new(graphics.clone(), hwnd, started);
     let app = Rc::new(RefCell::new(App {
+        updater: update::Updater::default(),
         notes,
         collage,
         mixer: None,
@@ -3144,7 +3164,12 @@ fn run() -> Result<()> {
     let App { manager, ctx, .. } = &mut *app;
     manager.stop_all(ctx)?;
     app.file_tools.shutdown()?;
-    db::checkpoint(&app.database)?;
+    if app.updater.installing.is_some() {
+        db::checkpoint_truncate(&app.database)?;
+        *pending = app.updater.installing.take();
+    } else {
+        db::checkpoint(&app.database)?;
+    }
     Ok(())
 }
 

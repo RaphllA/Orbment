@@ -372,6 +372,16 @@ impl VisionModule {
             .as_mut()
             .context("Vision module is unavailable")
     }
+    pub fn busy_for_update(&self) -> bool {
+        self.has_active_capture()
+            || self.image_ui_visible()
+            || self.has_hidden_pins()
+            || self.recording.is_some()
+            || self.longshot_cancel.is_some()
+            || self.export_cancel.is_some()
+            || self.pending_capture.is_some()
+            || !self.pending_png_paths.is_empty()
+    }
     pub fn has_active_capture(&self) -> bool {
         self.service
             .as_ref()

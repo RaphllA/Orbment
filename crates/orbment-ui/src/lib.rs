@@ -19,7 +19,7 @@ pub mod utilities;
 mod utility_overlay;
 mod windows;
 pub use ocr_prompt::choose_ocr_engine;
-pub use settings::search_settings;
+pub use settings::{UpdateView, search_settings};
 
 pub use audio_osd::AudioOsd;
 pub use d2d_context::{D2dContext, TextRun};
@@ -37,7 +37,7 @@ pub use main_host::{
 pub use tray::{MenuItem, Tray};
 pub use ui_popup::{ClipboardGroup, ClipboardPopupEvent, ClipboardRow, ImageTagTarget, PopupQuery};
 pub use utilities::UtilitiesModule;
-pub use windows::{OverlayFloatingWindow, TaskbarChildWindow};
+pub use windows::{OverlayFloatingWindow, TaskbarCell, TaskbarChildWindow};
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()

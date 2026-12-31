@@ -33,6 +33,7 @@ pub struct MonitorSnapshot {
 #[derive(Clone, Debug)]
 pub struct MonitorItem {
     pub display_bit: u32,
+    pub sample: Option<f32>,
     pub label: String,
     pub value: String,
     pub usage_fraction: Option<f32>,
@@ -289,6 +290,7 @@ fn run(
                 .filter(|(_, bit)| taskbar.mask & bit != 0)
                 .map(|(key, bit)| MonitorItem {
                     display_bit: *bit,
+                    sample: metric_value(&snapshot, key),
                     label: label(&config.taskbar.labels, key).into(),
                     value: taskbar_values.remove(*key).unwrap_or_default(),
                     usage_fraction: match *key {
@@ -346,6 +348,31 @@ fn run(
             }
         }
     }
+}
+
+// Pass the existing sample to the chart, never query sensors from the renderer.
+fn metric_value(s: &MonitorSnapshot, key: &str) -> Option<f32> {
+    let hw = &s.sensors;
+    let value = match key {
+        "cpu" => hw.cpu_percent,
+        "gpu" => hw.gpu_percent,
+        "memory" => hw.memory_percent,
+        "cpu_temperature" => hw.cpu_temperature_c,
+        "gpu_temperature" => hw.gpu_temperature_c,
+        "disk_temperature" => hw.disk_temperature_c,
+        "cpu_frequency" => hw.cpu_frequency_mhz,
+        "disk" => hw.disk_percent,
+        "disk_read" => hw.disk_read_bytes_per_second,
+        "disk_write" => hw.disk_write_bytes_per_second,
+        "up" => s.upload_bytes_per_second,
+        "down" => s.download_bytes_per_second,
+        "total_speed" => s
+            .upload_bytes_per_second
+            .zip(s.download_bytes_per_second)
+            .map(|(a, b)| a + b),
+        _ => None,
+    }?;
+    value.is_finite().then_some(value.max(0.0) as f32)
 }
 
 pub(crate) fn label<'a>(labels: &'a MetricLabels, key: &str) -> &'a str {

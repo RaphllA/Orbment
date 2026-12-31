@@ -1,5 +1,7 @@
 mod audio;
 mod image_tags;
+mod updates;
+pub use updates::UpdateView;
 
 use crate::{
     main_host::SettingsEvent,
@@ -1065,6 +1067,15 @@ const VISION_HOTKEY_ACTIONS: &[&str] = &[
 
 const TASKBAR_SEARCH_GROUPS: &[(&str, &[&str])] = &[
     (
+        "任务栏样式",
+        &[
+            "taskbar_layout",
+            "taskbar_palette",
+            "taskbar_opacity",
+            "auto_avoid",
+        ],
+    ),
+    (
         "颜色和字体",
         &[
             "font_name",
@@ -1237,6 +1248,7 @@ fn query_matches(query: &str, haystack: &str, hotkey: Option<&str>) -> bool {
 type InlineMixer = Box<dyn FnMut(&mut Ui)>;
 
 pub(crate) struct SettingsView {
+    pub update: UpdateView,
     pub config: Value,
     committed: Value,
     defaults: Value,
@@ -1273,6 +1285,7 @@ pub(crate) struct SettingsView {
 impl SettingsView {
     pub fn new(config: Value) -> Self {
         Self {
+            update: UpdateView::Idle,
             committed: config.clone(),
             config,
             defaults: default_config_value(),
@@ -1901,6 +1914,21 @@ impl SettingsView {
                                 theme::ACCENT_LIGHT,
                                 theme::ACCENT_SOFT,
                             );
+                            if theme::icon_button(ui, IconKind::Refresh, theme::ACCENT, false)
+                                .on_hover_text("检查更新")
+                                .clicked()
+                            {
+                                self.flush_pending(events);
+                                self.selected = "about".into();
+                                self.search.clear();
+                                self.only_modified = false;
+                                if matches!(
+                                    self.update,
+                                    UpdateView::Idle | UpdateView::Current | UpdateView::Error(_)
+                                ) {
+                                    events.push(updates::action("check"));
+                                }
+                            }
                         });
                         ui.add_space(12.0);
                         let search_response = theme::search_field(
@@ -2384,7 +2412,7 @@ impl SettingsView {
                     }
                     "vision_pins" => self.draw_pin_history(ui, events),
                     "history" => self.draw_history(ui, events),
-                    "about" => draw_about(ui, events),
+                    "about" => draw_about(ui, events, &self.update),
                     "diagnostics" => self.draw_diagnostics(ui, events),
                     _ => self.draw_module_form(ui, events),
                 }
@@ -3414,6 +3442,26 @@ impl SettingsView {
             return rendered_any;
         }
         rendered_any = true;
+        theme::section_card(ui, Some("任务栏样式"), |ui| {
+            changed |= taskbar_fields(
+                ui,
+                &mut taskbar,
+                &[
+                    "taskbar_layout",
+                    "taskbar_palette",
+                    "taskbar_opacity",
+                    "auto_avoid",
+                ],
+            );
+            if taskbar["taskbar_layout"] != "Classic" {
+                ui.label(theme::faint("双行模式将同一设备的读数配对，网速放在末列。切回原有排列即可沿用自定义顺序和前缀。"));
+            }
+            if taskbar["auto_avoid"] == true {
+                ui.label(theme::faint(
+                    "根据实际空位调整位置，空间不足时以 +N 收起整组。手动预留值会保留。",
+                ));
+            }
+        });
         theme::section_card(ui, Some("颜色和字体"), |ui| {
             ui.columns(2, |columns| {
                 changed |= taskbar_fields(&mut columns[0], &mut taskbar, &["font_name"]);
@@ -4464,7 +4512,7 @@ impl SettingsView {
     }
 }
 
-fn draw_about(ui: &mut Ui, events: &mut Vec<SettingsEvent>) {
+fn draw_about(ui: &mut Ui, events: &mut Vec<SettingsEvent>, status: &UpdateView) {
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -4482,6 +4530,7 @@ fn draw_about(ui: &mut Ui, events: &mut Vec<SettingsEvent>) {
                     ui.add(egui::Label::new(theme::row_label(tr("settings.about_body"))).wrap());
                     ui.label(theme::faint(tr("settings.licenses")));
                 });
+                updates::draw(ui, events, status);
                 theme::section_card(ui, Some(&tr("settings.danger_zone")), |ui| {
                     theme::setting_row(ui, theme::muted(tr("settings.clear_traces_hint")), |ui| {
                         if ui
@@ -4740,6 +4789,7 @@ fn number_editor(ui: &mut Ui, key: &str, path: &str, value: &mut serde_json::Num
             "monitor.taskbar.size" | "monitor.floating.size" => 6..=24,
             "monitor.taskbar.digits_number" => 1..=12,
             "monitor.taskbar.item_space" => 0..=64,
+            "monitor.taskbar.taskbar_opacity" => 40..=100,
             "monitor.taskbar.taskbar_left_space_win11"
             | "monitor.taskbar.taskbar_right_space_win11" => 0..=4096,
             "clipboard.display.image_max_height" => 96..=110,
@@ -6099,6 +6149,8 @@ fn options(key: &str) -> Option<&'static [&'static str]> {
         "log_level" => &["trace", "debug", "info", "warn", "error"],
         "traffic_unit" => &["MB", "GB"],
         "middle_click_action" => &["CleanMemory", "ToggleWindow", "OpenTaskMgr"],
+        "taskbar_layout" => &["Classic", "Grouped", "Trends"],
+        "taskbar_palette" => &["Original", "Mono", "Device"],
         "tray_middle_click_action" => &["audio.switch_playback", "memory.clean", "none"],
         "topmost_target" => &["Foreground", "UnderCursor"],
         "color_format" => &[

@@ -105,6 +105,8 @@ pub struct Sensors {
     disks: Vec<Disk>,
     disk_temperature: Option<f64>,
     next_disk_poll: Instant,
+    next_thermal: Instant,
+    temperatures: (Option<f64>, Option<f64>),
     core: String,
 }
 
@@ -152,6 +154,8 @@ impl Sensors {
             },
             disk_temperature: None,
             next_disk_poll: Instant::now(),
+            next_thermal: Instant::now(),
+            temperatures: (None, None),
             core: config.cpu_core_name.clone(),
         }
     }
@@ -175,18 +179,36 @@ impl Sensors {
         if self.demand.cpu_frequency {
             result.cpu_frequency_mhz = cpu_frequency(&self.core);
         }
-        if self.demand.cpu_temperature {
-            self.sample_cpu_temperature(&mut result);
-        }
-        if self.demand.gpu_temperature {
-            result.gpu_temperature_c = self
-                .nvml
-                .as_ref()
-                .and_then(Nvml::temperature)
-                .into_iter()
-                .chain(self.adl.as_ref().and_then(Adl::temperature))
-                .chain(self.kmt.as_ref().and_then(KmtAdapters::temperature))
-                .reduce(f64::max);
+        // Keep temperature I/O at most once per second even with fast network updates.
+        if self.demand.cpu_temperature || self.demand.gpu_temperature {
+            let now = Instant::now();
+            if now >= self.next_thermal {
+                if self.demand.cpu_temperature {
+                    self.sample_cpu_temperature(&mut result);
+                }
+                if self.demand.gpu_temperature {
+                    result.gpu_temperature_c = self
+                        .nvml
+                        .as_ref()
+                        .and_then(Nvml::temperature)
+                        .into_iter()
+                        .chain(self.adl.as_ref().and_then(Adl::temperature))
+                        .chain(self.kmt.as_ref().and_then(KmtAdapters::temperature))
+                        .reduce(f64::max);
+                }
+                self.temperatures = (result.cpu_temperature_c, result.gpu_temperature_c);
+                self.next_thermal = now + Duration::from_secs(1);
+            } else {
+                (result.cpu_temperature_c, result.gpu_temperature_c) = self.temperatures;
+                if self.demand.cpu_temperature && result.cpu_temperature_c.is_none() {
+                    result.unavailable.insert(
+                        "cpu_temperature".into(),
+                        self.pawn_error
+                            .unwrap_or("monitor-sensor-unavailable")
+                            .into(),
+                    );
+                }
+            }
         }
         if self.demand.disk_temperature {
             if Instant::now() >= self.next_disk_poll {

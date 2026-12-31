@@ -1,9 +1,14 @@
+mod detail;
+mod placement;
+mod readings;
 use crate::{
     D2dContext,
     d2d_context::{TextRun, TextStyle, draw},
 };
 use anyhow::{Context, Result, ensure};
 use orbment_core::config::TaskbarConfig;
+pub use readings::TaskbarCell;
+use std::time::Instant;
 use std::{
     cell::{Cell, RefCell},
     mem::size_of,
@@ -14,14 +19,11 @@ use windows::{
         Foundation::*,
         Graphics::{
             Direct2D::{
-                Common::{D2D1_COLOR_F, D2D_RECT_F},
+                Common::{D2D_RECT_F, D2D1_COLOR_F},
                 D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
                 ID2D1DCRenderTarget,
             },
-            DirectWrite::{
-                DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE,
-                IDWriteTextFormat,
-            },
+            DirectWrite::{DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_RANGE, IDWriteTextFormat},
             Gdi::*,
         },
         System::{
@@ -88,7 +90,11 @@ struct Renderer {
 
 struct TaskbarGrid {
     config: TaskbarConfig,
-    items: Vec<[TextRun; 2]>,
+    items: Vec<TaskbarCell>,
+    readings: readings::Readings,
+    avoid: Option<placement::Tracker>,
+    max_width: Cell<i32>,
+    hover: RefCell<detail::Hover>,
     light_theme: bool,
 }
 
@@ -98,6 +104,7 @@ struct GridMetrics {
     row_height: f32,
     row_step: f32,
     rows: usize,
+    slots: Vec<(usize, usize)>,
 }
 
 impl GridMetrics {
@@ -115,45 +122,6 @@ impl TaskbarGrid {
         !self.config.auto_set_background_color
             && (self.config.transparent_background
                 || self.config.back_color == self.config.transparent_color)
-    }
-
-    fn measure(
-        &self,
-        context: &D2dContext,
-        format: &IDWriteTextFormat,
-    ) -> windows::core::Result<GridMetrics> {
-        let rows = if !self.config.horizontal_arrange && self.items.len() > 1 {
-            2
-        } else {
-            1
-        };
-        let mut runs = Vec::with_capacity(self.items.len());
-        let mut columns = vec![0.0_f32; self.items.len().div_ceil(rows)];
-        let mut row_height = 0.0_f32;
-        for (index, item) in self.items.iter().enumerate() {
-            let mut sizes = [(0.0, 0.0); 2];
-            for (run, size) in item.iter().zip(&mut sizes) {
-                let text: Vec<u16> = run.text.encode_utf16().collect();
-                unsafe {
-                    let layout =
-                        context.write_factory().CreateTextLayout(&text, format, 4096.0, 1024.0)?;
-                    let mut metrics = DWRITE_TEXT_METRICS::default();
-                    layout.GetMetrics(&mut metrics)?;
-                    *size = (metrics.widthIncludingTrailingWhitespace, metrics.height);
-                    row_height = row_height.max(metrics.height);
-                }
-            }
-            columns[index / rows] =
-                columns[index / rows].max(sizes[0].0 + sizes[1].0);
-            runs.push(sizes);
-        }
-        Ok(GridMetrics {
-            runs,
-            columns,
-            row_height,
-            row_step: (row_height + self.config.vertical_margin as f32).max(row_height / 2.0),
-            rows,
-        })
     }
 }
 
@@ -205,24 +173,97 @@ fn draw_taskbar(
         let scale = 96.0 / dpi as f32;
         let transparent = grid.transparent();
         let background = if transparent {
-            taskbar_color(0, 0.0)
+            // A fully transparent layered window passes mouse input through gaps.
+            // Leave a trace only when the user wants hit testing across each cell.
+            taskbar_color(
+                0,
+                if grid.config.show_tool_tip {
+                    2.0 / 255.0
+                } else {
+                    0.0
+                },
+            )
         } else if grid.config.auto_set_background_color {
-            taskbar_color(if grid.light_theme { 0x00f3_f3f3 } else { 0x0020_2020 }, 1.0)
+            taskbar_color(
+                if grid.light_theme {
+                    0x00f3_f3f3
+                } else {
+                    0x0020_2020
+                },
+                1.0,
+            )
         } else {
             taskbar_color(grid.config.back_color, 1.0)
         };
-        let (width, height) = metrics.dimensions(&grid.config);
+        let (_, height) = metrics.dimensions(&grid.config);
+        let gap = grid.config.item_space as f32 + 6.;
+        let marker = (metrics.row_height * 1.65).max(30.);
+        let (shown, width) = metrics.fit((bitmap.width as f32 * scale - 15.).max(1.), gap, marker);
+        let mut positions = grid.readings.positions.borrow_mut();
+        positions.clear();
+        let mut curves = Vec::new();
         let mut column_x = ((bitmap.width as f32 * scale - width) / 2.0).max(0.0);
         let top = ((bitmap.height as f32 * scale - height) / 2.0).max(0.0);
         let mut text_draws = Vec::new();
         let mut fills = Vec::new();
-        for (index, item) in grid.items.iter().enumerate() {
-            let column = index / metrics.rows;
-            let row = index % metrics.rows;
+        for (index, cell) in grid.items.iter().enumerate() {
+            let (column, row) = metrics.slots[index];
+            if column >= shown {
+                if shown > 0 {
+                    column_x += metrics.columns[shown - 1] + gap;
+                }
+                let text = crate::wide(&format!("+{}", grid.items.len() - index));
+                let layout = context.write_factory().CreateTextLayout(
+                    &text[..text.len() - 1],
+                    style.format,
+                    marker,
+                    height,
+                )?;
+                let color = grid.palette(cell, 1).0;
+                let brush = target.CreateSolidColorBrush(&taskbar_color(color, 0.94), None)?;
+                text_draws.push((
+                    layout,
+                    brush,
+                    None,
+                    windows_numerics::Vector2 {
+                        X: column_x,
+                        Y: top,
+                    },
+                ));
+                positions.push((column_x, column_x + marker, column));
+                break;
+            }
+            let item = &cell.runs;
             if index != 0 && row == 0 {
                 column_x += metrics.columns[column - 1] + grid.config.item_space as f32 + 6.0;
             }
-            let y = top + row as f32 * metrics.row_step;
+            if row == 0 {
+                positions.push((column_x, column_x + metrics.columns[column], column));
+            }
+            let single = row == 0 && metrics.slots.get(index + 1).is_none_or(|v| v.0 != column);
+            let y = if single && grid.grouped() {
+                top + (height - metrics.row_height) / 2.
+            } else {
+                top + row as f32 * metrics.row_step
+            };
+            if grid.trend(cell.bit) {
+                let rgb = if grid.config.graph_color_following_system || grid.grouped() {
+                    grid.palette(cell, 0).0
+                } else {
+                    grid.config.status_bar_color
+                };
+                let brush = target.CreateSolidColorBrush(&taskbar_color(rgb, 0.25), None)?;
+                curves.push((
+                    cell.bit,
+                    D2D_RECT_F {
+                        left: column_x,
+                        top: y,
+                        right: column_x + metrics.columns[column],
+                        bottom: y + metrics.row_height,
+                    },
+                    brush,
+                ));
+            }
             for (part, run) in item.iter().enumerate() {
                 if run.text.is_empty() {
                     continue;
@@ -231,7 +272,7 @@ fn draw_taskbar(
                 let x = column_x
                     + if part == 0 {
                         0.0
-                    } else if grid.config.value_right_align {
+                    } else if grid.config.value_right_align || grid.grouped() {
                         metrics.columns[column] - run_width
                     } else {
                         metrics.runs[index][0].0
@@ -250,14 +291,8 @@ fn draw_taskbar(
                 };
                 layout.SetUnderline(style.decorations & 4 != 0, range)?;
                 layout.SetStrikethrough(style.decorations & 8 != 0, range)?;
-                let color = if grid.config.auto_adapt_light_theme
-                    && !grid.config.specify_each_item_color
-                {
-                    if grid.light_theme { 0x0020_2020 } else { 0x00f5_f5f5 }
-                } else {
-                    run.color
-                };
-                let foreground = taskbar_color(color, 1.0);
+                let (color, alpha) = grid.palette(cell, part);
+                let foreground = taskbar_color(color, alpha);
                 let brush = target.CreateSolidColorBrush(&foreground, None)?;
                 let shadow = if transparent {
                     let luminance =
@@ -277,10 +312,16 @@ fn draw_taskbar(
                             right: x + run_width * progress.min(1.0),
                             bottom: y + metrics.row_height,
                         },
-                        target.CreateSolidColorBrush(&taskbar_color(run.progress_color, 0.5), None)?,
+                        target
+                            .CreateSolidColorBrush(&taskbar_color(run.progress_color, 0.5), None)?,
                     ));
                 }
-                text_draws.push((layout, brush, shadow, windows_numerics::Vector2 { X: x, Y: y }));
+                text_draws.push((
+                    layout,
+                    brush,
+                    shadow,
+                    windows_numerics::Vector2 { X: x, Y: y },
+                ));
             }
         }
         // Build every fallible layout/brush before BeginDraw so failures never
@@ -289,6 +330,9 @@ fn draw_taskbar(
         target.Clear(Some(&background));
         for (rectangle, brush) in fills {
             target.FillRectangle(&rectangle, &brush);
+        }
+        for (bit, rect, brush) in curves {
+            grid.curve(bit, rect, target, &brush);
         }
         for (layout, brush, shadow, position) in text_draws {
             if let Some(shadow) = shadow {
@@ -486,20 +530,32 @@ impl TaskbarChildWindow {
         *self.0.0.grid.borrow_mut() = Some(TaskbarGrid {
             config: config.clone(),
             items: Vec::new(),
+            readings: Default::default(),
+            max_width: Cell::new(i32::MAX),
+            avoid: if config.auto_avoid {
+                Some(placement::Tracker::start(self.0.0.hwnd.get())?)
+            } else {
+                None
+            },
+            hover: Default::default(),
             light_theme: system_uses_light_theme(),
         });
         self.reattach()
     }
 
-    pub fn set_grid_items(&mut self, items: Vec<[TextRun; 2]>) -> Result<()> {
+    pub fn set_grid_items(&mut self, items: Vec<TaskbarCell>) -> Result<()> {
         {
             let mut grid = self.0.0.grid.borrow_mut();
-            let grid = grid.as_mut().context("Taskbar grid options are not configured")?;
+            let grid = grid
+                .as_mut()
+                .context("Taskbar grid options are not configured")?;
             let light_theme = system_uses_light_theme();
-            if grid.items == items && grid.light_theme == light_theme {
+            if !grid.update_samples(items, Instant::now())
+                && grid.light_theme == light_theme
+                && unsafe { IsWindow(Some(self.0.0.hwnd.get())).as_bool() }
+            {
                 return Ok(());
             }
-            grid.items = items;
             grid.light_theme = light_theme;
         }
         self.refresh()
@@ -546,6 +602,11 @@ impl TaskbarChildWindow {
         if !unsafe { IsWindow(Some(self.0.0.hwnd.get())) }.as_bool() {
             self.0.0.renderer.borrow_mut().take();
             self.0.create()?;
+            if let Some(grid) = self.0.0.grid.borrow_mut().as_mut()
+                && grid.config.auto_avoid
+            {
+                grid.avoid = Some(placement::Tracker::start(self.0.0.hwnd.get())?);
+            }
         }
         self.0.0.layout_taskbar()
     }
@@ -601,18 +662,25 @@ impl OverlayFloatingWindow {
 impl Surface {
     fn dimensions(&self, dpi: u32) -> Result<(i32, i32)> {
         let appearance = self.appearance.borrow();
-        let format =
-            self.context
-                .text_format(&appearance.font, appearance.size, appearance.style)?;
         let grid = self.grid.borrow();
+        let format = || {
+            self.context
+                .text_format(&appearance.font, appearance.size, appearance.style)
+        };
         let (width, height) = if let Some(grid) = grid.as_ref() {
-            grid.measure(&self.context, &format)?.dimensions(&grid.config)
+            let cached = grid.readings.cached.borrow().clone();
+            let metrics = match cached {
+                Some(metrics) => metrics,
+                None => grid.measure(&self.context, &format()?)?,
+            };
+            metrics.dimensions(&grid.config)
         } else {
-            self.context.measure(&appearance.text, &format)?
+            self.context.measure(&appearance.text, &format()?)?
         };
         let scale = dpi as f32 / 96.0;
         Ok((
-            ((width + 16.0).clamp(80.0, 900.0) * scale).ceil() as i32,
+            (((width + 16.).clamp(80., 900.) * scale).ceil() as i32)
+                .min(grid.as_ref().map_or(i32::MAX, |g| g.max_width.get())),
             ((height + if self.taskbar { 4.0 } else { 24.0 }).clamp(24.0, 200.0) * scale).ceil()
                 as i32,
         ))
@@ -670,15 +738,7 @@ impl Surface {
                 .transpose()?;
             let paint = |target: &ID2D1DCRenderTarget| {
                 if let (Some(grid), Some(metrics)) = (grid.as_ref(), grid_metrics.as_ref()) {
-                    return draw_taskbar(
-                        &self.context,
-                        target,
-                        bitmap,
-                        dpi,
-                        &style,
-                        grid,
-                        metrics,
-                    );
+                    return draw_taskbar(&self.context, target, bitmap, dpi, &style, grid, metrics);
                 }
                 draw(
                     &self.context,
@@ -721,8 +781,12 @@ impl Surface {
             let blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8,
                 BlendFlags: 0,
-                SourceConstantAlpha: (self.osd.borrow().opacity.clamp(10, 100) as u32 * 255 / 100)
-                    as u8,
+                SourceConstantAlpha: (grid.as_ref().map_or_else(
+                    || self.osd.borrow().opacity.clamp(10, 100),
+                    |g| g.config.taskbar_opacity.clamp(40, 100),
+                ) as u32
+                    * 255
+                    / 100) as u8,
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
             UpdateLayeredWindow(
@@ -798,6 +862,19 @@ impl Surface {
                 MONITOR_DEFAULTTOPRIMARY,
             ))?;
             let dpi = GetDpiForWindow(taskbar.unwrap_or(hwnd)).max(96);
+            // Wait for the first readings and the first shell query before
+            // showing the window, avoiding a flash at the manual position.
+            let grid_ref = self.grid.borrow();
+            if let Some(grid) = grid_ref.as_ref() {
+                if grid.items.is_empty() || grid.avoid.as_ref().is_some_and(|a| !a.ready()) {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                    return Ok(());
+                }
+                grid.max_width.set(i32::MAX);
+            } else if self.appearance.borrow().text.is_empty() {
+                return Ok(());
+            }
+            drop(grid_ref);
             let (width, height) = self.dimensions(dpi)?;
             let mut bar = RECT::default();
             if let Some(taskbar) = taskbar {
@@ -831,6 +908,21 @@ impl Surface {
                             let mut rect = RECT::default();
                             GetWindowRect(tray, &mut rect).ok().map(|()| rect)
                         });
+                    if let Some(grid) = self.grid.borrow().as_ref()
+                        && let Some(avoid) = &grid.avoid
+                    {
+                        let space = avoid.space(bar, hwnd, tray, width, on_left, dpi);
+                        if let Some((left, right)) = space {
+                            let actual = width.min(right - left);
+                            grid.max_width.set(actual);
+                            let x = if on_left { left } else { right - actual };
+                            let y = bar.top + (bar.bottom - bar.top - height) / 2;
+                            self.position(Some(taskbar), x, y, actual, height)?;
+                            return self.paint();
+                        }
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        return Ok(());
+                    }
                     // Win11's full-width XAML input island is not an occupied icon area.
                     let (x, y) = horizontal_taskbar_position(
                         bar,
@@ -1102,6 +1194,13 @@ unsafe extern "system" fn surface_proc(
                     return LRESULT(0);
                 }
                 WM_ERASEBKGND => return LRESULT(1),
+                WM_MOUSEMOVE if state.taskbar => {
+                    detail::arm(&state);
+                }
+                WM_TIMER if state.taskbar && wparam.0 == detail::TIMER => {
+                    detail::poll(&state);
+                    return LRESULT(0);
+                }
                 WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
                 WM_TIMER if wparam.0 == OSD_TIMER => {
                     let _ = KillTimer(Some(hwnd), OSD_TIMER);
@@ -1124,6 +1223,11 @@ unsafe extern "system" fn surface_proc(
                     return LRESULT(0);
                 }
                 WM_NCDESTROY => {
+                    if let Ok(grid) = state.grid.try_borrow()
+                        && let Some(grid) = grid.as_ref()
+                    {
+                        grid.hover.borrow_mut().clear();
+                    }
                     state.hwnd.set(HWND::default());
                     state.renderer.borrow_mut().take();
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -1187,27 +1291,11 @@ mod tests {
             bottom: BAR.bottom,
         };
         assert_eq!(
-            horizontal_taskbar_position(
-                BAR,
-                (200, 24),
-                (160, 280),
-                96,
-                false,
-                4,
-                Some(tray)
-            ),
+            horizontal_taskbar_position(BAR, (200, 24), (160, 280), 96, false, 4, Some(tray)),
             (1296, 1048)
         );
         assert_eq!(
-            horizontal_taskbar_position(
-                BAR,
-                (200, 24),
-                (160, 300),
-                96,
-                false,
-                4,
-                Some(tray)
-            ),
+            horizontal_taskbar_position(BAR, (200, 24), (160, 300), 96, false, 4, Some(tray)),
             (1416, 1048)
         );
         // A full-width XAML island cannot masquerade as the right-hand tray.
@@ -1229,27 +1317,11 @@ mod tests {
             (-1760, 1048)
         );
         assert_eq!(
-            horizontal_taskbar_position(
-                bar,
-                (200, 24),
-                (u32::MAX, u32::MAX),
-                192,
-                true,
-                4,
-                None
-            ),
+            horizontal_taskbar_position(bar, (200, 24), (u32::MAX, u32::MAX), 192, true, 4, None),
             (-200, 1048)
         );
         assert_eq!(
-            horizontal_taskbar_position(
-                bar,
-                (200, 24),
-                (u32::MAX, u32::MAX),
-                192,
-                false,
-                4,
-                None
-            ),
+            horizontal_taskbar_position(bar, (200, 24), (u32::MAX, u32::MAX), 192, false, 4, None),
             (-1920, 1048)
         );
         assert_eq!(

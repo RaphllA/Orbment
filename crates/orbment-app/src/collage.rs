@@ -133,6 +133,9 @@ impl Collage {
         self.win.rebuild_graphics(graphics)
     }
 
+    pub fn unsaved(&self) -> bool {
+        self.is_open && self.state.borrow().is_dirty()
+    }
     pub fn service(&mut self) -> Result<bool> {
         let mut device_lost = false;
         let mut dropped_paths = Vec::new();

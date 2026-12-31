@@ -2,7 +2,7 @@ use std::rc::Rc;
 
 use anyhow::Result;
 use orbment_core::config::{MonitorConfig, TaskbarConfig};
-use orbment_ui::{D2dContext, TaskbarChildWindow, TextRun};
+use orbment_ui::{D2dContext, TaskbarCell, TaskbarChildWindow, TextRun};
 
 use crate::service::MonitorItem;
 
@@ -55,24 +55,77 @@ impl TaskbarMonitor {
                 .or_else(|| colors.get(1))
                 .copied()
                 .unwrap_or(label_color);
-            items_runs.push([
-                TextRun {
-                    text: item.label.clone(),
-                    color: label_color,
-                    progress: None,
-                    progress_color: self.config.status_bar_color,
+            let grouped = self.config.taskbar_layout != "Classic";
+            let bit = item.display_bit;
+            let (name, short) = match bit {
+                4 => ("CPU 占用", "CPU"),
+                32 => ("CPU 温度", "温度"),
+                16 => ("GPU 占用", "GPU"),
+                64 => ("GPU 温度", "温度"),
+                2048 => ("CPU 频率", "频率"),
+                8 => ("物理内存", "内存"),
+                1 => ("上传", "↑"),
+                2 => ("下载", "↓"),
+                1024 => ("总网速", "合计"),
+                4096 => ("今日流量", "今日"),
+                512 => ("磁盘活动", "磁盘"),
+                128 => ("磁盘温度", "温度"),
+                8192 => ("磁盘读取", "读取"),
+                16384 => ("磁盘写入", "写入"),
+                _ => ("其他", "其他"),
+            };
+            let title = if matches!(bit, 32 | 64 | 128)
+                && !items
+                    .iter()
+                    .any(|i| matches!((i.display_bit, bit), (4, 32) | (16, 64) | (512, 128)))
+            {
+                name
+            } else {
+                short
+            };
+            let missing = item.sample.is_none() && bit != 4096;
+            let value = if grouped && missing {
+                "—".into()
+            } else if grouped && bit == 2048 && !self.config.hide_unit {
+                format!("{:.2} GHz", item.sample.unwrap_or_default() / 1000.)
+            } else {
+                item.value.clone()
+            };
+            items_runs.push(TaskbarCell {
+                bit,
+                sample: item.sample,
+                name,
+                detail: if missing {
+                    item.value.clone()
+                } else {
+                    value.clone()
                 },
-                TextRun {
-                    text: item.value.clone(),
-                    color: value_color,
-                    progress: if self.config.show_status_bar {
-                        item.usage_fraction
-                    } else {
-                        None
+                runs: [
+                    TextRun {
+                        text: if grouped {
+                            format!("{title} ")
+                        } else {
+                            item.label.clone()
+                        },
+                        color: label_color,
+                        progress: None,
+                        progress_color: self.config.status_bar_color,
                     },
-                    progress_color: self.config.status_bar_color,
-                },
-            ]);
+                    TextRun {
+                        text: value,
+                        color: value_color,
+                        progress: if self.config.show_status_bar
+                            && self.config.cm_graph_type
+                            && self.config.taskbar_layout != "Trends"
+                        {
+                            item.usage_fraction
+                        } else {
+                            None
+                        },
+                        progress_color: self.config.status_bar_color,
+                    },
+                ],
+            });
         }
         self.window.set_grid_items(items_runs)
     }

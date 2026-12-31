@@ -275,6 +275,10 @@ impl Default for MetricLabels {
 pub struct TaskbarConfig {
     pub enabled: bool,
     pub display_mask: u32,
+    pub taskbar_layout: String,
+    pub taskbar_palette: String,
+    pub taskbar_opacity: u8,
+    pub auto_avoid: bool,
     pub font_name: String,
     pub size: f32,
     pub style: u32,
@@ -320,6 +324,10 @@ impl Default for TaskbarConfig {
         Self {
             enabled: false,
             display_mask: 3,
+            taskbar_layout: "Classic".into(),
+            taskbar_palette: "Original".into(),
+            taskbar_opacity: 100,
+            auto_avoid: false,
             font_name: tr("monitor.font"),
             size: 9.0,
             style: 0,
@@ -2495,6 +2503,17 @@ impl MonitorConfig {
         ensure!(
             self.sample_interval_ms > 0,
             "{}: monitor.sample_interval_ms",
+            tr("config.invalid_value")
+        );
+        ensure!(
+            matches!(
+                self.taskbar.taskbar_layout.as_str(),
+                "Classic" | "Grouped" | "Trends"
+            ) && matches!(
+                self.taskbar.taskbar_palette.as_str(),
+                "Original" | "Mono" | "Device"
+            ) && (40..=100).contains(&self.taskbar.taskbar_opacity),
+            "{}: monitor.taskbar",
             tr("config.invalid_value")
         );
         ensure!(

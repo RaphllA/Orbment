@@ -637,6 +637,28 @@ impl MainHostWindow {
             .and_then(|view| view.body.settings())
             .map_or("", |settings| settings.page_data())
     }
+    pub fn showing_update_page(&self) -> bool {
+        self.is_visible()
+            && self
+                .0
+                .view
+                .borrow()
+                .as_ref()
+                .and_then(|view| view.body.settings())
+                .is_some_and(|s| s.selected == "about" && s.search.trim().is_empty())
+    }
+    pub fn set_update_view(&self, status: crate::UpdateView) {
+        if let Some(settings) = self
+            .0
+            .view
+            .borrow_mut()
+            .as_mut()
+            .and_then(|v| v.body.settings_mut())
+        {
+            settings.update = status;
+            self.0.request_repaint();
+        }
+    }
     pub fn set_diagnostics(&self, diagnostics: Vec<String>) {
         if let Some(settings) = self
             .0
