@@ -20,7 +20,20 @@ fn main() {
             resource_path.display()
         );
 
-        let manifest = manifest_directory.join("orbment.manifest");
+        let manifest = resource_path.with_file_name("orbment.manifest");
+        let version = concat!(
+            env!("CARGO_PKG_VERSION_MAJOR"),
+            ".",
+            env!("CARGO_PKG_VERSION_MINOR"),
+            ".",
+            env!("CARGO_PKG_VERSION_PATCH"),
+            ".0"
+        );
+        std::fs::write(
+            &manifest,
+            include_str!("orbment.manifest").replace("@ORBMENT_VERSION@", version),
+        )
+        .expect("write versioned Windows manifest");
         println!("cargo:rustc-link-arg-bin=orbment=/MANIFEST:EMBED");
         println!(
             "cargo:rustc-link-arg-bin=orbment=/MANIFESTINPUT:{}",

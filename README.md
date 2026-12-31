@@ -1,5 +1,9 @@
 # Orbment（导力匣）
 
+**[下载最新正式版 · Windows x64 便携包](https://github.com/RaphllA/Orbment/releases/latest)**
+
+在发布页的 **Assets** 下选择文件名以 `-windows-x64-portable.zip` 结尾的压缩包。`Source code` 是源码，需要自行编译。
+
 **Orbment（导力匣）** 是一款面向 Windows x64 的原生桌面效率工具箱，使用 **Rust（2024 Edition）** 与 **Win32 + Direct3D 11 + Direct2D + DirectWrite + egui** 构建。
 
 它旨在解决日常高频桌面效率小工具各自常驻后台、各自维护托盘图标与重型运行时（WebView2 / Electron / Qt / .NET）导致的系统托盘拥挤与内存膨胀问题，将剪贴板历史、区域截图与贴图、分轨录屏、音频设备切换与音量旋钮映射、任务栏/悬浮窗网速与硬件监控、NTFS MFT 极速文件搜索与磁盘空间树图、内存清理与内存可视化树图、端口占用快查、文件占用解锁、桌面小工具（窗口置顶、屏幕取色、DDC/CI 外接显示器亮度调节、防休眠）以及 AI 快速提问整合进**单一、统一、按需加载且闲置自动释放显存/内存的原生程序**中。
@@ -8,7 +12,10 @@
 
 ## 快速开始
 
-解压 Windows x64 便携 ZIP 到可写目录，双击 `orbment.exe`，从系统托盘打开设置。预览包未经 Authenticode 签名。当前已在 Windows 11 x64 本机验证，Windows 10 x64 仍待独立验证。
+完整解压到可写目录，双击 `orbment.exe`，从系统托盘打开设置。左上角显示当前版本。便携包未经 Authenticode 签名。已在 Windows 11 x64 验证，Windows 10 x64 仍待独立验证。
+
+- **隐私遮挡**从 v0.2.0 开始随正式版提供。按 `F1` 框选后，点击马赛克旁的盾牌。贴图上悬停也能找到它。识别在本机进行，分享前请检查漏掉的头像和昵称，点按或拖框补遮。
+- **从旧版升级**时先退出 Orbment，备份数据目录，再将便携包完整解压到原目录，保留已有的 `OrbmentData/`。
 
 - **启动权限**：普通双击不会请求管理员权限。剪贴板、截图、音频切换等可直接使用。内置 NTFS 索引、内存清理、强制关闭其他进程的句柄、PawnIO 温度等需要额外权限；需要时在「通用与启动」选择「以管理员身份重启」。开机自启需另行开启。
 - **剪贴板隐私**：历史保存在本机，识别到的敏感文本默认不收录，已有历史不会自动删除。识别依赖格式匹配；主动开启「记录敏感凭据」时，内容会存原文，界面打码不会加密数据库。
@@ -147,6 +154,10 @@ rustup component add rust-docs
 ```
 
 打包脚本首次运行时会从 RapidAI/RapidOCR 和 Microsoft 的固定版本下载 OCR 模型与运行库，校验 SHA-256 后缓存到 `target/ocr-assets`。来源和许可见 `THIRD-PARTY-NOTICES.txt`。
+
+### 发布正式版
+
+在根目录 `Cargo.toml` 的 `[workspace.package]` 更新版本，刷新并提交 `Cargo.lock`。将变更合入 `main` 后，在该提交上创建同版本的附注标签（格式为 `vX.Y.Z`），将更新说明写入标签附注并推送标签。GitHub Actions 在 Windows 测试、Clippy 和便携包构建通过后，将与标签版本匹配的 ZIP 发布到 Releases。普通提交和预发布标签不会触发正式发布。
 
 ### 用 Windows 上的 Codex 桌面端管理设置
 

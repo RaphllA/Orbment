@@ -2,6 +2,8 @@ name: Windows build
 
 on:
   push:
+    branches: ['**']
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
   pull_request:
   workflow_dispatch:
 
@@ -28,3 +30,31 @@ jobs:
           name: Orbment-windows-x64-portable
           path: dist/*.zip
           if-no-files-found: error
+
+  publish:
+    needs: windows-x64
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Publish the tested portable ZIP for this tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --name Orbment-windows-x64-portable --dir dist
+          zip="dist/Orbment-$tag-windows-x64-portable.zip"
+          if [[ ! -s "$zip" ]]; then
+            echo "::error::The package version does not match $tag"
+            exit 1
+          fi
+          unzip -tq "$zip"
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)" == "$GITHUB_SHA" ]]
+          gh release create "$tag" "$zip" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "Orbment $tag" --notes-from-tag
