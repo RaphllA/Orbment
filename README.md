@@ -157,7 +157,7 @@ rustup component add rust-docs
 
 ### 发布正式版
 
-在根目录 `Cargo.toml` 的 `[workspace.package]` 更新版本，刷新并提交 `Cargo.lock`。将变更合入 `main` 后，在该提交上创建同版本的附注标签（格式为 `vX.Y.Z`），将更新说明写入标签附注并推送标签。GitHub Actions 在 Windows 测试、Clippy 和便携包构建通过后，将与标签版本匹配的 ZIP 发布到 Releases。普通提交和预发布标签不会触发正式发布。
+在根目录 `Cargo.toml` 的 `[workspace.package]` 更新版本，刷新并提交 `Cargo.lock`。将变更合入 `main` 后，在该提交上创建同版本的附注标签（格式为 `vX.Y.Z`），将更新说明写入标签附注并推送标签。使用包含 Markdown 标题的文件时，可用 `git tag -a vX.Y.Z --cleanup=verbatim -F notes.md` 保留标题。GitHub Actions 在 Windows 测试、Clippy 和便携包构建通过后，将与标签版本匹配的 ZIP 发布到 Releases。普通提交和预发布标签不会触发正式发布。
 
 ### 用 Windows 上的 Codex 桌面端管理设置
 

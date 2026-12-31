@@ -56,5 +56,9 @@ jobs:
           fi
           unzip -tq "$zip"
           [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)" == "$GITHUB_SHA" ]]
+          # No local checkout here. Read the remote tag annotation explicitly.
+          ref=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq .object.sha)
+          gh api "repos/$GITHUB_REPOSITORY/git/tags/$ref" --jq .message > notes.md
+          test -s notes.md
           gh release create "$tag" "$zip" --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --title "Orbment $tag" --notes-from-tag
+            --verify-tag --title "Orbment $tag" --notes-file notes.md
