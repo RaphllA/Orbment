@@ -17,7 +17,9 @@ use crate::{
 };
 use anyhow::{Context as _, Result, ensure};
 use egui::{Event, ImeEvent, Key, Modifiers};
-use orbment_core::{config::ClipboardConfig, lifecycle::UiSurfaceState};
+use orbment_core::{
+    config::ClipboardConfig, foreground::ForegroundTarget, lifecycle::UiSurfaceState,
+};
 use serde_json::Value;
 use std::{
     cell::{Cell, RefCell},
@@ -323,7 +325,7 @@ struct PopupLifecycle {
     config: RefCell<ClipboardConfig>,
     events: RefCell<Vec<ClipboardPopupEvent>>,
     hidden: Cell<Option<Instant>>,
-    last_active: Cell<HWND>,
+    last_active: Cell<Option<ForegroundTarget>>,
     position: Cell<Option<POINT>>,
     fixed: Cell<bool>,
     start: Instant,
@@ -1312,7 +1314,9 @@ unsafe extern "system" fn host_proc(
             match message {
                 WM_ACTIVATE
                     if wparam.0 as u16 == WA_INACTIVE as u16
-                        && host.popup.as_ref().is_some_and(|popup| !popup.fixed.get()) =>
+                        && host.popup.as_ref().is_some_and(|popup| {
+                            popup.hidden.get().is_none() && !popup.fixed.get()
+                        }) =>
                 {
                     host.hide_popup();
                     return LRESULT(0);

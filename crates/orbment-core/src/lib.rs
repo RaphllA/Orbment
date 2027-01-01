@@ -5,6 +5,7 @@ pub mod config;
 pub mod credentials;
 pub mod db;
 pub mod diag;
+pub mod foreground;
 pub mod i18n;
 pub mod ipc;
 pub mod lifecycle;

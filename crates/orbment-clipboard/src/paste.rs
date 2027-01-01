@@ -1,22 +1,21 @@
 use crate::{
     WriteContent,
     native::{
-        CF_DIB, CF_HDROP, CF_UNICODETEXT, Clipboard, GetForegroundWindow, GlobalLock, GlobalUnlock,
-        Hwnd, INTERNAL, decode_image, format, limit, os_error,
+        CF_DIB, CF_HDROP, CF_UNICODETEXT, Clipboard, GlobalLock, GlobalUnlock, Hwnd, INTERNAL,
+        decode_image, format, limit, os_error,
     },
     types::StoredImageFormat,
 };
 use anyhow::{Result, ensure};
 use image::ImageFormat;
-use orbment_core::{config::ClipboardConfig, i18n::tr};
+use orbment_core::{config::ClipboardConfig, foreground::PasteTarget, i18n::tr};
 use std::{io::Cursor, mem::size_of, path::Path};
 
 #[link(name = "user32")]
 unsafe extern "system" {
     fn EmptyClipboard() -> i32;
     fn SetClipboardData(format: u32, memory: isize) -> isize;
-    fn SetForegroundWindow(hwnd: Hwnd) -> i32;
-    fn IsWindow(hwnd: Hwnd) -> i32;
+    fn GetClipboardOwner() -> Hwnd;
     fn GetAsyncKeyState(key: i32) -> i16;
     fn SendInput(count: u32, inputs: *const Input, size: i32) -> u32;
 }
@@ -168,7 +167,7 @@ fn build_image_clipboard_payloads(
     Ok(payloads)
 }
 
-pub(crate) fn write(hwnd: Hwnd, content: &WriteContent, config: &ClipboardConfig) -> Result<()> {
+fn prepare(content: &WriteContent, config: &ClipboardConfig) -> Result<Vec<(u32, Vec<u8>)>> {
     // Encode and validate before EmptyClipboard so failed input never destroys the user's clipboard.
     let formats: Vec<(u32, Vec<u8>)> = match content {
         WriteContent::Text(text) => vec![(CF_UNICODETEXT, unicode_bytes(text)?)],
@@ -230,8 +229,10 @@ pub(crate) fn write(hwnd: Hwnd, content: &WriteContent, config: &ClipboardConfig
             tr("clipboard.error.too_large")
         );
     }
-    let internal = format(INTERNAL)?;
-    let _clipboard = Clipboard::open(hwnd)?;
+    Ok(formats)
+}
+
+fn publish(internal: u32, formats: &[(u32, Vec<u8>)]) -> Result<()> {
     ensure!(
         unsafe { EmptyClipboard() } != 0,
         "{}: {}",
@@ -240,101 +241,169 @@ pub(crate) fn write(hwnd: Hwnd, content: &WriteContent, config: &ClipboardConfig
     );
     put(internal, &1u32.to_le_bytes())?;
     for (id, data) in formats {
-        put(id, &data)?;
+        put(*id, data)?;
     }
     Ok(())
 }
 
-pub(crate) fn paste(target: Option<isize>) -> Result<()> {
-    if let Some(target) = target {
-        ensure!(
-            unsafe { IsWindow(target) } != 0,
-            "{}",
-            tr("clipboard.error.focus")
-        );
-        if unsafe { GetForegroundWindow() } != target {
-            ensure!(
-                unsafe { SetForegroundWindow(target) } != 0,
-                "{}",
-                tr("clipboard.error.focus")
-            );
-        }
-        ensure!(
-            unsafe { GetForegroundWindow() } == target,
-            "{}",
-            tr("clipboard.error.focus")
-        );
+fn sequence() -> u32 {
+    unsafe { crate::native::GetClipboardSequenceNumber() }
+}
+
+fn clipboard_owner() -> Hwnd {
+    unsafe { GetClipboardOwner() }
+}
+
+fn verify(focused: bool, expected: u32, current: u32) -> Result<()> {
+    ensure!(focused, "{}", tr("clipboard.error.focus"));
+    ensure!(
+        current == expected,
+        "{}",
+        tr("clipboard.error.clipboard_changed")
+    );
+    Ok(())
+}
+
+fn verify_owned(focused: bool, owned: bool, expected: u32, current: u32) -> Result<()> {
+    ensure!(focused, "{}", tr("clipboard.error.focus"));
+    ensure!(
+        owned && current == expected,
+        "{}",
+        tr("clipboard.error.clipboard_changed")
+    );
+    Ok(())
+}
+
+fn guarded_publish(
+    expected: u32,
+    focused: bool,
+    sequence: impl Fn() -> u32,
+    publish: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    verify(focused, expected, sequence())?;
+    publish()
+}
+
+fn post_close_sequence(sequence: impl Fn() -> u32, still_owned: impl Fn() -> bool) -> Result<u32> {
+    // CloseClipboard can synthesize companion formats (for example CF_TEXT or
+    // CF_LOCALE for CF_UNICODETEXT) and increment the clipboard sequence number.
+    // Sample after closing while confirming this window owns the clipboard around
+    // the read so a competing writer cannot sneak in unobserved.
+    ensure!(still_owned(), "{}", tr("clipboard.error.clipboard_changed"));
+    let written = sequence();
+    ensure!(still_owned(), "{}", tr("clipboard.error.clipboard_changed"));
+    Ok(written)
+}
+
+pub(crate) fn write(
+    hwnd: Hwnd,
+    content: &WriteContent,
+    config: &ClipboardConfig,
+    target: Option<PasteTarget>,
+) -> Result<()> {
+    let formats = prepare(content, config)?;
+    let internal = format(INTERNAL)?;
+    let Some(target) = target else {
+        let _clipboard = Clipboard::open(hwnd)?;
+        return publish(internal, &formats);
+    };
+    let window = target.window;
+    ensure!(
+        window.is_external() && window.wait_for_foreground(target.popup),
+        "{}",
+        tr("clipboard.error.focus")
+    );
+    {
+        // Opening may retry. Check immediately before EmptyClipboard while
+        // other writers are excluded, then drop the guard so CloseClipboard
+        // completes any format synthesis before sampling the post-write sequence.
+        let _clipboard = Clipboard::open(hwnd)?;
+        guarded_publish(
+            target.expected_seq,
+            window.is_foreground(),
+            sequence,
+            || publish(internal, &formats),
+        )?;
     }
-    let held_ctrl = unsafe { GetAsyncKeyState(0x11) } < 0;
+    let written_seq = post_close_sequence(sequence, || clipboard_owner() == hwnd)?;
+    send_paste(
+        |key| unsafe { GetAsyncKeyState(key) } < 0,
+        || {
+            verify_owned(
+                window.is_foreground(),
+                clipboard_owner() == hwnd,
+                written_seq,
+                sequence(),
+            )
+        },
+        |inputs| unsafe {
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                size_of::<Input>() as i32,
+            )
+        },
+    )
+}
+
+fn send_paste(
+    key_down: impl Fn(i32) -> bool,
+    check: impl FnOnce() -> Result<()>,
+    mut send: impl FnMut(&[Input]) -> u32,
+) -> Result<()> {
+    let held_ctrl = key_down(0xa2) || key_down(0xa3);
     let modifiers: Vec<u16> = [0xa0, 0xa1, 0xa4, 0xa5, 0x5b, 0x5c]
         .into_iter()
-        .filter(|key| unsafe { GetAsyncKeyState(*key as i32) } < 0)
+        .filter(|key| key_down(*key as i32))
         .collect();
-    let sequence = paste_key_sequence(held_ctrl, &modifiers);
-    let inputs: Vec<Input> = sequence
-        .iter()
-        .map(|(vk, up)| Input {
-            kind: 1,
-            data: InputData {
-                keyboard: KeyboardInput {
-                    vk: *vk,
-                    scan: 0,
-                    flags: if *up { 2 } else { 0 },
-                    time: 0,
-                    extra: 0,
-                },
-            },
-        })
-        .collect();
-    let sent = unsafe {
-        SendInput(
-            inputs.len() as u32,
-            inputs.as_ptr(),
-            size_of::<Input>() as i32,
-        )
-    };
+    let keys = paste_key_sequence(held_ctrl, &modifiers);
+    let inputs: Vec<Input> = keys.iter().map(|&(vk, up)| key_input(vk, up)).collect();
+    check()?;
+    let sent = send(&inputs);
     if sent != inputs.len() as u32 {
-        // A partial batch must not strand synthetic Ctrl or V in the down state.
-        let mut recovery = vec![Input {
-            kind: 1,
-            data: InputData {
-                keyboard: KeyboardInput {
-                    vk: 0x56,
-                    scan: 0,
-                    flags: 2,
-                    time: 0,
-                    extra: 0,
-                },
-            },
-        }];
-        if !held_ctrl {
-            recovery.push(Input {
-                kind: 1,
-                data: InputData {
-                    keyboard: KeyboardInput {
-                        vk: 0x11,
-                        scan: 0,
-                        flags: 2,
-                        time: 0,
-                        extra: 0,
-                    },
-                },
-            });
-        }
-        unsafe {
-            SendInput(
-                recovery.len() as u32,
-                recovery.as_ptr(),
-                size_of::<Input>() as i32,
-            );
+        // Release only keys pressed by the delivered prefix that still
+        // have a pending key-up. Never release a physically held Ctrl.
+        let (delivered, pending) = keys.split_at(sent as usize);
+        let recovery: Vec<_> = pending
+            .iter()
+            .filter(|&&(vk, up)| up && delivered.contains(&(vk, false)))
+            .map(|&(vk, _)| key_input(vk, true))
+            .collect();
+        if !recovery.is_empty() {
+            send(&recovery);
         }
         anyhow::bail!(tr("clipboard.error.input_blocked"));
     }
     Ok(())
 }
+
+fn key_input(vk: u16, up: bool) -> Input {
+    const KEYEVENTF_EXTENDEDKEY: u32 = 1;
+    const KEYEVENTF_KEYUP: u32 = 2;
+    let mut flags = if up { KEYEVENTF_KEYUP } else { 0 };
+    if matches!(vk, 0xa3 | 0xa5 | 0x5b | 0x5c) {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    Input {
+        kind: 1,
+        data: InputData {
+            keyboard: KeyboardInput {
+                vk,
+                scan: 0,
+                flags,
+                time: 0,
+                extra: 0,
+            },
+        },
+    }
+}
+
 /// VK values are kept platform-independent so the security-critical injection ordering is testable.
 pub fn paste_key_sequence(held_ctrl: bool, held_modifiers: &[u16]) -> Vec<(u16, bool)> {
-    let mut sequence = vec![(0x11, false)];
+    let mut sequence = Vec::new();
+    if !held_ctrl {
+        sequence.push((0x11, false));
+    }
     sequence.extend(
         held_modifiers
             .iter()
@@ -355,6 +424,7 @@ pub fn paste_key_sequence(held_ctrl: bool, held_modifiers: &[u16]) -> Vec<(u16, 
 mod tests {
     use super::*;
     use image::{Delay, DynamicImage, Frame, Rgba, RgbaImage, codecs::gif::GifEncoder};
+    use std::cell::Cell;
 
     fn synthetic_animated_gif() -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -383,6 +453,172 @@ mod tests {
     }
 
     #[test]
+    fn stale_clipboard_or_lost_focus_never_empties_the_clipboard() {
+        for (focused, current) in [(false, 10), (true, 11)] {
+            assert!(
+                guarded_publish(
+                    10,
+                    focused,
+                    || current,
+                    || { panic!("must not call EmptyClipboard") }
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn paste_accepts_post_close_synthesis_and_rejects_external_replacement() {
+        for (owned_after_close, changed_before_send) in
+            [(true, false), (true, true), (false, false)]
+        {
+            let seq = Cell::new(10);
+            guarded_publish(
+                10,
+                true,
+                || seq.get(),
+                || {
+                    seq.set(15);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            // Simulate CloseClipboard synthesizing CF_TEXT/CF_LOCALE and bumping the sequence.
+            seq.set(18);
+            let post_close = post_close_sequence(|| seq.get(), || owned_after_close);
+            if !owned_after_close {
+                assert!(post_close.is_err());
+                continue;
+            }
+            let written = post_close.unwrap();
+            assert_eq!(written, 18);
+            let mut sent = false;
+            let result = send_paste(
+                |_| {
+                    if changed_before_send {
+                        seq.set(19);
+                    }
+                    false
+                },
+                || verify_owned(true, !changed_before_send, written, seq.get()),
+                |batch| {
+                    sent = true;
+                    batch.len() as u32
+                },
+            );
+            assert_eq!(sent, !changed_before_send);
+            assert_eq!(result.is_ok(), !changed_before_send);
+        }
+    }
+
+    #[test]
+    fn post_close_snapshot_rejects_ownership_loss_during_sampling() {
+        let checks = Cell::new(0);
+        let result = post_close_sequence(
+            || 42,
+            || {
+                let n = checks.get();
+                checks.set(n + 1);
+                n == 0
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(checks.get(), 2);
+    }
+
+    #[test]
+    fn focus_lost_during_modifier_sampling_cancels_input() {
+        let focused = std::cell::Cell::new(true);
+        let result = send_paste(
+            |_| {
+                focused.set(false);
+                false
+            },
+            || verify(focused.get(), 1, 1),
+            |_| panic!("must not inject into the new foreground window"),
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn either_control_is_preserved_even_on_partial_input() {
+        for ctrl in [0xa2, 0xa3] {
+            let mut batches = Vec::new();
+            let result = send_paste(
+                |key| key == ctrl,
+                || Ok(()),
+                |inputs| {
+                    batches.push(key_events(inputs));
+                    1
+                },
+            );
+            assert!(result.is_err());
+            assert_eq!(batches, [vec![(0x56, 0), (0x56, 2)], vec![(0x56, 2)]]);
+        }
+    }
+
+    fn key_events(inputs: &[Input]) -> Vec<(u16, u32)> {
+        inputs
+            .iter()
+            .map(|input| {
+                // send_paste only builds keyboard inputs.
+                let key = unsafe { input.data.keyboard };
+                (key.vk, key.flags)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn partial_send_only_releases_outstanding_synthetic_keys() {
+        for (sent, expected) in [
+            (0, vec![]),
+            (1, vec![(0x11, 2)]),
+            (2, vec![(0x56, 2), (0x11, 2)]),
+            (3, vec![(0x11, 2)]),
+        ] {
+            let mut calls = 0;
+            let result = send_paste(
+                |_| false,
+                || Ok(()),
+                |inputs| {
+                    calls += 1;
+                    if calls == 1 {
+                        return sent;
+                    }
+                    assert_eq!(key_events(inputs), expected);
+                    inputs.len() as u32
+                },
+            );
+            assert!(result.is_err());
+            assert_eq!(calls, if sent == 0 { 1 } else { 2 });
+        }
+    }
+
+    #[test]
+    fn win_v_and_alt_c_release_either_modifier_before_paste_in_one_batch() {
+        for modifier in [0x5b, 0x5c, 0xa4, 0xa5] {
+            send_paste(
+                |key| key == modifier,
+                || Ok(()),
+                |inputs| {
+                    assert_eq!(
+                        key_events(inputs),
+                        [
+                            (0x11, 0),
+                            (modifier as u16, if modifier == 0xa4 { 2 } else { 3 }),
+                            (0x56, 0),
+                            (0x56, 2),
+                            (0x11, 2)
+                        ]
+                    );
+                    inputs.len() as u32
+                },
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
     fn paste_masks_menu_modifiers_and_preserves_held_control() {
         assert_eq!(
             paste_key_sequence(false, &[0xa4, 0xa0, 0x5b]),
@@ -398,7 +634,7 @@ mod tests {
         );
         assert_eq!(
             paste_key_sequence(true, &[]),
-            vec![(0x11, false), (0x56, false), (0x56, true)]
+            vec![(0x56, false), (0x56, true)]
         );
     }
 

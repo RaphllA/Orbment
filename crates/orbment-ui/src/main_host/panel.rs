@@ -35,7 +35,7 @@ impl TransientPanelWindow {
                 config: RefCell::new(placement),
                 events: RefCell::new(Vec::new()),
                 hidden: Cell::new(Some(Instant::now())),
-                last_active: Cell::new(HWND::default()),
+                last_active: Cell::new(None),
                 position: Cell::new(None),
                 fixed: Cell::new(false),
                 start: started,
@@ -46,10 +46,7 @@ impl TransientPanelWindow {
     }
 
     pub fn prepare_panel(&self) -> Result<()> {
-        let foreground = unsafe { GetForegroundWindow() };
-        if !foreground.is_invalid() && foreground != self.hwnd() {
-            self.lifecycle.last_active.set(foreground);
-        }
+        self.lifecycle.remember_foreground(self.hwnd());
         if self
             .native
             .borrow()
@@ -84,9 +81,12 @@ impl TransientPanelWindow {
         }
     }
 
+    /// True if the external window was already active or activation was requested.
+    /// Cross-process activation may complete after this returns.
     pub fn restore_last_active(&self) -> bool {
-        self.hide();
-        popup::restore_foreground(self.lifecycle.last_active.get())
+        self.lifecycle
+            .restore_and_hide(self.hwnd(), || self.hide())
+            .is_some()
     }
 
     pub fn hwnd(&self) -> HWND {

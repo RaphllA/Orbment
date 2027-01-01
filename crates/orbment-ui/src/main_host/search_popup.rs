@@ -92,7 +92,7 @@ impl SearchPopupWindow {
                 config: RefCell::new(placement),
                 events: RefCell::new(Vec::new()),
                 hidden: Cell::new(Some(Instant::now())),
-                last_active: Cell::new(HWND::default()),
+                last_active: Cell::new(None),
                 position: Cell::new(None),
                 fixed: Cell::new(false),
                 start: started,
@@ -109,8 +109,7 @@ impl SearchPopupWindow {
             }
             return Ok(());
         }
-        let foreground = unsafe { GetForegroundWindow() };
-        self.lifecycle.last_active.set(foreground);
+        self.lifecycle.last_active.set(ForegroundTarget::current());
         if self
             .native
             .borrow()

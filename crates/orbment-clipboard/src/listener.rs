@@ -2,10 +2,12 @@ use crate::{ClipboardStore, native, types::*};
 use anyhow::{Context, Result, ensure};
 use orbment_core::{
     config::{ClipboardConfig, ConfigStore},
+    foreground::PasteTarget,
     i18n::tr,
     ocr::{OcrEngine, WindowsNativeOcr},
 };
 use std::{
+    cell::RefCell,
     collections::{BTreeSet, VecDeque},
     ffi::c_void,
     path::Path,
@@ -162,7 +164,7 @@ impl Drop for CommandReply {
 enum Command {
     Write {
         content: WriteContent,
-        target: Option<Option<isize>>,
+        target: Option<PasteTarget>,
         seq: Option<i64>,
         cancelled: Arc<AtomicBool>,
         reply: CommandReply,
@@ -296,11 +298,16 @@ impl ClipboardService {
                         return;
                     }
                 };
-                let mut state = Box::new(state);
+                let history = &state.config.history;
+                let schedule_cleanup = history.cleanup_interval_hours > 0;
+                let cleanup_on_start = history.retention_value > 0 || history.max_count > 0;
+                let state = Box::new(RefCell::new(state));
                 let window = match unsafe {
                     native::Window::create(
                         window_proc,
-                        (&mut *state as *mut ListenerState).cast::<c_void>(),
+                        std::ptr::from_ref(state.as_ref())
+                            .cast_mut()
+                            .cast::<c_void>(),
                     )
                 } {
                     Ok(window) => window,
@@ -309,8 +316,9 @@ impl ClipboardService {
                         return;
                     }
                 };
-                state.startup_sequence = Some(unsafe { native::GetClipboardSequenceNumber() });
-                if state.config.history.cleanup_interval_hours > 0
+                state.borrow_mut().startup_sequence =
+                    Some(unsafe { native::GetClipboardSequenceNumber() });
+                if schedule_cleanup
                     && unsafe { native::SetTimer(window.hwnd, 1, 60_000, std::ptr::null()) } == 0
                 {
                     let _ = ready_tx.send(Err(std::io::Error::last_os_error().into()));
@@ -318,9 +326,8 @@ impl ClipboardService {
                 }
                 let _ = ready_tx.send(Ok(window.hwnd));
                 if !stopping.load(Ordering::Acquire)
-                    && (state.config.history.retention_value > 0
-                        || state.config.history.max_count > 0)
-                    && let Err(error) = state.store.cleanup()
+                    && cleanup_on_start
+                    && let Err(error) = state.borrow().store.cleanup()
                 {
                     tracing::warn!(%error,"clipboard initial cleanup failed");
                 }
@@ -400,7 +407,7 @@ impl ClipboardService {
     pub fn paste(
         &self,
         content: &WriteContent,
-        target: Option<isize>,
+        target: PasteTarget,
         wake: impl FnOnce() + Send + 'static,
     ) -> Result<Receiver<Result<()>>> {
         self.command(content, Some(target), None, wake)
@@ -424,7 +431,7 @@ impl ClipboardService {
         &self,
         seq: i64,
         options: WriteOptions,
-        target: Option<isize>,
+        target: PasteTarget,
         wake: impl FnOnce() + Send + 'static,
     ) -> Result<Receiver<Result<()>>> {
         self.command(
@@ -438,7 +445,7 @@ impl ClipboardService {
     fn command(
         &self,
         content: &WriteContent,
-        target: Option<Option<isize>>,
+        target: Option<PasteTarget>,
         seq: Option<i64>,
         wake: impl FnOnce() + Send + 'static,
     ) -> Result<Receiver<Result<()>>> {
@@ -595,14 +602,7 @@ impl ListenerState {
                     if cancelled.load(Ordering::Acquire) {
                         continue;
                     }
-                    let result = crate::paste::write(hwnd, &content, &self.config)
-                        .and_then(|()| {
-                            if let Some(target) = target {
-                                crate::paste::paste(target)
-                            } else {
-                                Ok(())
-                            }
-                        })
+                    let result = crate::paste::write(hwnd, &content, &self.config, target)
                         .and_then(|()| match seq {
                             Some(seq) => self.store.record_use(seq),
                             None => Ok(()),
@@ -641,9 +641,24 @@ unsafe extern "system" fn window_proc(
             native::SetWindowLongPtrW(hwnd, -21, create.params as isize);
         }
     }
-    let pointer = unsafe { native::GetWindowLongPtrW(hwnd, -21) } as *mut ListenerState;
-    if !pointer.is_null() {
-        let state = unsafe { &mut *pointer };
+    // EmptyClipboard may synchronously send WM_DESTROYCLIPBOARD while we
+    // already hold a mutable borrow. Only stateful messages need the pointer.
+    match message {
+        native::WM_CLOSE => {
+            unsafe { native::PostQuitMessage(0) };
+            return 0;
+        }
+        native::WM_CLIPBOARDUPDATE | native::WM_COMMAND | native::WM_TIMER => {}
+        _ => return unsafe { native::DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
+    let pointer = unsafe { native::GetWindowLongPtrW(hwnd, -21) } as *const RefCell<ListenerState>;
+    // The STA retains this allocation until after DestroyWindow. Defer even
+    // stateful messages if delivered synchronously during another callback.
+    if let Some(cell) = unsafe { pointer.as_ref() } {
+        let Ok(mut state) = cell.try_borrow_mut() else {
+            unsafe { native::PostMessageW(hwnd, message, wparam, lparam) };
+            return 0;
+        };
         match message {
             native::WM_CLIPBOARDUPDATE => {
                 if let Err(error) = state.capture(hwnd) {
@@ -676,12 +691,6 @@ unsafe extern "system" fn window_proc(
                         tracing::warn!(%error,"clipboard cleanup failed");
                     }
                     state.last_cleanup = Instant::now();
-                }
-                return 0;
-            }
-            native::WM_CLOSE => {
-                unsafe {
-                    native::PostQuitMessage(0);
                 }
                 return 0;
             }
