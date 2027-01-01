@@ -1,6 +1,7 @@
 use super::*;
 use crate::ui_popup::ImageTagTarget;
 use anyhow::Context as _;
+use orbment_core::foreground::PasteTarget;
 use std::collections::BTreeMap;
 
 /// Lazily owns a popup HWND, egui context, swapchain and bounded thumbnail cache.
@@ -24,7 +25,7 @@ impl TransientPopupWindow {
                 config: RefCell::new(ClipboardConfig::default()),
                 events: RefCell::new(Vec::new()),
                 hidden: Cell::new(None),
-                last_active: Cell::new(HWND::default()),
+                last_active: Cell::new(None),
                 position: Cell::new(None),
                 fixed: Cell::new(false),
                 start: started,
@@ -34,10 +35,7 @@ impl TransientPopupWindow {
         }
     }
     pub fn show(&self, config: &ClipboardConfig) -> Result<()> {
-        let foreground = unsafe { GetForegroundWindow() };
-        if external_window(foreground) {
-            self.lifecycle.last_active.set(foreground);
-        }
+        self.lifecycle.remember_foreground(self.hwnd());
         *self.lifecycle.config.borrow_mut() = config.clone();
         if self
             .native
@@ -83,18 +81,26 @@ impl TransientPopupWindow {
             native.0.hide_popup();
         }
     }
-    pub fn restore_last_active(&self) -> Option<HWND> {
-        let visible = matches!(self.ui_state(), UiSurfaceState::Visible);
-        let foreground = unsafe { GetForegroundWindow() };
-        let target = if !visible && external_window(foreground) {
-            foreground
+    pub fn snapshot_paste_target(&self) -> Option<PasteTarget> {
+        if self.ui_state() == UiSurfaceState::Visible {
+            self.lifecycle
+                .last_active
+                .get()
+                .map(|window| PasteTarget::capture(window, Some(self.hwnd())))
         } else {
-            self.lifecycle.last_active.get()
+            ForegroundTarget::current()
+                .filter(|window| window.is_external())
+                .map(|window| PasteTarget::capture(window, None))
+        }
+    }
+    pub fn restore_paste_target(&self, snapshot: Option<PasteTarget>) -> Option<PasteTarget> {
+        let target = if self.ui_state() == UiSurfaceState::Visible {
+            self.lifecycle
+                .restore_snapshot_and_hide(self.hwnd(), snapshot, || self.hide())
+        } else {
+            snapshot.filter(|target| target.window.is_external())
         };
-        self.hide();
-        if external_window(target) && restore_foreground(target) {
-            Some(target)
-        } else {
+        if target.is_none() {
             self.lifecycle
                 .events
                 .borrow_mut()
@@ -102,8 +108,11 @@ impl TransientPopupWindow {
                     "clipboard.target_unavailable",
                 )));
             crate::wake(self.wake_hwnd);
-            None
         }
+        target
+    }
+    pub fn restore_last_active(&self) -> Option<PasteTarget> {
+        self.restore_paste_target(self.snapshot_paste_target())
     }
     pub fn hidden_since(&self) -> Option<Instant> {
         if self.hwnd().is_invalid() {
@@ -218,28 +227,78 @@ impl TransientPopupWindow {
         }
     }
 }
-fn external_window(window: HWND) -> bool {
-    unsafe {
-        if window.is_invalid() || !IsWindow(Some(window)).as_bool() {
-            return false;
+impl PopupLifecycle {
+    pub(super) fn remember_foreground(&self, popup: HWND) {
+        let current = ForegroundTarget::current();
+        // A repeat hotkey while active keeps this session's destination. Never
+        // reuse an older session's window when a fresh capture fails.
+        if self.hidden.get().is_none() && current.is_some_and(|window| window.hwnd() == popup) {
+            return;
         }
-        let mut pid = 0;
-        GetWindowThreadProcessId(window, Some(&mut pid));
-        pid != 0 && pid != std::process::id()
+        self.last_active
+            .set(current.filter(|window| window.hwnd() != popup && window.is_external()));
+    }
+
+    fn paste_and_hide(&self, popup: HWND, hide: impl FnOnce()) -> Option<PasteTarget> {
+        let target = self
+            .last_active
+            .get()
+            .map(|window| PasteTarget::capture(window, Some(popup)));
+        self.restore_snapshot_and_hide(popup, target, hide)
+    }
+
+    fn restore_snapshot_and_hide(
+        &self,
+        popup: HWND,
+        target: Option<PasteTarget>,
+        hide: impl FnOnce(),
+    ) -> Option<PasteTarget> {
+        handoff(
+            &self.fixed,
+            target,
+            |target| target.window.restore_from(popup),
+            hide,
+        )
+    }
+
+    pub(super) fn restore_and_hide(
+        &self,
+        popup: HWND,
+        hide: impl FnOnce(),
+    ) -> Option<ForegroundTarget> {
+        handoff(
+            &self.fixed,
+            self.last_active.get(),
+            |target| target.restore_from(popup),
+            hide,
+        )
     }
 }
 
-pub(super) fn restore_foreground(target: HWND) -> bool {
-    unsafe {
-        if target.is_invalid() || !IsWindow(Some(target)).as_bool() {
-            return false;
-        }
-        if IsIconic(target).as_bool() {
-            let _ = ShowWindow(target, SW_RESTORE);
-        }
-        let _ = SetForegroundWindow(target);
-        GetForegroundWindow() == target
+fn handoff<T>(
+    fixed: &Cell<bool>,
+    target: Option<T>,
+    restore: impl FnOnce(&T) -> bool,
+    hide: impl FnOnce(),
+) -> Option<T> {
+    // Keep activation rights until the handoff. SetForegroundWindow can
+    // synchronously send WA_INACTIVE; defer blur dismissal to our one hide.
+    struct RestoreFixed<'a> {
+        fixed: &'a Cell<bool>,
+        previous: bool,
     }
+    impl Drop for RestoreFixed<'_> {
+        fn drop(&mut self) {
+            self.fixed.set(self.previous);
+        }
+    }
+    let _restore_fixed = RestoreFixed {
+        fixed,
+        previous: fixed.replace(true),
+    };
+    let restored = target.filter(restore);
+    hide();
+    restored
 }
 impl Host {
     pub(super) fn emit_popup(&self, event: ClipboardPopupEvent) {
@@ -453,10 +512,12 @@ impl Host {
                     );
                 },
                 PopupCommand::Paste { id, plain, as_path } => {
-                    self.hide_popup();
-                    if let Some(popup) = &self.popup {
-                        let target = popup.last_active.get();
-                        if restore_foreground(target) {
+                    if let Some(popup) = &self.popup
+                        && popup.hidden.get().is_none()
+                    {
+                        if let Some(target) =
+                            popup.paste_and_hide(self.hwnd.get(), || self.hide_popup())
+                        {
                             self.emit_popup(ClipboardPopupEvent::Paste {
                                 id,
                                 plain,
@@ -539,6 +600,62 @@ fn popup_anchor(config: &ClipboardConfig, remembered: Option<POINT>, cursor: POI
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paste_handoff_defers_reentrant_blur_and_hides_once_before_dispatch() {
+        let fixed = Cell::new(false);
+        let events = RefCell::new(Vec::new());
+        let hide = || events.borrow_mut().push("hidden");
+        let target = handoff(
+            &fixed,
+            Some("editor"),
+            |_| {
+                events.borrow_mut().push("activate");
+                // Simulate WA_INACTIVE from inside SetForegroundWindow.
+                if !fixed.get() {
+                    hide();
+                }
+                true
+            },
+            hide,
+        );
+        assert!(!fixed.get());
+        assert_eq!(target, Some("editor"));
+        assert_eq!(events.into_inner(), ["activate", "hidden"]);
+    }
+
+    #[test]
+    fn handoff_restores_blur_policy_when_activation_or_hide_panics() {
+        for panic_in_hide in [false, true] {
+            let fixed = Cell::new(false);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                handoff(
+                    &fixed,
+                    Some(()),
+                    |_| {
+                        assert!(fixed.get());
+                        assert!(panic_in_hide);
+                        true
+                    },
+                    || panic!("hide failed"),
+                );
+            }));
+            assert!(result.is_err());
+            assert!(!fixed.get());
+        }
+    }
+
+    #[test]
+    fn failed_handoff_closes_even_a_fixed_popup_without_a_paste_target() {
+        for target in [None, Some("unavailable")] {
+            let fixed = Cell::new(true);
+            let hidden = Cell::new(0);
+            let result = handoff(&fixed, target, |_| false, || hidden.set(hidden.get() + 1));
+            assert!(fixed.get());
+            assert_eq!(hidden.get(), 1);
+            assert!(result.is_none());
+        }
+    }
 
     #[test]
     fn hiding_applies_texture_updates_and_frees_and_reports_update_errors() {

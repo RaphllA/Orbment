@@ -5,6 +5,7 @@ use crate::theme::{self, IconKind};
 use egui::{Context, Key};
 use orbment_core::{
     config::{ClipboardConfig, ClipboardDeletePolicy},
+    foreground::PasteTarget,
     i18n::tr,
 };
 use std::rc::Rc;
@@ -15,7 +16,6 @@ use std::{
     sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
 };
-use windows::Win32::Foundation::HWND;
 
 #[derive(Clone, Debug)]
 pub struct ClipboardRow {
@@ -71,7 +71,7 @@ pub enum ClipboardPopupEvent {
         id: String,
         plain: bool,
         as_path: bool,
-        target: HWND,
+        target: PasteTarget,
     },
     Hidden,
     Reclaimed,

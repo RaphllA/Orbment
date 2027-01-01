@@ -62,7 +62,7 @@ fn lifecycle(search: bool, panel: bool) -> Rc<PopupLifecycle> {
         config: RefCell::new(ClipboardConfig::default()),
         events: RefCell::new(Vec::new()),
         hidden: Cell::new(None),
-        last_active: Cell::new(HWND::default()),
+        last_active: Cell::new(None),
         position: Cell::new(None),
         fixed: Cell::new(false),
         start: Instant::now(),
