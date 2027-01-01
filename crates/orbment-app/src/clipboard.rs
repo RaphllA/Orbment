@@ -6,6 +6,7 @@ use orbment_clipboard::{
     WriteOptions,
 };
 use orbment_core::{
+    foreground::PasteTarget,
     i18n::tr,
     ipc::{ActionRequest, PendingRequest},
     lifecycle::{ActivateTrigger, CoreContext, OrbmentModule, ServiceState, UiSurfaceState},
@@ -610,6 +611,7 @@ impl ClipboardModule {
                 Ok((result, json!({"ok": true})))
             }
             "clipboard.paste" => {
+                let snapshot = self.popup.snapshot_paste_target();
                 let request: PasteParams = parameters(params)?;
                 let content = WriteParams {
                     text: request.text,
@@ -644,10 +646,10 @@ impl ClipboardModule {
                     } else {
                         content
                     };
-                    let target = self.restore_paste_target()?;
+                    let target = self.restore_paste_target(snapshot)?;
                     let result =
                         self.service()?
-                            .paste(&content, Some(target), operation_wake(self.hwnd))?;
+                            .paste(content, target, None, operation_wake(self.hwnd))?;
                     Ok((result, json!({"ok": true})))
                 } else {
                     let seq = match request.id {
@@ -660,11 +662,12 @@ impl ClipboardModule {
                                 .seq
                         }
                     };
-                    let result = self.paste_item(seq, options)?;
+                    let result = self.paste_item(seq, options, snapshot)?;
                     Ok((result, json!({"ok": true, "id": seq})))
                 }
             }
             "clipboard.quick_paste" => {
+                let snapshot = self.popup.snapshot_paste_target();
                 let request: QuickPasteParams = parameters(params)?;
                 ensure!(
                     (1..=9).contains(&request.index),
@@ -692,6 +695,7 @@ impl ClipboardModule {
                         files_as_paths: ctx.config.clipboard.content.paste_files_as_path,
                         image_as_file: false,
                     },
+                    snapshot,
                 )?;
                 Ok((result, json!({"ok": true, "id": item.seq})))
             }
@@ -699,21 +703,22 @@ impl ClipboardModule {
         }
     }
 
-    fn restore_paste_target(&mut self) -> Result<isize> {
+    fn restore_paste_target(&self, snapshot: Option<PasteTarget>) -> Result<PasteTarget> {
         self.popup
-            .restore_last_active()
-            .map(|hwnd| hwnd.0 as isize)
-            .context(tr("clipboard.invalid_target"))
+            .restore_paste_target(snapshot)
+            .context(tr("clipboard.target_unavailable"))
     }
 
-    fn paste_item(&mut self, seq: i64, options: WriteOptions) -> Result<Receiver<Result<()>>> {
+    fn paste_item(
+        &mut self,
+        seq: i64,
+        options: WriteOptions,
+        snapshot: Option<PasteTarget>,
+    ) -> Result<Receiver<Result<()>>> {
+        let content = self.service()?.store().write_content(seq, options)?;
+        let target = self.restore_paste_target(snapshot)?;
         self.service()?
-            .store()
-            .get(seq)?
-            .context(tr("clipboard.item_missing"))?;
-        let target = self.restore_paste_target()?;
-        self.service()?
-            .paste_item(seq, options, Some(target), operation_wake(self.hwnd))
+            .paste(content, target, Some(seq), operation_wake(self.hwnd))
     }
 
     fn complete_operations(&mut self) -> Result<()> {
@@ -886,18 +891,18 @@ impl ClipboardModule {
                 target,
             } => {
                 let seq = item_id(&id)?;
-                ensure!(!target.is_invalid(), "{}", tr("clipboard.invalid_target"));
-                // The popup restored this exact target before enqueueing its paste event.
-                let result = self.service()?.paste_item(
+                // Activation was requested while the popup was still in the foreground.
+                let content = self.service()?.store().write_content(
                     seq,
                     WriteOptions {
                         plain_text: plain || ctx.config.clipboard.content.paste_plain,
                         files_as_paths: as_path || ctx.config.clipboard.content.paste_files_as_path,
                         image_as_file: false,
                     },
-                    Some(target.0 as isize),
-                    operation_wake(self.hwnd),
                 )?;
+                let result =
+                    self.service()?
+                        .paste(content, target, Some(seq), operation_wake(self.hwnd))?;
                 self.operations.push(PendingOperation {
                     result,
                     request: None,

@@ -1,6 +1,7 @@
 use super::*;
 use crate::ui_popup::ImageTagTarget;
 use anyhow::Context as _;
+use orbment_core::foreground::{ForegroundTarget, PasteTarget};
 use std::collections::BTreeMap;
 
 /// Lazily owns a popup HWND, egui context, swapchain and bounded thumbnail cache.
@@ -34,10 +35,9 @@ impl TransientPopupWindow {
         }
     }
     pub fn show(&self, config: &ClipboardConfig) -> Result<()> {
-        let foreground = unsafe { GetForegroundWindow() };
-        if external_window(foreground) {
-            self.lifecycle.last_active.set(foreground);
-        }
+        let current = ForegroundTarget::current();
+        let repeat = self.ui_state() == UiSurfaceState::Visible
+            && current.is_some_and(|w| w.hwnd() == self.hwnd());
         *self.lifecycle.config.borrow_mut() = config.clone();
         if self
             .native
@@ -65,6 +65,9 @@ impl TransientPopupWindow {
         {
             view.set_tag_target(self.tag_target.borrow().clone());
             view.sync_tag_statuses(&self.tag_statuses.borrow());
+            if !repeat {
+                view.paste_origin = current.filter(|w| w.is_external());
+            }
             view.opened(config);
         }
         native.0.position_popup()?;
@@ -83,26 +86,22 @@ impl TransientPopupWindow {
             native.0.hide_popup();
         }
     }
-    pub fn restore_last_active(&self) -> Option<HWND> {
-        let visible = matches!(self.ui_state(), UiSurfaceState::Visible);
-        let foreground = unsafe { GetForegroundWindow() };
-        let target = if !visible && external_window(foreground) {
-            foreground
+    /// Take the snapshot before looking up the requested history entry.
+    pub fn snapshot_paste_target(&self) -> Option<PasteTarget> {
+        if self.ui_state() == UiSurfaceState::Visible {
+            self.native.borrow().as_ref()?.0.paste_target()
         } else {
-            self.lifecycle.last_active.get()
-        };
-        self.hide();
-        if external_window(target) && restore_foreground(target) {
-            Some(target)
-        } else {
+            ForegroundTarget::current()
+                .filter(|w| w.is_external())
+                .map(|w| PasteTarget::capture(w, None))
+        }
+    }
+    pub fn restore_paste_target(&self, target: Option<PasteTarget>) -> Option<PasteTarget> {
+        if self.ui_state() == UiSurfaceState::Visible {
             self.lifecycle
-                .events
-                .borrow_mut()
-                .push(ClipboardPopupEvent::Error(orbment_core::i18n::tr(
-                    "clipboard.target_unavailable",
-                )));
-            crate::wake(self.wake_hwnd);
-            None
+                .handoff(|| target.filter(|t| t.request()), || self.hide())
+        } else {
+            target.filter(|t| t.popup.is_none() && t.request())
         }
     }
     pub fn hidden_since(&self) -> Option<Instant> {
@@ -218,14 +217,27 @@ impl TransientPopupWindow {
         }
     }
 }
-fn external_window(window: HWND) -> bool {
-    unsafe {
-        if window.is_invalid() || !IsWindow(Some(window)).as_bool() {
-            return false;
-        }
-        let mut pid = 0;
-        GetWindowThreadProcessId(window, Some(&mut pid));
-        pid != 0 && pid != std::process::id()
+impl Host {
+    fn paste_target(&self) -> Option<PasteTarget> {
+        let view = self.view.borrow();
+        let ViewBody::Clipboard(clipboard) = &view.as_ref()?.body else {
+            return None;
+        };
+        Some(PasteTarget::capture(
+            clipboard.paste_origin?,
+            Some(self.hwnd.get()),
+        ))
+    }
+}
+impl PopupLifecycle {
+    fn handoff<T>(&self, request: impl FnOnce() -> T, hide: impl FnOnce()) -> T {
+        // SetForegroundWindow can synchronously send WA_INACTIVE. The popup
+        // still owns activation here, and only this path should hide it.
+        let fixed = self.fixed.replace(true);
+        let requested = request();
+        hide();
+        self.fixed.set(fixed);
+        requested
     }
 }
 
@@ -453,10 +465,13 @@ impl Host {
                     );
                 },
                 PopupCommand::Paste { id, plain, as_path } => {
-                    self.hide_popup();
-                    if let Some(popup) = &self.popup {
-                        let target = popup.last_active.get();
-                        if restore_foreground(target) {
+                    if let Some(popup) = &self.popup
+                        && popup.hidden.get().is_none()
+                    {
+                        let snapshot = self.paste_target();
+                        if let Some(target) =
+                            popup.handoff(|| snapshot.filter(|t| t.request()), || self.hide_popup())
+                        {
                             self.emit_popup(ClipboardPopupEvent::Paste {
                                 id,
                                 plain,
@@ -539,6 +554,41 @@ fn popup_anchor(config: &ClipboardConfig, remembered: Option<POINT>, cursor: POI
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activate_before_hiding_and_keep_the_previous_blur_policy() {
+        let popup = PopupLifecycle {
+            config: Default::default(),
+            events: Default::default(),
+            hidden: Cell::new(None),
+            last_active: Default::default(),
+            position: Default::default(),
+            fixed: Cell::new(false),
+            start: Instant::now(),
+            search: false,
+            panel: false,
+        };
+        for fixed in [false, true] {
+            popup.fixed.set(fixed);
+            for granted in [false, true] {
+                let calls = RefCell::new(Vec::new());
+                let hide = || calls.borrow_mut().push("hide");
+                let result = popup.handoff(
+                    || {
+                        calls.borrow_mut().push("request");
+                        if !popup.fixed.get() {
+                            hide();
+                        }
+                        granted
+                    },
+                    hide,
+                );
+                assert_eq!(result, granted);
+                assert_eq!(calls.into_inner(), ["request", "hide"]);
+                assert_eq!(popup.fixed.get(), fixed);
+            }
+        }
+    }
 
     #[test]
     fn hiding_applies_texture_updates_and_frees_and_reports_update_errors() {

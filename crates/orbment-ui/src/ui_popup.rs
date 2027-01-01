@@ -3,6 +3,7 @@ pub use image_tags::ImageTagTarget;
 
 use crate::theme::{self, IconKind};
 use egui::{Context, Key};
+use orbment_core::foreground::{ForegroundTarget, PasteTarget};
 use orbment_core::{
     config::{ClipboardConfig, ClipboardDeletePolicy},
     i18n::tr,
@@ -15,7 +16,6 @@ use std::{
     sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
 };
-use windows::Win32::Foundation::HWND;
 
 #[derive(Clone, Debug)]
 pub struct ClipboardRow {
@@ -71,7 +71,7 @@ pub enum ClipboardPopupEvent {
         id: String,
         plain: bool,
         as_path: bool,
-        target: HWND,
+        target: PasteTarget,
     },
     Hidden,
     Reclaimed,
@@ -965,6 +965,7 @@ impl ClipboardRow {
 }
 
 pub(crate) struct ClipboardView {
+    pub(crate) paste_origin: Option<ForegroundTarget>,
     tabs: VecDeque<RecentTab>,
     scroll_y: f32,
     waiting_for_page: bool,
@@ -1012,6 +1013,7 @@ impl ClipboardView {
     pub fn new(config: ClipboardConfig) -> Self {
         Self {
             config,
+            paste_origin: None,
             query: PopupQuery {
                 category: "all".into(),
                 limit: PAGE,

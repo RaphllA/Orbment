@@ -2,10 +2,12 @@ use crate::{ClipboardStore, native, types::*};
 use anyhow::{Context, Result, ensure};
 use orbment_core::{
     config::{ClipboardConfig, ConfigStore},
+    foreground::{Focus, PasteTarget},
     i18n::tr,
     ocr::{OcrEngine, WindowsNativeOcr},
 };
 use std::{
+    cell::RefCell,
     collections::{BTreeSet, VecDeque},
     ffi::c_void,
     path::Path,
@@ -159,14 +161,15 @@ impl Drop for CommandReply {
     }
 }
 
-enum Command {
-    Write {
-        content: WriteContent,
-        target: Option<Option<isize>>,
-        seq: Option<i64>,
-        cancelled: Arc<AtomicBool>,
-        reply: CommandReply,
-    },
+const FOCUS_TIMER: usize = 3;
+const HANDOFF_LIMIT: Duration = Duration::from_millis(300);
+
+struct Command {
+    content: WriteContent,
+    target: Option<PasteTarget>,
+    seq: Option<i64>,
+    cancelled: Arc<AtomicBool>,
+    reply: CommandReply,
 }
 enum OcrCommand {
     Recognize(i64),
@@ -282,6 +285,8 @@ impl ClipboardService {
             requests,
             auto_image_enabled,
             auto_image_captures,
+            pending: None,
+            writes: Default::default(),
             last_sequence: None,
             startup_sequence: None,
             last_cleanup: Instant::now(),
@@ -296,11 +301,16 @@ impl ClipboardService {
                         return;
                     }
                 };
-                let mut state = Box::new(state);
+                let schedule_cleanup = state.config.history.cleanup_interval_hours > 0;
+                let cleanup_on_start =
+                    state.config.history.retention_value > 0 || state.config.history.max_count > 0;
+                let state = Box::new(RefCell::new(state));
                 let window = match unsafe {
                     native::Window::create(
                         window_proc,
-                        (&mut *state as *mut ListenerState).cast::<c_void>(),
+                        std::ptr::from_ref(state.as_ref())
+                            .cast_mut()
+                            .cast::<c_void>(),
                     )
                 } {
                     Ok(window) => window,
@@ -309,8 +319,9 @@ impl ClipboardService {
                         return;
                     }
                 };
-                state.startup_sequence = Some(unsafe { native::GetClipboardSequenceNumber() });
-                if state.config.history.cleanup_interval_hours > 0
+                state.borrow_mut().startup_sequence =
+                    Some(unsafe { native::GetClipboardSequenceNumber() });
+                if schedule_cleanup
                     && unsafe { native::SetTimer(window.hwnd, 1, 60_000, std::ptr::null()) } == 0
                 {
                     let _ = ready_tx.send(Err(std::io::Error::last_os_error().into()));
@@ -318,9 +329,8 @@ impl ClipboardService {
                 }
                 let _ = ready_tx.send(Ok(window.hwnd));
                 if !stopping.load(Ordering::Acquire)
-                    && (state.config.history.retention_value > 0
-                        || state.config.history.max_count > 0)
-                    && let Err(error) = state.store.cleanup()
+                    && cleanup_on_start
+                    && let Err(error) = state.borrow().store.cleanup()
                 {
                     tracing::warn!(%error,"clipboard initial cleanup failed");
                 }
@@ -341,6 +351,7 @@ impl ClipboardService {
                 unsafe {
                     native::KillTimer(window.hwnd, 1);
                     native::KillTimer(window.hwnd, 2);
+                    native::KillTimer(window.hwnd, FOCUS_TIMER);
                 }
                 drop(window);
                 drop(state);
@@ -394,16 +405,17 @@ impl ClipboardService {
         content: &WriteContent,
         wake: impl FnOnce() + Send + 'static,
     ) -> Result<Receiver<Result<()>>> {
-        self.command(content, None, None, wake)
+        self.command(content.clone(), None, None, wake)
     }
 
     pub fn paste(
         &self,
-        content: &WriteContent,
-        target: Option<isize>,
+        content: WriteContent,
+        target: PasteTarget,
+        seq: Option<i64>,
         wake: impl FnOnce() + Send + 'static,
     ) -> Result<Receiver<Result<()>>> {
-        self.command(content, Some(target), None, wake)
+        self.command(content, Some(target), seq, wake)
     }
 
     pub fn write_item(
@@ -413,23 +425,8 @@ impl ClipboardService {
         wake: impl FnOnce() + Send + 'static,
     ) -> Result<Receiver<Result<()>>> {
         self.command(
-            &self.store.write_content(seq, options)?,
+            self.store.write_content(seq, options)?,
             None,
-            Some(seq),
-            wake,
-        )
-    }
-
-    pub fn paste_item(
-        &self,
-        seq: i64,
-        options: WriteOptions,
-        target: Option<isize>,
-        wake: impl FnOnce() + Send + 'static,
-    ) -> Result<Receiver<Result<()>>> {
-        self.command(
-            &self.store.write_content(seq, options)?,
-            Some(target),
             Some(seq),
             wake,
         )
@@ -437,8 +434,8 @@ impl ClipboardService {
 
     fn command(
         &self,
-        content: &WriteContent,
-        target: Option<Option<isize>>,
+        content: WriteContent,
+        target: Option<PasteTarget>,
         seq: Option<i64>,
         wake: impl FnOnce() + Send + 'static,
     ) -> Result<Receiver<Result<()>>> {
@@ -450,8 +447,8 @@ impl ClipboardService {
         let (reply, result) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         self.sender
-            .send(Command::Write {
-                content: content.clone(),
+            .send(Command {
+                content,
                 target,
                 seq,
                 cancelled: cancelled.clone(),
@@ -508,6 +505,8 @@ struct ListenerState {
     store: ClipboardStore,
     config: ClipboardConfig,
     receiver: Receiver<Command>,
+    pending: Option<(Command, Instant)>,
+    writes: crate::paste::Writes,
     stopping: Arc<AtomicBool>,
     ocr_sender: Sender<OcrCommand>,
     has_ocr: bool,
@@ -579,37 +578,47 @@ impl ListenerState {
     }
 
     fn commands(&mut self, hwnd: isize) {
-        while let Ok(command) = self.receiver.try_recv() {
-            if self.stopping.load(Ordering::Acquire) {
-                // Dropping queued replies disconnects and wakes their UI consumers.
+        // Only the head of the queue can be waiting. Return to GetMessage so
+        // incoming copies, stop requests and cleanup still run during handoff.
+        while let Some((command, started)) = self.pending.take().or_else(|| {
+            self.receiver
+                .try_recv()
+                .ok()
+                .map(|cmd| (cmd, Instant::now()))
+        }) {
+            if self.stopping.load(Ordering::Acquire) || command.cancelled.load(Ordering::Acquire) {
                 continue;
             }
-            match command {
-                Command::Write {
-                    content,
-                    target,
-                    seq,
-                    cancelled,
-                    reply,
-                } => {
-                    if cancelled.load(Ordering::Acquire) {
-                        continue;
-                    }
-                    let result = crate::paste::write(hwnd, &content, &self.config)
-                        .and_then(|()| {
-                            if let Some(target) = target {
-                                crate::paste::paste(target)
-                            } else {
-                                Ok(())
-                            }
-                        })
-                        .and_then(|()| match seq {
-                            Some(seq) => self.store.record_use(seq),
-                            None => Ok(()),
-                        });
-                    reply.finish(result);
+            if let Some(target) = command.target {
+                let focus = target.focus();
+                if focus == Focus::Pending
+                    && started.elapsed() < HANDOFF_LIMIT
+                    && unsafe { native::SetTimer(hwnd, FOCUS_TIMER, 10, std::ptr::null()) } != 0
+                {
+                    self.pending = Some((command, started));
+                    return;
+                }
+                if focus != Focus::Ready {
+                    command
+                        .reply
+                        .finish(Err(anyhow::anyhow!(tr("clipboard.error.focus"))));
+                    continue;
                 }
             }
+            let result = self
+                .writes
+                .write(
+                    hwnd,
+                    &command.content,
+                    &self.config,
+                    command.target,
+                    &self.stopping,
+                )
+                .and_then(|()| match command.seq {
+                    Some(seq) => self.store.record_use(seq),
+                    None => Ok(()),
+                });
+            command.reply.finish(result);
         }
     }
 }
@@ -641,9 +650,26 @@ unsafe extern "system" fn window_proc(
             native::SetWindowLongPtrW(hwnd, -21, create.params as isize);
         }
     }
-    let pointer = unsafe { native::GetWindowLongPtrW(hwnd, -21) } as *mut ListenerState;
-    if !pointer.is_null() {
-        let state = unsafe { &mut *pointer };
+    // EmptyClipboard may synchronously send WM_DESTROYCLIPBOARD. Never
+    // alias &mut ListenerState across nested window messages.
+    if message == native::WM_CLOSE {
+        unsafe { native::PostQuitMessage(0) };
+        return 0;
+    }
+    if !matches!(
+        message,
+        native::WM_COMMAND | native::WM_CLIPBOARDUPDATE | native::WM_TIMER
+    ) {
+        return unsafe { native::DefWindowProcW(hwnd, message, wparam, lparam) };
+    }
+    let pointer = unsafe { native::GetWindowLongPtrW(hwnd, -21) } as *const RefCell<ListenerState>;
+    if let Some(cell) = unsafe { pointer.as_ref() } {
+        let Ok(mut state) = cell.try_borrow_mut() else {
+            unsafe {
+                native::PostMessageW(hwnd, message, wparam, lparam);
+            }
+            return 0;
+        };
         match message {
             native::WM_CLIPBOARDUPDATE => {
                 if let Err(error) = state.capture(hwnd) {
@@ -658,7 +684,18 @@ unsafe extern "system" fn window_proc(
                 return 0;
             }
             native::WM_COMMAND => {
-                state.commands(hwnd);
+                if state.pending.is_none() {
+                    state.commands(hwnd);
+                }
+                return 0;
+            }
+            native::WM_TIMER if wparam == FOCUS_TIMER => {
+                unsafe {
+                    native::KillTimer(hwnd, FOCUS_TIMER);
+                }
+                if state.pending.is_some() {
+                    state.commands(hwnd);
+                }
                 return 0;
             }
             native::WM_TIMER => {
@@ -676,12 +713,6 @@ unsafe extern "system" fn window_proc(
                         tracing::warn!(%error,"clipboard cleanup failed");
                     }
                     state.last_cleanup = Instant::now();
-                }
-                return 0;
-            }
-            native::WM_CLOSE => {
-                unsafe {
-                    native::PostQuitMessage(0);
                 }
                 return 0;
             }
@@ -790,6 +821,8 @@ mod tests {
             requests: Arc::new(Mutex::new(OcrRequests::default())),
             auto_image_enabled: Arc::new(AtomicBool::new(false)),
             auto_image_captures: Arc::new(Mutex::new(AutoImageCaptures::new(false))),
+            pending: None,
+            writes: Default::default(),
             last_sequence: None,
             startup_sequence: None,
             last_cleanup: Instant::now(),
@@ -801,7 +834,7 @@ mod tests {
             let stopping = stopping.clone();
             let observed = observed.clone();
             sender
-                .send(Command::Write {
+                .send(Command {
                     content: WriteContent::Text("must not reach the clipboard".into()),
                     target: None,
                     seq: None,
@@ -887,6 +920,8 @@ mod tests {
             requests: Arc::new(Mutex::new(OcrRequests::default())),
             auto_image_enabled: auto_image_enabled.clone(),
             auto_image_captures: auto_image_captures.clone(),
+            pending: None,
+            writes: Default::default(),
             last_sequence: None,
             startup_sequence: Some(100),
             last_cleanup: Instant::now(),

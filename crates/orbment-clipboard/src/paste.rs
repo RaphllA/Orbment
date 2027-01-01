@@ -1,22 +1,22 @@
 use crate::{
     WriteContent,
     native::{
-        CF_DIB, CF_HDROP, CF_UNICODETEXT, Clipboard, GetForegroundWindow, GlobalLock, GlobalUnlock,
-        Hwnd, INTERNAL, decode_image, format, limit, os_error,
+        CF_DIB, CF_HDROP, CF_UNICODETEXT, Clipboard, GetClipboardSequenceNumber, GlobalLock,
+        GlobalUnlock, Hwnd, INTERNAL, decode_image, format, limit, os_error,
     },
     types::StoredImageFormat,
 };
 use anyhow::{Result, ensure};
 use image::ImageFormat;
-use orbment_core::{config::ClipboardConfig, i18n::tr};
+use orbment_core::{config::ClipboardConfig, foreground::PasteTarget, i18n::tr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{io::Cursor, mem::size_of, path::Path};
 
 #[link(name = "user32")]
 unsafe extern "system" {
     fn EmptyClipboard() -> i32;
     fn SetClipboardData(format: u32, memory: isize) -> isize;
-    fn SetForegroundWindow(hwnd: Hwnd) -> i32;
-    fn IsWindow(hwnd: Hwnd) -> i32;
+    fn GetClipboardOwner() -> Hwnd;
     fn GetAsyncKeyState(key: i32) -> i16;
     fn SendInput(count: u32, inputs: *const Input, size: i32) -> u32;
 }
@@ -168,7 +168,7 @@ fn build_image_clipboard_payloads(
     Ok(payloads)
 }
 
-pub(crate) fn write(hwnd: Hwnd, content: &WriteContent, config: &ClipboardConfig) -> Result<()> {
+fn prepare(content: &WriteContent, config: &ClipboardConfig) -> Result<Vec<(u32, Vec<u8>)>> {
     // Encode and validate before EmptyClipboard so failed input never destroys the user's clipboard.
     let formats: Vec<(u32, Vec<u8>)> = match content {
         WriteContent::Text(text) => vec![(CF_UNICODETEXT, unicode_bytes(text)?)],
@@ -230,41 +230,96 @@ pub(crate) fn write(hwnd: Hwnd, content: &WriteContent, config: &ClipboardConfig
             tr("clipboard.error.too_large")
         );
     }
-    let internal = format(INTERNAL)?;
-    let _clipboard = Clipboard::open(hwnd)?;
-    ensure!(
-        unsafe { EmptyClipboard() } != 0,
-        "{}: {}",
-        tr("clipboard.error.native"),
-        os_error()
-    );
-    put(internal, &1u32.to_le_bytes())?;
-    for (id, data) in formats {
-        put(id, &data)?;
-    }
-    Ok(())
+    Ok(formats)
 }
 
-pub(crate) fn paste(target: Option<isize>) -> Result<()> {
-    if let Some(target) = target {
-        ensure!(
-            unsafe { IsWindow(target) } != 0,
-            "{}",
-            tr("clipboard.error.focus")
-        );
-        if unsafe { GetForegroundWindow() } != target {
-            ensure!(
-                unsafe { SetForegroundWindow(target) } != 0,
-                "{}",
-                tr("clipboard.error.focus")
-            );
-        }
-        ensure!(
-            unsafe { GetForegroundWindow() } == target,
-            "{}",
-            tr("clipboard.error.focus")
-        );
+fn sequence() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+/// Consecutive queued gestures can share a snapshot. Only the exact sequence
+/// published by our last successful paste can advance it, never an external copy.
+#[derive(Default)]
+pub(crate) struct Writes {
+    last: Option<(u32, u32)>,
+}
+impl Writes {
+    fn matches(&self, expected: u32, current: u32, owned: impl FnOnce() -> bool) -> bool {
+        expected == current || (self.last == Some((expected, current)) && owned())
     }
+
+    pub(crate) fn write(
+        &mut self,
+        hwnd: Hwnd,
+        content: &WriteContent,
+        config: &ClipboardConfig,
+        target: Option<PasteTarget>,
+        stopping: &AtomicBool,
+    ) -> Result<()> {
+        let owned = || unsafe { GetClipboardOwner() == hwnd };
+        let check = || -> Result<()> {
+            ensure!(
+                !stopping.load(Ordering::Acquire),
+                "{}",
+                tr("clipboard.error.stopped")
+            );
+            if let Some(t) = target {
+                ensure!(
+                    self.matches(t.expected_seq, sequence(), owned),
+                    "{}",
+                    tr("clipboard.error.clipboard_changed")
+                );
+            }
+            Ok(())
+        };
+        // The listener has already confirmed the foreground. Reject stale
+        // gestures before reading an image, and again under the clipboard lock.
+        check()?;
+        let formats = prepare(content, config)?;
+        let internal = format(INTERNAL)?;
+        {
+            let _clipboard = Clipboard::open(hwnd)?;
+            check()?;
+            if let Some(t) = target {
+                ensure!(t.window.is_foreground(), "{}", tr("clipboard.error.focus"));
+            }
+            self.last = None;
+            ensure!(
+                unsafe { EmptyClipboard() } != 0,
+                "{}: {}",
+                tr("clipboard.error.native"),
+                os_error()
+            );
+            put(internal, &1u32.to_le_bytes())?;
+            // Release each payload as soon as its native copy is handed off.
+            for (id, data) in formats {
+                put(id, &data)?;
+            }
+        }
+        if let Some(t) = target {
+            // Windows may synthesize formats while closing the clipboard.
+            let written = sequence();
+            send_paste(|| {
+                ensure!(
+                    !stopping.load(Ordering::Acquire),
+                    "{}",
+                    tr("clipboard.error.stopped")
+                );
+                ensure!(t.window.is_foreground(), "{}", tr("clipboard.error.focus"));
+                ensure!(
+                    owned() && sequence() == written,
+                    "{}",
+                    tr("clipboard.error.clipboard_changed")
+                );
+                Ok(())
+            })?;
+            self.last = Some((t.expected_seq, written));
+        }
+        Ok(())
+    }
+}
+
+fn send_paste(check: impl FnOnce() -> Result<()>) -> Result<()> {
     let held_ctrl = unsafe { GetAsyncKeyState(0x11) } < 0;
     let modifiers: Vec<u16> = [0xa0, 0xa1, 0xa4, 0xa5, 0x5b, 0x5c]
         .into_iter()
@@ -286,6 +341,7 @@ pub(crate) fn paste(target: Option<isize>) -> Result<()> {
             },
         })
         .collect();
+    check()?;
     let sent = unsafe {
         SendInput(
             inputs.len() as u32,
@@ -380,6 +436,26 @@ mod tests {
                 .unwrap();
         }
         bytes
+    }
+
+    #[test]
+    fn queued_pastes_accept_only_the_last_own_write() {
+        let mut writes = Writes::default();
+        assert!(writes.matches(100, 100, || panic!(
+            "no ownership query on a fresh snapshot"
+        )));
+        assert!(!writes.matches(100, 101, || true));
+        writes.last = Some((100, 101));
+        assert!(writes.matches(100, 101, || true));
+        assert!(!writes.matches(100, 101, || false));
+        assert!(!writes.matches(100, 102, || true));
+        assert!(!writes.matches(99, 101, || true));
+    }
+
+    #[test]
+    fn stale_input_stops_before_sending_keys() {
+        let result = send_paste(|| anyhow::bail!("focus changed"));
+        assert_eq!(result.unwrap_err().to_string(), "focus changed");
     }
 
     #[test]
