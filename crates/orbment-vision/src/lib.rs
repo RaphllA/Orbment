@@ -45,6 +45,7 @@ pub struct PinHistoryEntry {
 
 #[derive(Clone, Debug)]
 pub enum VisionEvent {
+    LongshotRegion(Rect),
     CaptureReady {
         image: CapturedImage,
         rect: Rect,
@@ -429,6 +430,7 @@ impl VisionService {
                         rect,
                         action,
                     },
+                    CaptureEvent::LongshotRegion(rect) => VisionEvent::LongshotRegion(rect),
                     CaptureEvent::Cancelled => VisionEvent::CaptureCancelled,
                     CaptureEvent::TextCopied { text, kind } => {
                         VisionEvent::CaptureTextCopied { text, kind }

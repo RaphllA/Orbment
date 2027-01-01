@@ -279,6 +279,7 @@ struct WgcCapture {
     event: i64,
     arrived: mpsc::Receiver<()>,
     staging: [Option<ID3D11Texture2D>; 3],
+    readback_box: Option<D3D11_BOX>,
     timestamps: [i64; 3],
     slot: usize,
     filled: usize,
@@ -361,6 +362,7 @@ impl WgcCapture {
                 event,
                 arrived,
                 staging: [None, None, None],
+                readback_box: None,
                 timestamps: [0; 3],
                 slot: 0,
                 filled: 0,
@@ -457,10 +459,22 @@ impl WgcCapture {
                 self.staging = [None, None, None];
                 self.filled = 0;
             }
+            let (width, height) = if let Some(area) = &self.readback_box {
+                ensure!(
+                    area.right <= desc.Width.min(size.Width as u32)
+                        && area.bottom <= desc.Height.min(size.Height as u32),
+                    "Long screenshot outside capture texture"
+                );
+                (area.right - area.left, area.bottom - area.top)
+            } else {
+                (desc.Width, desc.Height)
+            };
             let slot = self.slot;
             self.slot = (slot + 1) % 3;
             if self.staging[slot].is_none() {
                 let staging_desc = D3D11_TEXTURE2D_DESC {
+                    Width: width,
+                    Height: height,
                     Usage: D3D11_USAGE_STAGING,
                     BindFlags: 0,
                     CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
@@ -470,8 +484,13 @@ impl WgcCapture {
                 self.device
                     .CreateTexture2D(&staging_desc, None, Some(&mut self.staging[slot]))?;
             }
-            self.context
-                .CopyResource(self.staging[slot].as_ref().unwrap(), &source);
+            let dst = self.staging[slot].as_ref().unwrap();
+            if let Some(area) = &self.readback_box {
+                self.context
+                    .CopySubresourceRegion(dst, 0, 0, 0, 0, &source, 0, Some(area));
+            } else {
+                self.context.CopyResource(dst, &source);
+            }
             self.timestamps[slot] = timestamp;
             self.filled = (self.filled + 1).min(3);
             // After warm-up read the oldest completed slot while the GPU fills the current one.
@@ -523,7 +542,11 @@ impl WgcCapture {
                 .checked_mul(height as usize)
                 .and_then(|v| v.checked_mul(4))
                 .context("Capture staging buffer size overflow")?;
-            let mut pixels = vec![0u8; byte_len];
+            let mut pixels = Vec::new();
+            pixels
+                .try_reserve_exact(byte_len)
+                .context("WGC readback buffer")?;
+            pixels.resize(byte_len, 0u8);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             map_staging_read(|flags| {
                 self.context
@@ -651,6 +674,32 @@ pub(crate) struct Dib {
     pub height: u32,
 }
 impl Dib {
+    pub(crate) fn present_layered(&self, hwnd: HWND) -> Result<()> {
+        let size = SIZE {
+            cx: self.width as i32,
+            cy: self.height as i32,
+        };
+        unsafe {
+            UpdateLayeredWindow(
+                hwnd,
+                None,
+                None,
+                Some(&size),
+                Some(self.dc),
+                Some(&POINT::default()),
+                COLORREF(0),
+                Some(&BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                }),
+                ULW_ALPHA,
+            )
+            .context("UpdateLayeredWindow")?;
+        }
+        Ok(())
+    }
     pub fn new(width: u32, height: u32) -> Result<Self> {
         unsafe {
             let dc = CreateCompatibleDC(None);
@@ -673,7 +722,7 @@ impl Dib {
                 Ok(v) => v,
                 Err(e) => {
                     let _ = DeleteDC(dc);
-                    return Err(e.into());
+                    return Err(e).context("CreateDIBSection");
                 }
             };
             let old = SelectObject(dc, HGDIOBJ(bitmap.0));
@@ -754,7 +803,42 @@ struct CapturePipeline {
     source: CaptureSource,
     entries: Vec<(Monitor, Option<WgcCapture>)>,
 }
+// The WGC source is the entire monitor. Only stage the selected pixels for
+// single-monitor long shots. Composited and fractional selections keep the
+// existing desktop path. Coordinates here are physical monitor-relative pixels.
+fn longshot_box(region: Rect, monitor: Rect) -> Option<D3D11_BOX> {
+    if region.intersection(monitor) != Some(region)
+        || [region.x, region.y, region.width, region.height]
+            .iter()
+            .any(|v| v.fract() != 0.)
+    {
+        return None;
+    }
+    let left = (region.x - monitor.x) as u32;
+    let top = (region.y - monitor.y) as u32;
+    Some(D3D11_BOX {
+        left,
+        top,
+        front: 0,
+        right: left + region.width as u32,
+        bottom: top + region.height as u32,
+        back: 1,
+    })
+}
+
 impl CapturePipeline {
+    fn restrict_longshot_readback(&mut self) {
+        if let CaptureSource::Desktop(region) = self.source
+            && let [(monitor, capture)] = self.entries.as_mut_slice()
+            && let Some(area) = longshot_box(region, monitor.bounds)
+        {
+            if let Some(wgc) = capture {
+                wgc.readback_box = Some(area);
+            }
+            // Both WGC and the existing BitBlt fallback now return this exact extent.
+            monitor.bounds = region;
+        }
+    }
     fn new(source: CaptureSource, include_cursor: bool) -> Result<Self> {
         if let CaptureSource::Desktop(rect) = &source {
             rect.validate()?;
@@ -836,12 +920,14 @@ impl CapturePipeline {
                     Err(e) => {
                         tracing::debug!(error=%e,"WGC readback failed; using BitBlt");
                         *capture = None;
-                        let (captured_at, image) = bitblt_timed(source_bounds)?;
+                        let (captured_at, image) =
+                            bitblt_timed(source_bounds).context("BitBlt desktop readback")?;
                         (captured_at, Arc::new(image))
                     }
                 }
             } else {
-                let (captured_at, image) = bitblt_timed(source_bounds)?;
+                let (captured_at, image) =
+                    bitblt_timed(source_bounds).context("BitBlt desktop readback")?;
                 (captured_at, Arc::new(image))
             };
             // A composed desktop frame is dated by its newest contributing monitor.
@@ -959,7 +1045,10 @@ impl CaptureStream {
         fps: u32,
         include_cursor: bool,
     ) -> Result<Self> {
-        Self::start_inner(source, fps, include_cursor, None)
+        Self::start_inner(source, fps, include_cursor, None, false)
+    }
+    pub(crate) fn start_for_longshot(region: Rect, fps: u32) -> Result<Self> {
+        Self::start_inner(CaptureSource::Desktop(region), fps, false, None, true)
     }
     pub(crate) fn start_for_recorder(
         source: CaptureSource,
@@ -976,6 +1065,7 @@ impl CaptureStream {
                 thread: wake_thread,
                 paused,
             }),
+            false,
         )
     }
     fn start_inner(
@@ -983,6 +1073,7 @@ impl CaptureStream {
         fps: u32,
         include_cursor: bool,
         recorder_wake: Option<RecorderWake>,
+        longshot: bool,
     ) -> Result<Self> {
         ensure!(
             (1..=240).contains(&fps),
@@ -1008,7 +1099,10 @@ impl CaptureStream {
             .spawn(move || {
                 let setup = (|| {
                     let apartment = Apartment::new()?;
-                    let pipeline = CapturePipeline::new(source, include_cursor)?;
+                    let mut pipeline = CapturePipeline::new(source, include_cursor)?;
+                    if longshot {
+                        pipeline.restrict_longshot_readback();
+                    }
                     Ok::<_, anyhow::Error>((apartment, pipeline))
                 })();
                 let (_apartment, mut pipeline) = match setup {
@@ -1017,7 +1111,7 @@ impl CaptureStream {
                         v
                     }
                     Err(err) => {
-                        let _ = ready_tx.send(Err(err.to_string()));
+                        let _ = ready_tx.send(Err(format!("{err:#}")));
                         return;
                     }
                 };
@@ -1026,7 +1120,7 @@ impl CaptureStream {
                     match pipeline.next_timed() {
                         Ok(image) => publisher.publish_frame(image),
                         Err(err) => {
-                            publisher.publish_error(err.to_string());
+                            publisher.publish_error(format!("{err:#}"));
                             break;
                         }
                     }
@@ -3167,10 +3261,6 @@ impl UiCanvas {
         self.centered(text, rect);
     }
     pub(crate) fn present_layered(self, hwnd: HWND) -> Result<()> {
-        let size = SIZE {
-            cx: self.0.width() as i32,
-            cy: self.0.height() as i32,
-        };
         let dib = Dib::new(self.0.width(), self.0.height())?;
         let mut pixels = self.0.take();
         for pixel in pixels.as_chunks_mut::<4>().0 {
@@ -3178,24 +3268,8 @@ impl UiCanvas {
         }
         unsafe {
             std::ptr::copy_nonoverlapping(pixels.as_ptr(), dib.bits, pixels.len());
-            UpdateLayeredWindow(
-                hwnd,
-                None,
-                None,
-                Some(&size),
-                Some(dib.dc),
-                Some(&POINT::default()),
-                COLORREF(0),
-                Some(&BLENDFUNCTION {
-                    BlendOp: AC_SRC_OVER as u8,
-                    BlendFlags: 0,
-                    SourceConstantAlpha: 255,
-                    AlphaFormat: AC_SRC_ALPHA as u8,
-                }),
-                ULW_ALPHA,
-            )?;
         }
-        Ok(())
+        dib.present_layered(hwnd)
     }
     pub(crate) fn image(self) -> CapturedImage {
         let (width, height) = (self.0.width(), self.0.height());
@@ -3436,6 +3510,7 @@ pub enum CaptureTextKind {
 }
 
 pub enum CaptureEvent {
+    LongshotRegion(Rect),
     Selected {
         image: CapturedImage,
         rect: Rect,
@@ -4653,13 +4728,15 @@ impl OverlayState {
             }
         }
     }
-    fn selection_image(&self, preview: bool) -> Result<(CapturedImage, Rect)> {
-        let rect = self
-            .selection
+    fn selection_rect(&self) -> Result<Rect> {
+        self.selection
             .context("No capture selection")?
             .intersection(virtual_desktop())
             .context("Capture is outside the desktop")?
-            .validate()?;
+            .validate()
+    }
+    fn selection_image(&self, preview: bool) -> Result<(CapturedImage, Rect)> {
+        let rect = self.selection_rect()?;
         let shaped = matches!(
             self.shape,
             SelectionShape::Rounded { .. } | SelectionShape::Polygon(_)
@@ -4787,11 +4864,16 @@ impl OverlayState {
         self.editing.drag = None;
         self.editing.more_open = false;
         self.cancel_pointer();
-        let (image, rect) = self.selection_image(false)?;
-        let event = CaptureEvent::Selected {
-            image,
-            rect,
-            action,
+        let event = if action == CaptureAction::Longshot {
+            // The scroll session takes its own live first frame after the overlay closes.
+            CaptureEvent::LongshotRegion(self.selection_rect()?)
+        } else {
+            let (image, rect) = self.selection_image(false)?;
+            CaptureEvent::Selected {
+                image,
+                rect,
+                action,
+            }
         };
         SELECTION_HISTORY.remember(&event);
         self.events.push(event);
@@ -9259,6 +9341,34 @@ mod tests {
                 let _ = DestroyWindow(self.0);
             }
         }
+    }
+
+    #[test]
+    fn longshot_region_uses_physical_coordinates_and_leaves_composition_intact() {
+        let monitor = ui_rect(-1920., 100., 1920., 1080.);
+        let area = longshot_box(ui_rect(-1800., 140., 800., 600.), monitor).unwrap();
+        assert_eq!(
+            (area.left, area.top, area.right, area.bottom),
+            (120, 40, 920, 640)
+        );
+        assert_eq!((area.front, area.back), (0, 1));
+        assert!(longshot_box(ui_rect(-50., 140., 800., 600.), monitor).is_none());
+        assert!(longshot_box(ui_rect(-730.5, 140., 200., 100.), monitor).is_none());
+    }
+
+    #[test]
+    fn longshot_handoff_only_needs_the_selected_rect() -> Result<()> {
+        let desktop = virtual_desktop();
+        let rect = ui_rect(desktop.x, desktop.y, 40., 30.);
+        let mut state = test_state(rect);
+        state.selection = Some(rect);
+        state.monitors.clear();
+        state.finish(CaptureAction::Longshot)?;
+        assert!(
+            matches!(state.events.as_slice(), [CaptureEvent::LongshotRegion(area)] if *area == rect)
+        );
+        assert!(state.finished);
+        Ok(())
     }
 
     fn test_state(rect: Rect) -> OverlayState {

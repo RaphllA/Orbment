@@ -29,7 +29,13 @@ use windows::{
 };
 
 #[cfg(windows)]
-use crate::capture_overlay::{UiCanvas, ui_rect};
+use crate::capture_overlay::{Dib, UiCanvas, ui_rect};
+#[cfg(windows)]
+use anyhow::Context;
+#[cfg(windows)]
+mod diagnostics;
+#[cfg(windows)]
+pub use diagnostics::host_step;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Axis {
@@ -219,15 +225,18 @@ impl LongShot {
                 let stride = width as usize * 4;
                 let keep = (offset + cut) as usize * stride;
                 let pixels = &mut self.image.pixels;
-                pixels.try_reserve((count * 4).saturating_sub(pixels.len()))?;
+                reserve_stitch_pixels(pixels, count * 4, self.max_pixels * 4)?;
                 pixels.truncate(keep);
                 pixels.extend_from_slice(&next.pixels[cut as usize * stride..]);
                 self.image.height = height;
             } else {
+                let mut pixels = Vec::new();
+                pixels.try_reserve_exact(count * 4)?;
+                pixels.resize(count * 4, 0);
                 let mut image = CapturedImage {
                     width,
                     height,
-                    pixels: vec![0; count * 4],
+                    pixels,
                 };
                 if prepend > 0 {
                     copy_band(&next, &mut image, self.axis, 0..cut, 0);
@@ -272,6 +281,18 @@ impl LongShot {
             StitchUpdate::RolledBack { pixels }
         })
     }
+}
+
+// Keep amortized growth on small captures but bound the transient cost when
+// a large Vec has to move. Never shrink during scroll-back or reallocate per row.
+fn reserve_stitch_pixels(pixels: &mut Vec<u8>, required: usize, limit: usize) -> Result<()> {
+    if required > pixels.capacity() {
+        let capacity = pixels.capacity();
+        let increment = (capacity / 2).min(16 * 1024 * 1024);
+        let target = (capacity + increment).min(limit).max(required);
+        pixels.try_reserve_exact(target - pixels.len())?;
+    }
+    Ok(())
 }
 
 fn extent(image: &CapturedImage, axis: Axis) -> u32 {
@@ -1721,10 +1742,25 @@ pub fn capture_interactively(
 fn capture_session(
     options: &AutoScrollOptions,
     cancel: &AtomicBool,
-    mut preview: impl FnMut(&CapturedImage, StitchUpdate),
+    preview: impl FnMut(&CapturedImage, StitchUpdate),
     mode: ScrollMode,
 ) -> Result<LongShotOutcome> {
-    use crate::capture_overlay::{CaptureSource, CaptureStream};
+    let mut stats = diagnostics::Session::new();
+    stats.begin(options, mode);
+    let result = run_session(options, cancel, preview, mode, &mut stats);
+    stats.finish(&result);
+    result
+}
+
+#[cfg(windows)]
+fn run_session(
+    options: &AutoScrollOptions,
+    cancel: &AtomicBool,
+    mut preview: impl FnMut(&CapturedImage, StitchUpdate),
+    mode: ScrollMode,
+    stats: &mut diagnostics::Session,
+) -> Result<LongShotOutcome> {
+    use crate::capture_overlay::CaptureStream;
     use std::sync::mpsc::{self, RecvTimeoutError};
 
     const FPS: u32 = 16;
@@ -1735,7 +1771,9 @@ fn capture_session(
     );
     options.region.validate()?;
     let mut shortcuts = ShortcutLatch::new(HudKeys::read());
-    let stream = CaptureStream::start_with_fps(CaptureSource::Desktop(options.region), FPS)?;
+    let stream =
+        CaptureStream::start_for_longshot(options.region, FPS).context("longshot.start_stream")?;
+    stats.mark("stream");
     let read_frame = || -> Result<_> {
         if let Some(error) = stream.take_error() {
             bail!("{error}");
@@ -1744,7 +1782,7 @@ fn capture_session(
     };
     let startup = Instant::now();
     let (mut last_time, first) = loop {
-        if let Some(first) = read_frame()? {
+        if let Some(first) = read_frame().context("longshot.read_first_frame")? {
             break first;
         }
         ensure!(
@@ -1759,8 +1797,14 @@ fn capture_session(
             action: LongShotAction::Cancel,
         });
     }
-    let mut shot = LongShot::new(first, options.axis, options.auto_crop_on_scroll_back)?;
-    let mut hud = LongShotHud::new_with_axis(options.region, shot.image(), options.axis, mode)?;
+    stats.mark("first_frame");
+    let mut shot = LongShot::new(first, options.axis, options.auto_crop_on_scroll_back)
+        .context("longshot.prepare_frame")?;
+    stats.mark("prepare_frame");
+    let mut hud =
+        LongShotHud::new_with_axis(options.region, shot.image(), options.axis, mode, stats)
+            .context("longshot.hud")?;
+    stats.mark("toolbar");
     let started = Instant::now();
     // Allow for buffered GPU readback before judging an injected wheel step.
     let interval = options
@@ -1778,19 +1822,21 @@ fn capture_session(
             .name("orbment-long-shot".into())
             .spawn_scoped(scope, move || {
                 while let Ok((mut shot, frame)) = jobs.recv() {
+                    let matching = Instant::now();
                     let update = if cancel.load(Ordering::Acquire) {
                         Ok(StitchUpdate::Unchanged)
                     } else {
                         shot.push(frame)
                     };
-                    if done.send((shot, update)).is_err() {
+                    if done.send((shot, update, matching.elapsed())).is_err() {
                         break;
                     }
                 }
             })?;
         loop {
             let elapsed = started.elapsed();
-            hud.pump(&mut shortcuts, elapsed, cancel)?;
+            hud.pump(&mut shortcuts, elapsed, cancel)
+                .context("longshot.toolbar_input")?;
             let (current_mode, requested) = {
                 let state = hud.state.borrow();
                 (state.controls.mode, state.controls.action)
@@ -1839,7 +1885,7 @@ fn capture_session(
                 wheel_due = Some(Instant::now() + interval);
                 continue;
             }
-            let Some((time, frame)) = read_frame()? else {
+            let Some((time, frame)) = read_frame().context("longshot.read_frame")? else {
                 thread::sleep(POLL);
                 continue;
             };
@@ -1855,12 +1901,13 @@ fn capture_session(
                 submit
                     .send((shot, frame))
                     .map_err(|_| anyhow::anyhow!("long screenshot worker stopped"))?;
-                let (returned, update) = loop {
+                let (returned, update, match_time) = loop {
                     match results.recv_timeout(POLL) {
                         Ok(result) => break result,
                         Err(RecvTimeoutError::Timeout) => {
                             let elapsed = started.elapsed();
-                            hud.pump(&mut shortcuts, elapsed, cancel)?;
+                            hud.pump(&mut shortcuts, elapsed, cancel)
+                                .context("longshot.toolbar_input")?;
                             let (current_mode, requested) = {
                                 let state = hud.state.borrow();
                                 (state.controls.mode, state.controls.action)
@@ -1873,6 +1920,11 @@ fn capture_session(
                     }
                 };
                 shot = returned;
+                stats.matched(
+                    match_time,
+                    matches!(update, Ok(StitchUpdate::Advanced { .. })),
+                );
+                let update = update.context("longshot.stitch");
                 let (current_mode, requested) = {
                     let state = hud.state.borrow();
                     (state.controls.mode, state.controls.action)
@@ -1930,15 +1982,17 @@ fn capture_session(
                 )
             };
             if redraw_preview {
-                hud.preview.draw(
-                    shot.image(),
-                    shot.image_revision,
-                    segments,
-                    viewport,
-                    status,
-                )?;
+                hud.preview
+                    .draw(
+                        shot.image(),
+                        shot.image_revision,
+                        segments,
+                        viewport,
+                        status,
+                    )
+                    .context("longshot.draw_preview")?;
             }
-            hud.draw()?;
+            hud.draw().context("longshot.draw_toolbar")?;
         }
     })
 }
@@ -2956,39 +3010,58 @@ fn draw_text_right(canvas: &mut UiCanvas, pixmap: &tiny_skia::Pixmap, rect: Rect
 }
 
 #[cfg(windows)]
-fn backdrop_canvas(region: Rect, monitor: Rect, scale: f64) -> Result<UiCanvas> {
-    let mut canvas = UiCanvas::new(monitor.width as u32, monitor.height as u32)?;
-    let region = ui_rect(
-        region.x - monitor.x,
-        region.y - monitor.y,
-        region.width,
-        region.height,
-    );
-    let left = region.x.clamp(0., monitor.width);
-    let right = (region.x + region.width).clamp(0., monitor.width);
-    let top = region.y.clamp(0., monitor.height);
-    let bottom = (region.y + region.height).clamp(0., monitor.height);
-    for band in [
-        ui_rect(0., 0., monitor.width, top),
-        ui_rect(0., bottom, monitor.width, monitor.height - bottom),
-        ui_rect(0., top, left, bottom - top),
-        ui_rect(right, top, monitor.width - right, bottom - top),
+fn backdrop_bitmap(region: Rect, monitor: Rect, scale: f64) -> Result<Dib> {
+    let (width, height) = (monitor.width as u32, monitor.height as u32);
+    let dib = Dib::new(width, height)?;
+    // Draw into the sole top-down 32-bit DIB. No second monitor-sized RGBA
+    // canvas, full-screen channel swap or copy. This bitmap is not yet displayed.
+    let pixels =
+        unsafe { std::slice::from_raw_parts_mut(dib.bits, width as usize * height as usize * 4) };
+    let mut canvas = tiny_skia::PixmapMut::from_bytes(pixels, width, height)
+        .context("Invalid long screenshot backdrop size")?;
+    canvas.fill(tiny_skia::Color::TRANSPARENT);
+    let left = (region.x - monitor.x) as f32;
+    let top = (region.y - monitor.y) as f32;
+    let right = left + region.width as f32;
+    let bottom = top + region.height as f32;
+    let mut paint = tiny_skia::Paint::default();
+    paint.set_color_rgba8(0, 0, 0, 128);
+    let transform = tiny_skia::Transform::identity();
+    let (w, h) = (width as f32, height as f32);
+    for (x1, y1, x2, y2) in [
+        (0., 0., w, top),
+        (0., bottom, w, h),
+        (0., top, left, bottom),
+        (right, top, w, bottom),
     ] {
-        canvas.rounded(band, 0., 0x80000000, None);
+        if let Some(rect) = tiny_skia::Rect::from_ltrb(x1.max(0.), y1.max(0.), x2.min(w), y2.min(h))
+        {
+            canvas.fill_rect(rect, &paint, transform, None);
+        }
     }
-    let border = 2.5 * scale;
-    canvas.rounded(
-        ui_rect(
-            region.x - border / 2.,
-            region.y - border / 2.,
-            region.width + border,
-            region.height + border,
-        ),
-        0.,
-        COLOR_ACCENT,
-        Some(border as f32),
+    let border = 2.5 * scale as f32;
+    let half = border * 0.5;
+    let outline = tiny_skia::Rect::from_ltrb(left - half, top - half, right + half, bottom + half)
+        .context("Invalid long screenshot border")?;
+    // DIB byte order is BGRA.
+    paint.set_color_rgba8(
+        COLOR_ACCENT as u8,
+        (COLOR_ACCENT >> 8) as u8,
+        (COLOR_ACCENT >> 16) as u8,
+        255,
     );
-    Ok(canvas)
+    canvas.stroke_path(
+        &tiny_skia::PathBuilder::from_rect(outline),
+        &paint,
+        &tiny_skia::Stroke {
+            width: border,
+            line_join: tiny_skia::LineJoin::Round,
+            ..Default::default()
+        },
+        transform,
+        None,
+    );
+    Ok(dib)
 }
 
 #[cfg(windows)]
@@ -2998,7 +3071,7 @@ struct LongShotWindow(HWND);
 impl LongShotWindow {
     fn new(bounds: Rect, interactive: bool) -> Result<Self> {
         unsafe {
-            let instance = GetModuleHandleW(None)?;
+            let instance = GetModuleHandleW(None).context("GetModuleHandleW")?;
             let class = if interactive {
                 w!("OrbmentLongShotHud")
             } else {
@@ -3011,7 +3084,7 @@ impl LongShotWindow {
                     long_shot_layer_proc
                 }),
                 hInstance: instance.into(),
-                hCursor: LoadCursorW(None, IDC_ARROW)?,
+                hCursor: LoadCursorW(None, IDC_ARROW).context("LoadCursorW")?,
                 lpszClassName: class,
                 ..Default::default()
             });
@@ -3019,21 +3092,25 @@ impl LongShotWindow {
             if !interactive {
                 style |= WS_EX_TRANSPARENT;
             }
-            let window = Self(CreateWindowExW(
-                style,
-                class,
-                w!("长截图"),
-                WS_POPUP,
-                bounds.x.round() as i32,
-                bounds.y.round() as i32,
-                bounds.width.ceil() as i32,
-                bounds.height.ceil() as i32,
-                None,
-                None,
-                Some(instance.into()),
-                None,
-            )?);
-            SetWindowDisplayAffinity(window.0, WDA_EXCLUDEFROMCAPTURE)?;
+            let window = Self(
+                CreateWindowExW(
+                    style,
+                    class,
+                    w!("长截图"),
+                    WS_POPUP,
+                    bounds.x.round() as i32,
+                    bounds.y.round() as i32,
+                    bounds.width.ceil() as i32,
+                    bounds.height.ceil() as i32,
+                    None,
+                    None,
+                    Some(instance.into()),
+                    None,
+                )
+                .context("CreateWindowExW")?,
+            );
+            SetWindowDisplayAffinity(window.0, WDA_EXCLUDEFROMCAPTURE)
+                .context("SetWindowDisplayAffinity")?;
             Ok(window)
         }
     }
@@ -3486,7 +3563,13 @@ struct LongShotHud {
 impl LongShotHud {
     #[cfg(test)]
     fn new(region: Rect, image: &CapturedImage, mode: ScrollMode) -> Result<Self> {
-        Self::new_with_axis(region, image, Axis::Vertical, mode)
+        Self::new_with_axis(
+            region,
+            image,
+            Axis::Vertical,
+            mode,
+            &mut diagnostics::Session::new(),
+        )
     }
 
     fn new_with_axis(
@@ -3494,6 +3577,7 @@ impl LongShotHud {
         image: &CapturedImage,
         axis: Axis,
         mode: ScrollMode,
+        stats: &mut diagnostics::Session,
     ) -> Result<Self> {
         unsafe {
             let mut monitor = MONITORINFO {
@@ -3524,16 +3608,25 @@ impl LongShotHud {
             };
             let monitor_bounds = to_rect(monitor.rcMonitor);
             let work = to_rect(monitor.rcWork);
-            let backdrop = LongShotWindow::new(monitor_bounds, false)?;
+            tracing::info!(target: "orbment::longshot", stage="monitor", width=monitor_bounds.width,
+                height=monitor_bounds.height);
+            let backdrop = LongShotWindow::new(monitor_bounds, false).context("backdrop.window")?;
             let display_scale = (f64::from(GetDpiForWindow(backdrop.0)) / 96.).max(1.);
-            backdrop.present(backdrop_canvas(region, monitor_bounds, display_scale)?)?;
-            let preview = LongShotPreview::new(region, work, display_scale, image, axis)?;
+            backdrop_bitmap(region, monitor_bounds, display_scale)
+                .context("backdrop.bitmap")?
+                .present_layered(backdrop.0)
+                .context("backdrop.present")?;
+            let _ = ShowWindow(backdrop.0, SW_SHOWNOACTIVATE);
+            stats.mark("backdrop");
+            let preview = LongShotPreview::new(region, work, display_scale, image, axis)
+                .context("preview")?;
+            stats.mark("preview");
             let scale = display_scale
                 .min(work.width / HUD_WIDTH)
                 .min(work.height / HUD_HEIGHT);
             let bounds = hud_bounds(region, work, scale);
             let interactive = bounds.intersection(region).is_none();
-            let window = LongShotWindow::new(bounds, interactive)?;
+            let window = LongShotWindow::new(bounds, interactive).context("toolbar.window")?;
             let hwnd = window.0;
             let hotkeys = HudHotkeys::register(hwnd);
             let hud = Self {
@@ -3556,7 +3649,7 @@ impl LongShotHud {
                 _backdrop: backdrop,
             };
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, &*hud.state as *const _ as isize);
-            hud.draw()?;
+            hud.draw().context("toolbar.present")?;
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             Ok(hud)
         }
@@ -3987,6 +4080,20 @@ mod tests {
             pixels,
         }
     }
+    #[test]
+    fn vertical_growth_keeps_headroom_and_respects_the_pixel_budget() -> Result<()> {
+        let mut pixels = vec![0; 1000];
+        reserve_stitch_pixels(&mut pixels, 1010, 1600)?;
+        assert_eq!(pixels.capacity(), 1500);
+        pixels.resize(1010, 1);
+        reserve_stitch_pixels(&mut pixels, 1300, 1600)?;
+        assert_eq!(pixels.capacity(), 1500);
+        reserve_stitch_pixels(&mut pixels, 1501, 1600)?;
+        assert_eq!(pixels.capacity(), 1600);
+        assert_eq!(pixels.len(), 1010);
+        Ok(())
+    }
+
     #[test]
     fn overlap_and_rollback_crop_both_axes() {
         for axis in [Axis::Vertical, Axis::Horizontal] {
@@ -4627,7 +4734,7 @@ mod tests {
     fn backdrop_keeps_selection_clear_with_dark_surround_and_accent_outer_border() -> Result<()> {
         let monitor = ui_rect(-100., -50., 100., 80.);
         let region = ui_rect(-80., -30., 40., 30.);
-        let image = backdrop_canvas(region, monitor, 1.)?.image();
+        let image = backdrop_bitmap(region, monitor, 1.)?.image();
         let pixel = |x: usize, y: usize| &image.pixels[(y * image.width as usize + x) * 4..][..4];
         assert_eq!(pixel(5, 5), [0, 0, 0, 128]);
         assert_eq!(pixel(5, 30), [0, 0, 0, 128]);

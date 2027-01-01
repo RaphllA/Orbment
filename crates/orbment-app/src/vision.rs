@@ -10,7 +10,9 @@ use orbment_ui::D2dContext;
 use orbment_vision::{
     CaptureTextKind, CapturedImage, PinInfo, Point, Rect, VisionEvent, VisionService,
     capture_overlay::{self, CaptureAction, CaptureSource},
-    long_shot::{AutoScrollOptions, Axis, LongShotAction, LongShotOutcome, ScrollChannel},
+    long_shot::{
+        AutoScrollOptions, Axis, LongShotAction, LongShotOutcome, ScrollChannel, host_step,
+    },
     ocr_onnx::{OnnxOcr, PostprocessOptions},
     save_template::{self, SaveTemplateContext},
 };
@@ -1262,7 +1264,9 @@ impl VisionModule {
                     window_messages,
                     automatic,
                 } => {
-                    self.service()?.begin_longshot_selection()?;
+                    host_step("open_selection", || {
+                        self.service()?.begin_longshot_selection()
+                    })?;
                     self.pending_capture = Some((
                         "vision.longshot".into(),
                         longshot_pending_params(horizontal, window_messages, automatic),
@@ -1276,7 +1280,9 @@ impl VisionModule {
                     automatic,
                 } => (region, horizontal, window_messages, automatic),
             };
-        self.service()?.set_capture_excluded(true)?;
+        host_step("exclude_pins", || {
+            self.service()?.set_capture_excluded(true)
+        })?;
         let options = AutoScrollOptions {
             region,
             target: Point {
@@ -1475,6 +1481,10 @@ impl VisionModule {
         if let Some(service) = &mut self.service {
             for event in service.poll() {
                 match event {
+                    VisionEvent::LongshotRegion(rect) => {
+                        let pending = self.pending_capture.take();
+                        actions.push(longshot_command_for_selection(rect, pending.as_ref()));
+                    }
                     VisionEvent::CaptureReady {
                         image,
                         rect,
@@ -1589,10 +1599,9 @@ impl VisionModule {
                                 .longshot_cancel
                                 .take()
                                 .is_some_and(|cancel| cancel.load(Ordering::Acquire));
-                            if let Err(error) = self
-                                .service()
-                                .and_then(|service| service.set_capture_excluded(false))
-                            {
+                            if let Err(error) = host_step("restore_pins", || {
+                                self.service()?.set_capture_excluded(false)
+                            }) {
                                 errors.push(error);
                             }
                             let outcome = outcome?;

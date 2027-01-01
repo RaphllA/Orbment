@@ -12,12 +12,27 @@ use tracing_appender::{
     rolling::{RollingFileAppender, Rotation},
 };
 use tracing_subscriber::{
-    Registry, filter::LevelFilter, layer::SubscriberExt, reload, util::SubscriberInitExt,
+    Registry,
+    filter::{LevelFilter, Targets},
+    layer::SubscriberExt,
+    reload,
+    util::SubscriberInitExt,
 };
 
 use crate::i18n::tr;
 
-static FILTER: OnceLock<reload::Handle<LevelFilter, Registry>> = OnceLock::new();
+static FILTER: OnceLock<reload::Handle<Targets, Registry>> = OnceLock::new();
+
+// Keep successful long-shot diagnostics available at the default warn level.
+// Explicit error-only and off settings still apply to every target.
+fn targets(level: LevelFilter) -> Targets {
+    let filter = Targets::new().with_default(level);
+    if level == LevelFilter::WARN {
+        filter.with_target("orbment::longshot", LevelFilter::INFO)
+    } else {
+        filter
+    }
+}
 
 /// Keep the returned guard alive until all producers have stopped logging.
 pub fn init(data_dir: &Path, level: &str, retention_days: usize) -> Result<WorkerGuard> {
@@ -32,7 +47,7 @@ pub fn init(data_dir: &Path, level: &str, retention_days: usize) -> Result<Worke
         .build(&directory)
         .with_context(|| tr("logging.open_failed"))?;
     let (writer, guard) = tracing_appender::non_blocking(appender);
-    let (filter, handle) = reload::Layer::new(level);
+    let (filter, handle) = reload::Layer::new(targets(level));
     tracing_subscriber::registry()
         .with(filter)
         .with(
@@ -51,7 +66,7 @@ pub fn set_level(level: &str) -> Result<()> {
     FILTER
         .get()
         .with_context(|| tr("logging.not_initialized"))?
-        .reload(level)
+        .reload(targets(level))
         .with_context(|| tr("logging.reload_failed"))
 }
 
@@ -110,4 +125,16 @@ fn is_daily_log(name: &str) -> bool {
                 byte.is_ascii_digit()
             }
         })
+}
+
+#[test]
+fn longshot_info_is_scoped_to_diagnostics_and_respects_silence() {
+    use tracing::Level;
+    let target = "orbment::longshot";
+    let default = targets(LevelFilter::WARN);
+    assert!(default.would_enable(target, &Level::INFO));
+    assert!(!default.would_enable("orbment", &Level::INFO));
+    assert!(!default.would_enable(target, &Level::DEBUG));
+    assert!(!targets(LevelFilter::ERROR).would_enable(target, &Level::INFO));
+    assert!(!targets(LevelFilter::OFF).would_enable(target, &Level::ERROR));
 }
